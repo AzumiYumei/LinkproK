@@ -82,6 +82,29 @@ check('同种子结果可复现', () => {
   assert.notStrictEqual(identity.makeIdentity({ cc: 'FR', seed: 43 }).ip, a.ip);
 });
 
+/* --- 4b. handset shape + one-shot markers --- */
+check('手机形态生成 mobile UA 与唯一标记', () => {
+  const a = identity.makeIdentity({ cc: 'US', kind: 'mobile' });
+  assert.strictEqual(a.kind, 'mobile');
+  assert.ok(/Mobile Safari/.test(a.ua), a.ua);
+  assert.strictEqual(a.carrier, a.org, '手机应带运营商');
+  assert.ok(/^\d{3,4}x\d{3,4}$/.test(a.screen), a.screen);
+  const b = identity.makeIdentity({ cc: 'US', kind: 'mobile' });
+  assert.notStrictEqual(a.clickid, b.clickid);
+  assert.ok(/^LNK-/.test(a.sub1));
+  // a TV identity stays a TV
+  assert.strictEqual(identity.makeIdentity({ cc: 'US' }).kind, 'ctv');
+});
+
+/* --- 4c. sender mints a fresh pair per signal even for a reused identity --- */
+check('每条信号重新生成标记', () => {
+  const t = template.normalize({ name: 'x', url: 'https://a.b', query: [['s', '{{sub1}}'], ['c', '{{clickid}}']] });
+  const r = identity.makeIdentity({ cc: 'US', kind: 'mobile', seed: 3 });
+  const a = template.build(t, { ...r, sub1: 'ONE', clickid: 'AAA' });
+  const b = template.build(t, { ...r, sub1: 'TWO', clickid: 'BBB' });
+  assert.notStrictEqual(new URL(a.url).searchParams.get('c'), new URL(b.url).searchParams.get('c'));
+});
+
 /* --- 5. header spellings resolve --- */
 check('头拼写与别名都能解析', () => {
   const r = identity.makeIdentity({ cc: 'US', seed: 5 });
@@ -163,18 +186,17 @@ check('落点时间总在将来', () => {
   }
 });
 
-/* --- 12. store hands each identity out once --- */
-check('身份只发一次', () => {
+/* --- 12. previewed identities are all free and ring-bounded --- */
+check('试生成不占库存且封顶', () => {
   const s = new IdentityStore(path.join(tmp, 'ids.json'));
-  s.generate(5, { cc: 'US' });
-  const taken = new Set();
-  for (let i = 0; i < 5; i++) {
-    const r = s.take();
-    assert.ok(r, '取空');
-    assert.ok(!taken.has(r.id), '重复发放');
-    taken.add(r.id);
-  }
-  assert.strictEqual(s.take(), null);
+  const rows = s.generate(5, { cc: 'US' });
+  assert.strictEqual(rows.length, 5);
+  assert.ok(rows.every((r) => r.consumed !== true), '试生成被标成已用');
+  const used = s.mint({ cc: 'US' });
+  assert.strictEqual(used.consumed, true, '真正生成未标已用');
+  assert.strictEqual(s.records.length, 6);
+  for (let i = 0; i < 30; i++) s.mint({ cc: 'US' });
+  assert.strictEqual(s.records.length, 36);
 });
 
 /* --- 13. ledger aggregation --- */

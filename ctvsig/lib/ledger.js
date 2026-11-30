@@ -6,6 +6,7 @@
  * "failed" can be re-read weeks later instead of guessed at. Aggregation is
  * done on read; the panel only ever asks for summaries.
  */
+const fs = require('fs');
 const store = require('./store');
 const { CONFIG } = require('./config');
 
@@ -15,10 +16,18 @@ const STATUS = {
   error: 'err',
 };
 
+const RING = 2000;
+
 class Ledger {
   constructor(file = CONFIG.ledgerFile) {
     this.file = file;
     this.count = 0;
+    this._trimming = false;
+    // line count of the live file, so trimming never has to read it back
+    this._lines = store.countLines(file);
+    this._stale = false;
+    this.agg = null;
+    this._seed();
   }
 
   add(row) {
@@ -45,18 +54,51 @@ class Ledger {
     };
     store.appendLine(this.file, rec);
     this.count++;
-    if (this.count % 2000 === 0) store.trimLog(this.file, CONFIG.maxLedgerRows);
+    this._lines++;
+    this._tally(this.agg, rec);
+    this.agg.recent.unshift(rec);
+    if (this.agg.recent.length > RING) this.agg.recent.pop();
+    // trim well past the cap rather than every 2000 rows: each trim rewrites
+    // the whole file, so doing it rarely keeps the amortised cost near zero
+    if (this._lines > CONFIG.maxLedgerRows * 1.25 && !this._trimming) this.trim();
     return rec;
   }
 
-  /** Newest-first slice, filtered. */
+  /**
+   * Rewrite the ledger down to the newest `maxLedgerRows`. Runs off the send
+   * path: the tail is copied to a temp file and swapped in, so a burst of
+   * appends is never blocked on reading hundreds of megabytes back.
+   */
+  trim() {
+    this._trimming = true;
+    const keep = CONFIG.maxLedgerRows;
+    try {
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      store.copyTail(this.file, tmp, keep);
+      // the append descriptor pins the old inode; drop it before the swap
+      store.releaseAppender(this.file);
+      fs.renameSync(tmp, this.file);
+      this._lines = keep;
+      // counters described the pre-trim file. Rebuilding them costs a full
+      // read, so mark stale and rebuild lazily on the next panel request
+      // rather than stalling the send loop here.
+      this._stale = true;
+      // the ring may still hold rows the trim just dropped
+      if (this.agg.recent.length > RING) this.agg.recent.length = RING;
+    } catch {
+      /* a failed trim just means the file grows until the next attempt */
+    } finally {
+      this._trimming = false;
+    }
+  }
+
+  /** Newest-first slice, filtered. Served from the in-memory ring. */
   list({ run, geo, status, template, offset = 0, limit = 100 } = {}) {
-    let rows = this._all();
+    let rows = this.agg.recent;
     if (run) rows = rows.filter((r) => r.run === run);
     if (geo) rows = rows.filter((r) => r.geo === geo);
     if (status) rows = rows.filter((r) => r.status === status);
     if (template) rows = rows.filter((r) => r.template === template);
-    rows.reverse();
     return { total: rows.length, rows: rows.slice(offset, offset + limit) };
   }
 
@@ -70,49 +112,67 @@ class Ledger {
     }).filter(Boolean);
   }
 
-  summary() {
-    const rows = this._all();
-    const s = {
-      total: rows.length,
-      ok: 0,
-      fail: 0,
-      err: 0,
-      byGeo: {},
-      byTemplate: {},
-      byHour: Array(24).fill(0),
-      byStatus: {},
-      latency: { n: 0, sum: 0, max: 0 },
-      recent: [],
+  /** Totals are kept as running counters so a refresh never rescans the file. */
+  _blank() {
+    return {
+      total: 0, ok: 0, fail: 0, err: 0, byGeo: {}, byTemplate: {},
+      byHour: Array(24).fill(0), byStatus: {}, latency: { n: 0, sum: 0, max: 0 },
+      rate: 0, recent: [],
     };
-    for (const r of rows) {
-      const key = r.status === 'sent' ? 'ok' : r.status === 'failed' ? 'fail' : 'err';
-      s[key]++;
-      s.byStatus[r.status] = (s.byStatus[r.status] || 0) + 1;
-      const g = r.geo || '??';
-      s.byGeo[g] = s.byGeo[g] || { ok: 0, fail: 0, err: 0, total: 0 };
-      s.byGeo[g][key]++;
-      s.byGeo[g].total++;
-      const t = r.templateName || r.template || '?';
-      s.byTemplate[t] = s.byTemplate[t] || { ok: 0, fail: 0, err: 0, total: 0 };
-      s.byTemplate[t][key]++;
-      s.byTemplate[t].total++;
-      const h = new Date(r.ts).getHours();
-      if (Number.isInteger(h)) s.byHour[h]++;
-      if (typeof r.ms === 'number') {
-        s.latency.n++;
-        s.latency.sum += r.ms;
-        s.latency.max = Math.max(s.latency.max, r.ms);
-      }
+  }
+
+  _tally(s, r) {
+    const key = r.status === 'sent' ? 'ok' : r.status === 'failed' ? 'fail' : 'err';
+    s.total++;
+    s[key]++;
+    s.byStatus[r.status] = (s.byStatus[r.status] || 0) + 1;
+    const g = r.geo || '??';
+    s.byGeo[g] = s.byGeo[g] || { ok: 0, fail: 0, err: 0, total: 0 };
+    s.byGeo[g][key]++;
+    s.byGeo[g].total++;
+    const t = r.templateName || r.template || '?';
+    s.byTemplate[t] = s.byTemplate[t] || { ok: 0, fail: 0, err: 0, total: 0 };
+    s.byTemplate[t][key]++;
+    s.byTemplate[t].total++;
+    const h = new Date(r.ts).getHours();
+    if (Number.isInteger(h)) s.byHour[h]++;
+    if (typeof r.ms === 'number') {
+      s.latency.n++;
+      s.latency.sum += r.ms;
+      s.latency.max = Math.max(s.latency.max, r.ms);
     }
-    s.rate = s.total ? +(s.ok / s.total * 100).toFixed(2) : 0;    s.latency.avg = s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0;
-    delete s.latency.sum;
-    s.recent = rows.slice(-20).reverse();
-    return s;
+  }
+
+  /** Rebuild counters from the file — once at boot, and after each trim. */
+  _seed() {
+    this._stale = false;
+    const s = this._blank();
+    for (const r of this._all()) {
+      this._tally(s, r);
+      s.recent.push(r);
+    }
+    if (s.recent.length > RING) s.recent = s.recent.slice(-RING);
+    s.recent.reverse();
+    this.agg = s;
+  }
+
+  summary() {
+    if (this._stale) this._seed();
+    const s = this.agg;
+    const out = { ...s, byGeo: { ...s.byGeo }, byTemplate: { ...s.byTemplate } };
+    out.rate = s.total ? +(s.ok / s.total * 100).toFixed(2) : 0;
+    out.latency = {
+      n: s.latency.n, avg: s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0, max: s.latency.max,
+    };
+    out.recent = s.recent.slice(0, 20);
+    return out;
   }
 
   clear() {
     store.writeJson(`${this.file}.bak.json`, this._all().slice(-5000));
-    require('fs').writeFileSync(this.file, '');
+    fs.writeFileSync(this.file, '');
+    this._lines = 0;
+    this.agg = this._blank();
   }
 }
 

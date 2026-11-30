@@ -31,48 +31,30 @@ class Run {
     this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0 };
     this.state = 'pending';
     this._sleeping = [];
+    this._pending = 0;
   }
 
-  /** Build the slot table. Short identity stock is topped up from the store
-   * rather than leaving slots unfilled — a run of 500 should mean 500. With no
-   * country constraint, identities are drawn from the countries the pool can
-   * actually egress from, so a slot never lands without a matching proxy. */
+  /** Build the slot table. Nothing is minted yet — a slot only carries the
+   * country it must egress from and the moment it matures. The identity is
+   * made inside `_fire` once the proxy is chosen, so memory and disk stay flat
+   * no matter how many slots a run holds. */
   prepare() {
     const { count, geoMode, spread, delayMs, retries } = this.def;
     const cc = !geoMode || geoMode === 'all' ? null : geoMode;
     const reachable = [...new Set(this.proxies.usable(cc).map((p) => p.geo).filter(Boolean))];
-    const countries = cc ? [cc] : reachable;
-    const freeIn = (geo) => this.identities.records.filter((r) => !r.consumed && (!geo || r.geo === geo)).length;
-    const free = countries.reduce((s, geo) => s + freeIn(geo), 0);
-    if (free < count) {
-      const need = count - free;
-      const buckets = countries.length ? countries : [null];
-      for (let i = 0; i < buckets.length; i++) {
-        // spread the shortfall over reachable countries, remainder on the last
-        const share = Math.floor(need / buckets.length) + (i === buckets.length - 1 ? need % buckets.length : 0);
-        if (share <= 0) continue;
-        const geo = buckets[i];
-        const proxy = geo ? this.proxies.usable(geo)[0] : null;
-        this.identities.generate(share, { cc: geo, geo, ip: proxy && proxy.ip });
-      }
-    }
+    const countries = cc ? [cc] : reachable.length ? reachable : [null];
     const now = new Date();
     // shape the window from both size and pace: a batch that can drain in one
     // concurrency wave gets a short window, a big one stretches across the hour
     const waves = count / Math.max(1, this.def.concurrency || 16);
     const spreadHours = this.def.spreadHours || Math.max(0.05, Math.min(6, waves * 0.02 + count / 400));
     for (let i = 0; i < count; i++) {
-      const geo = countries.length ? countries[i % countries.length] : cc;
-      const identity = this.identities.take(geo);
-      if (!identity) {
-        if (process.env.CTVSIG_DEBUG) console.log(`[run] slot ${i} empty (geo=${geo})`);
-        this.stats.skipped++;
-        this.stats.total++;
-        continue;
-      }
-      const s = { index: i, identity, at: now.getTime(), retries: 0, maxRetries: retries ?? 1 };
+      const geo = countries[i % countries.length];
+      const s = { index: i, geo, identity: null, at: now.getTime(), retries: 0, maxRetries: retries ?? 1 };
       if (spread) {
-        const plan = schedule.scheduleFor(identity.geo, { windowHours: spreadHours, now });
+        // shape from the reserved country so the hour lands right; the actual
+        // identity is minted later against whatever proxy serves this slot
+        const plan = schedule.scheduleFor(geo, { windowHours: spreadHours, now });
         s.at = now.getTime() + plan.delayMs;
         s.localHour = plan.hour;
       } else if (delayMs) {
@@ -82,6 +64,7 @@ class Run {
       this.slots.push(s);
     }
     this.stats.total = count;
+    this._pending = this.slots.length;
     return this;
   }
 
@@ -96,7 +79,7 @@ class Run {
       endedAt: this.endedAt,
       def: this.def,
       stats: { ...this.stats },
-      pending: this.slots.filter((s) => !s.done && !s.skipped).length,
+      pending: this._pending,
     };
   }
 
@@ -126,46 +109,52 @@ class Run {
   }
 
   async _fire(slot) {
-    const proxy = this.proxies.pick(this.governor, slot.identity.geo);
-    if (!proxy) {
-      // no egress at all: retry for a while, then park the slot
-      slot.done = true;
-      slot.skipped = true;
-      this.stats.skipped++;
-      this._event('slot', { slot: slot.index, status: 'skipped', reason: '无可用代理' });
-      return;
-    }
-    if (proxy.geo && slot.identity.geo && proxy.geo !== slot.identity.geo) {
-      // the identity was generated for another country; keep the pair aligned
+    const proxy = this.proxies.pick(this.governor, slot.geo);
+    // an empty pool means "send direct"; af_ip is still declared from a
+    // synthetic identity for the slot's country
+    const proxyKey = proxy ? proxy.key : null;
+    // mint here, not in prepare(): the identity must match whatever exit this
+    // slot actually got. A pinned proxy keeps its real IP and its own country.
+    const identity = this.identities.mint({
+      geo: proxy && proxy.geo ? proxy.geo : slot.geo,
+      ipProxy: proxy && proxy.ip ? proxy.ip : undefined,
+      kind: this.tpl.kind || 'ctv',
+    });
+    slot.identity = identity;
+    if (proxy && proxy.geo && slot.geo && proxy.geo !== slot.geo) {
+      // the identity was minted for the proxy's country; the slot asked for
+      // another. Noted for the panel, the pair itself stays aligned.
       proxy.proxyMismatch = true;
     }
-    this.proxies.inflight(proxy.key, 1);
-    this.proxies.markUsed(proxy.key);
+    if (proxy) {
+      this.proxies.inflight(proxyKey, 1);
+      this.proxies.markUsed(proxyKey);
+    }
     let out;
     try {
       out = await sendSignal({
         tpl: this.tpl,
-        identity: slot.identity,
-        proxy: proxy.key,
+        identity,
+        proxy: proxyKey,
         timeout: this.def.timeout || 25000,
       });
     } finally {
-      this.proxies.inflight(proxy.key, -1);
+      if (proxy) this.proxies.inflight(proxyKey, -1);
     }
     // an unreachable proxy is taken out of rotation immediately
-    if (out.status === 'error' && /proxy|connect|tls|timeout/i.test(out.problems.join(' '))) {
-      this.proxies.setState(proxy.key, STATE.bad);
+    if (proxy && out.status === 'error' && /proxy|connect|tls|timeout/i.test(out.problems.join(' '))) {
+      this.proxies.setState(proxyKey, STATE.bad);
     }
 
     const row = this.ledger.add({
       run: this.id,
       template: this.tpl.id,
       templateName: this.tpl.name,
-      identity: slot.identity.id,
-      geo: slot.identity.geo,
-      ip: slot.identity.ip,
-      ipSource: slot.identity.ip_source,
-      proxy: proxy.key,
+      identity: identity.id,
+      geo: identity.geo,
+      ip: identity.ip,
+      ipSource: identity.ip_source,
+      proxy: proxyKey,
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
@@ -173,7 +162,7 @@ class Run {
       problems: out.problems,
       body: out.body,
       request: out.request,
-      label: slot.identity.label,
+      label: identity.label,
       error: out.status === 'error' ? out.problems.join('; ') : null,
     });
 
@@ -183,8 +172,8 @@ class Run {
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
-      geo: slot.identity.geo,
-      label: slot.identity.label,
+      geo: identity.geo,
+      label: identity.label,
       problems: out.problems,
       row,
     });
@@ -204,12 +193,19 @@ class Run {
     this._event('start', { total: this.stats.total });
     const limit = Math.max(1, Math.min(this.def.concurrency || 16, 400));
     const active = new Set();
+    // slots are launched in order, so a cursor beats rescanning from zero on
+    // every tick: 50M slots would otherwise cost 50M visits per 120ms
+    let cursor = 0;
 
     const nearestAt = () => {
       let best = Infinity;
-      for (const s of this.slots) {
-        if (s.done || s.skipped) continue;
+      for (let i = cursor; i < this.slots.length; i++) {
+        const s = this.slots[i];
+        if (s.done || s.skipped || s.running) continue;
         if (s.at < best) best = s.at;
+        // slots are mostly monotonic; a sorted scan can stop at the first hit,
+        // but jitter defeats that, so check one more page and then stop
+        if (best <= Date.now() + 400) break;
       }
       return best;
     };
@@ -218,36 +214,44 @@ class Run {
       for (;;) {
         if (this.abort.signal.aborted) return;
         const now = Date.now();
-        // launch everything that is ripe, up to the ceiling
-        let launched = 0;
-        for (const slot of this.slots) {
+        for (let i = cursor; i < this.slots.length; i++) {
+          const slot = this.slots[i];
+          if (slot.done || slot.skipped || slot.running) continue;
+          if (slot.at > now) {
+            // a later slot may still be ripe (jitter), so only skip ahead
+            // once the whole tail is known to be in the future
+            if (active.size === 0 && i === cursor) break;
+            continue;
+          }
           if (active.size >= limit) break;
-          if (slot.done || slot.skipped) continue;
-          if (slot.at > now) continue;
+          slot.running = true;
           active.add(slot);
-          launched++;
           this._fire(slot)
             .then((finished) => {
               if (!finished) return; // retry scheduled: slot stays pending
               this.stats.done++;
+              this._pending--;
             })
             .catch(() => {
               slot.done = true;
               this.stats.done++;
               this.stats.error++;
+              this._pending--;
             })
             .finally(() => {
               active.delete(slot);
+              slot.running = false;
               this._event('progress', { stats: { ...this.stats } });
             });
         }
-        const pending = this.slots.some((s) => !s.done && !s.skipped);
-        if (!pending && active.size === 0) return;
+        // advance past the leading run of finished slots
+        while (cursor < this.slots.length && (this.slots[cursor].done || this.slots[cursor].skipped)) cursor++;
+        if (!this._pending && active.size === 0) return;
         // poll: cheap enough at a few hundred ms and immune to a lost wakeup
         const next = nearestAt();
         const gap = next === Infinity ? 400 : next - Date.now();
         if (gap > 3000) {
-          this._event('idle', { nextAt: new Date(next).toISOString(), pending: this.slots.filter((s) => !s.done && !s.skipped).length });
+          this._event('idle', { nextAt: new Date(next).toISOString(), pending: this._pending });
         }
         const cap = active.size >= limit ? 250 : 800;
         await this._wait(Math.min(Math.max(120, gap), cap));

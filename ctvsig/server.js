@@ -15,6 +15,7 @@ const { ProxyPool, Governor } = require('./lib/proxy');
 const { IdentityStore } = require('./lib/identities');
 const { Ledger } = require('./lib/ledger');
 const template = require('./lib/template');
+const identityLib = require('./lib/identity');
 const { Run } = require('./lib/runner');
 const schedule = require('./lib/schedule');
 
@@ -26,7 +27,8 @@ const identities = new IdentityStore();
 const ledger = new Ledger();
 let templates = store.readJson(CONFIG.templatesFile, []);
 if (!fs.existsSync(CONFIG.templatesFile)) {
-  const seed = store.readJson(path.join(CONFIG.data, 'templates.example.json'), []);
+  // first boot: seed the bundled starters
+  const seed = store.readJson(path.join(CONFIG.data, 'templates.flickreels.json'), []);
   if (seed.length) {
     templates = seed;
     store.writeJson(CONFIG.templatesFile, seed);
@@ -174,10 +176,10 @@ async function route(req, res, url) {
     if (body.useProxies) {
       const usable = pool.usable(body.geo || null);
     if (!usable.length) return bad(res, 400, '没有可用代理，无法以真实出口生成。先导入并体检代理，或关闭「使用代理出口」。');
-      const rows = identities.generate(count, { proxies: usable, os: body.os || undefined });
+      const rows = identities.generate(count, { proxies: usable, os: body.os || undefined, kind: body.kind || undefined });
       return json(res, 200, { rows });
     }
-    const rows = identities.generate(count, { cc: body.cc || undefined, os: body.os || undefined, geo: body.geo || undefined });
+    const rows = identities.generate(count, { cc: body.cc || undefined, os: body.os || undefined, geo: body.geo || undefined, kind: body.kind || undefined });
     return json(res, 200, { rows, note: rows[0]?.ip_source === 'synthetic' ? '未使用代理，IP 为按国家段合成' : null });
   }
 
@@ -268,23 +270,63 @@ async function route(req, res, url) {
     return json(res, 200, { preview: template.preview(t) });
   }
 
+  /**
+   * Fill the template with a throwaway identity for the chosen country and
+   * report, per slot, whether the value is fixed or substituted and by what.
+   * Used by the send screen so the shape of the traffic is visible before a
+   * run, and because identities are no longer kept anywhere.
+   */
+  if (pathname.endsWith('/fill') && pathname.startsWith('/api/templates/') && method === 'POST') {
+    const id = decodeURIComponent(pathname.split('/')[3]);
+    const t = templates.find((x) => x.id === id);
+    if (!t) return bad(res, 404, '模板不存在');
+    const body = await readBody(req);
+    const cc = body.cc && body.cc !== 'all' ? String(body.cc) : undefined;
+    const identity = identityLib.makeIdentity({ cc, kind: t.kind, seed: Date.now() });
+    const built = template.build(t, identity);
+    const href = new URL(built.url);
+    // values in order, since a template may repeat a key
+    const builtQuery = t.query.filter(([k]) => k).map(([k]) => href.searchParams.get(k) ?? '');
+    const headerOut = (name) => {
+      const hit = Object.keys(built.headers).find((h) => h.toLowerCase() === String(name).toLowerCase());
+      return hit ? built.headers[hit] : null;
+    };
+    const slot = (raw, out) => {
+      const names = template.bindings(raw);
+      return { raw: String(raw ?? ''), out: String(out ?? ''), filled: names.length > 0, by: names };
+    };
+    const query = t.query.filter(([k]) => k)
+      .map(([k, v], i) => ({ name: k, ...slot(v, builtQuery[i]) }));
+    return json(res, 200, {
+      method: built.method,
+      url: built.url,
+      base: t.url,
+      query,
+      headers: t.headers.filter(([k]) => k).map(([k, v]) => ({ name: k, ...slot(v, headerOut(k)) })),
+      body: t.method === 'POST' && t.bodyType !== 'none' ? { type: t.bodyType, ...slot(t.body, built.body) } : null,
+      identity: { geo: identity.geo, ip: identity.ip, lang: identity.lang, ua: identity.ua, seed: identity._seed },
+      success: { status: t.successStatus, body: t.successBody },
+    });
+  }
+
   if (pathname.endsWith('/probe') && pathname.startsWith('/api/templates/') && method === 'POST') {
     // one real shot, for checking the endpoint before a full run
     const id = decodeURIComponent(pathname.split('/')[3]);
     const t = templates.find((x) => x.id === id);
     if (!t) return bad(res, 404, '模板不存在');
     const body = await readBody(req);
-    const identity = body.identityId ? identities.consume(body.identityId) : identities.take(body.geo || null);
-    if (!identity) return bad(res, 400, '没有可用身份');
-    const proxy = pool.pick(new Governor(1000), body.geo || null);
-    if (!proxy) return bad(res, 400, '没有可用代理');
-    const out = await require('./lib/sender').sendSignal({ tpl: t, identity, proxy: proxy.key, timeout: CONFIG.timeout });
+    const geo = body.geo || null;
+    const identity = identities.mint({ geo, kind: t.kind });
+    const proxy = pool.pick(new Governor(1000), geo);
+    // no egress configured: still probe over the direct connection
+    const proxyKey = proxy ? proxy.key : null;
+    const out = await require('./lib/sender').sendSignal({ tpl: t, identity, proxy: proxyKey, timeout: CONFIG.timeout });
     ledger.add({
       run: 'probe', template: t.id, templateName: t.name, identity: identity.id, geo: identity.geo,
-      ip: identity.ip, ipSource: identity.ip_source, proxy: proxy.key, status: out.status,
+      ip: identity.ip, ipSource: identity.ip_source, proxy: proxyKey, status: out.status,
       httpStatus: out.httpStatus, ms: out.ms, ok: out.ok, problems: out.problems, body: out.body, request: out.request,
     });
-    return json(res, 200, { ...out, identity, proxy: proxy.key });
+    return json(res, 200, { ...out, identity, proxy: proxyKey });
   }
 
   /* -- runs -- */
@@ -298,9 +340,8 @@ async function route(req, res, url) {
     if (!def.count || def.count < 1) return bad(res, 400, 'count 必须 ≥ 1');
     const t = templates.find((x) => x.id === def.templateId);
     if (!t) return bad(res, 404, '模板不存在');
-    if (!pool.usable(def.geoMode === 'all' ? null : def.geoMode).length) {
-      return bad(res, 400, '该地区没有可用代理，先体检代理池');
-    }
+    // no proxy is not fatal: with an empty pool the run egresses directly
+    const noProxy = pool.usable(def.geoMode === 'all' ? null : def.geoMode).length === 0;
     const run = new Run({
       def: { ...def, concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency), timeout: CONFIG.timeout },
       template: t,

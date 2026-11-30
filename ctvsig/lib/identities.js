@@ -13,76 +13,87 @@ const MAX_RECORDS = 20000;
 class IdentityStore {
   constructor(file = CONFIG.identitiesFile) {
     this.file = file;
+    // legacy file is read once if present, purely so nothing looks lost
     const raw = store.readJson(file, []);
     this.records = Array.isArray(raw) ? raw : [];
     this.byId = new Map(this.records.map((r) => [r.id, r]));
+    this._seen = new Set();
+    this._seenOrder = [];
+  }
+
+  /**
+   * One identity, made at the moment of sending and never written to disk. A
+   * run of 50M therefore leaves no identity file: the ledger row carries the
+   * ip/geo/label for audit, and the copy exists only for one exchange. A small
+   * in-memory ring keeps the panel populated and guards recent repeats.
+   */
+  mint(opts = {}) {
+    const cc = opts.cc || opts.geo;
+    const gen = () => makeIdentity({
+      cc,
+      geo: cc,
+      kind: opts.kind,
+      os: opts.os,
+      ipProxy: opts.ipProxy,
+      ip: opts.ipProxy ? undefined : opts.ip,
+    });
+    let rec = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      rec = gen();
+      // a pinned proxy exit repeats by definition; only synthetic IPs need dedup
+      if (opts.ipProxy || !this._seen.has(`${rec.ip}|${rec.ua}`)) break;
+    }
+    this.remember(rec, opts.used !== false);
+    return rec;
+  }
+
+  /** Put a record in the in-memory ring, evicting the oldest past the cap. */
+  remember(rec, used = true) {
+    if (used) rec.consumed = true;
+    const key = `${rec.ip}|${rec.ua}`;
+    this._seen.add(key);
+    this._seenOrder.push(key);
+    if (this._seenOrder.length > MAX_RECORDS) this._seen.delete(this._seenOrder.shift());
+    // legacy records loaded from file are not re-added; drop them as we go
+    this.records.push(rec);
+    this.byId.set(rec.id, rec);
+    while (this.records.length > MAX_RECORDS) {
+      const gone = this.records.shift();
+      this.byId.delete(gone.id);
+    }
   }
 
   _save() {
-    if (this.records.length > MAX_RECORDS) this.records = this.records.slice(-MAX_RECORDS);
-    this.byId = new Map(this.records.map((r) => [r.id, r]));
-    store.writeJson(this.file, this.records);
+    // nothing persisted any more; kept for callers that expect the name
   }
 
   /**
-   * Generate `count` records. `proxy` (a pool item with .ip/.geo) pins the IP
-   * to the real exit and the country to where that exit lives.
-   */
-  /**
-   * Generate `count` records. `proxy` (a pool item with .ip/.geo) pins the IP
-   * to the real exit and the country to where that exit lives.
+   * Generate `count` records for inspection. Provisional: they are *not*
+   * persisted and not reserved — a run mints its own. Handy for previewing what
+   * a country yields. `proxy` (a pool item with .ip/.geo) pins the IP to the
+   * real exit and the country to where that exit lives.
    */
   generate(count, opts = {}) {
     const n = Math.max(1, Math.min(5000, Number(count) || 1));
     const list = opts.proxies && opts.proxies.length ? opts.proxies : null;
     const out = [];
-    const seen = new Set(this.records.map((r) => `${r.ip}|${r.ua}`));
     for (let i = 0; i < n; i++) {
-      let rec = null;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const proxy = list ? list[i % list.length] : null;
-        rec = makeIdentity({
-          cc: proxy ? proxy.geo : opts.geo || opts.cc,
-          os: opts.os,
-          ipProxy: proxy ? proxy.ip : undefined,
-          ip: proxy ? undefined : opts.ip,
-        });
-        if (!seen.has(`${rec.ip}|${rec.ua}`)) break;
-        rec = null;
-      }
-      if (!rec) continue;
-      if (list) {
-        const proxy = list[i % list.length];
+      const proxy = list ? list[i % list.length] : null;
+      const rec = this.mint({
+        cc: proxy ? proxy.geo : opts.geo || opts.cc,
+        os: opts.os,
+        kind: opts.kind,
+        ipProxy: proxy ? proxy.ip : undefined,
+        ip: proxy ? undefined : opts.ip,
+        used: false,
+      });
+      if (proxy) {
         rec.proxy = proxy.key;
         rec.label = `${rec.label} · ${proxy.geo || '??'}`;
       }
-      seen.add(`${rec.ip}|${rec.ua}`);
       out.push(rec);
     }
-    this.records.push(...out);
-    this._save();
     return out;
-  }
-
-  /** Next unused record, preferring the requested country. */
-  take(geo) {
-    const hits = this.records.filter((r) => !r.consumed && (!geo || r.geo === geo));
-    const pool = hits.length ? hits : this.records.filter((r) => !r.consumed);
-    if (!pool.length) return null;
-    const rec = pool[Math.floor(Math.random() * pool.length)];
-    rec.consumed = true;
-    return rec;
-  }
-
-  release(id) {
-    const rec = this.byId.get(id);
-    if (rec) rec.consumed = false;
-  }
-
-  consume(id) {
-    const rec = this.byId.get(id);
-    if (rec) rec.consumed = true;
-    return rec || null;
   }
 
   remove(ids) {

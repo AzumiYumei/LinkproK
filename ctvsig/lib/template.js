@@ -25,6 +25,7 @@ function normalize(input = {}) {
   const t = {
     id: input.id || id(),
     name: String(input.name || '未命名信号').slice(0, 80),
+    kind: input.kind === 'mobile' ? 'mobile' : 'ctv',
     enabled: input.enabled !== false,
     method: String(input.method || 'GET').toUpperCase(),
     url: String(input.url || '').trim(),
@@ -153,7 +154,7 @@ function judge(t, res) {
 
 /** Sample request rendered with a throwaway identity, for the UI preview. */
 function preview(t) {
-  const identity = makeIdentity({ seed: 12345 });
+  const identity = makeIdentity({ seed: 12345, kind: t.kind });
   const req = build(t, identity);
   return { identity, request: req };
 }

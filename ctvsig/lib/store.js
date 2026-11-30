@@ -26,11 +26,6 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file);
 }
 
-function appendLine(file, obj) {
-  ensureDir(file);
-  fs.appendFileSync(file, `${JSON.stringify(obj)}\n`);
-}
-
 function readLines(file, limit = 0) {
   if (!fs.existsSync(file)) return [];
   const text = fs.readFileSync(file, 'utf8');
@@ -51,4 +46,119 @@ function trimLog(file, maxRows) {
 
 const nowIso = () => new Date().toISOString();
 
-module.exports = { ensureDir, readJson, writeJson, appendLine, trimLog, readLines, nowIso };
+/**
+ * Append stream for hot logs. `fs.appendFileSync` opens and closes the file on
+ * every row, which costs ~0.7ms on Windows and caps throughput around 1400/s.
+ * Keeping one descriptor open makes an append a single write.
+ */
+const openAppenders = new Map();
+
+function appendLine(file, obj) {
+  ensureDir(file);
+  let fd = openAppenders.get(file);
+  if (fd === undefined) {
+    fd = fs.openSync(file, 'a');
+    openAppenders.set(file, fd);
+  }
+  fs.writeSync(fd, `${JSON.stringify(obj)}\n`);
+}
+
+/** Drop a cached descriptor — needed before replacing the file under it. */
+function releaseAppender(file) {
+  const fd = openAppenders.get(file);
+  if (fd === undefined) return;
+  try {
+    fs.closeSync(fd);
+  } catch {
+    /* already gone */
+  }
+  openAppenders.delete(file);
+}
+
+/** Count lines without splitting the whole file into one giant string. */
+function countLines(file) {
+  if (!fs.existsSync(file)) return 0;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (!size) return 0;
+    const buf = Buffer.allocUnsafe(1 << 20);
+    let lines = 0;
+    let pos = 0;
+    let lastByte = 0x0a;
+    while (pos < size) {
+      const n = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (!n) break;
+      for (let i = 0; i < n; i++) if (buf[i] === 0x0a) lines++;
+      lastByte = buf[n - 1];
+      pos += n;
+    }
+    // a trailing unterminated line still counts as one
+    if (lastByte !== 0x0a) lines++;
+    return lines;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Copy the last `keep` lines of `src` to `dest`, scanning backwards from the
+ * end in growing chunks so a multi-hundred-megabyte log is never fully in
+ * memory. The cut always lands on a line start.
+ */
+function copyTail(src, dest, keep) {
+  if (!fs.existsSync(src)) {
+    fs.writeFileSync(dest, '');
+    return 0;
+  }
+  const fd = fs.openSync(src, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const total = countLines(src);
+    if (total <= keep) {
+      fs.writeFileSync(dest, size ? fs.readFileSync(src) : '');
+      return total;
+    }
+    let start = 0;
+    let chunk = 1 << 16;
+    let lines = 0;
+    let pos = size;
+    scan: while (pos > 0) {
+      const span = Math.min(chunk, pos);
+      pos -= span;
+      const b = Buffer.allocUnsafe(span);
+      fs.readSync(fd, b, 0, span, pos);
+      for (let i = span - 1; i >= 0; i--) {
+        if (b[i] !== 0x0a) continue;
+        lines++;
+        // one newline beyond the kept rows marks the boundary
+        if (lines > keep) {
+          start = pos + i + 1;
+          break scan;
+        }
+      }
+      chunk = Math.min(chunk * 2, 1 << 24);
+    }
+    const out = fs.openSync(dest, 'w');
+    try {
+      const b = Buffer.allocUnsafe(1 << 24);
+      let at = start;
+      while (at < size) {
+        const n = fs.readSync(fd, b, 0, Math.min(b.length, size - at), at);
+        if (!n) break;
+        fs.writeSync(out, b, 0, n);
+        at += n;
+      }
+    } finally {
+      fs.closeSync(out);
+    }
+    return keep;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+module.exports = {
+  ensureDir, readJson, writeJson, appendLine, releaseAppender, trimLog, readLines, nowIso,
+  countLines, copyTail,
+};

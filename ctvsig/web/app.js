@@ -9,9 +9,11 @@ const el = (tag, cls, text) => {
   if (text != null) n.textContent = text;
   return n;
 };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let meta = { fields: [], platforms: [], geos: [] };
 let templates = [];
+let fillSeq = 0;
 let currentTpl = null;
 let lastFocus = null;
 let checkTotal = 0;
@@ -49,7 +51,6 @@ $$('#tabs button').forEach((b) => b.addEventListener('click', () => {
   $$('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
   $$('.tab').forEach((t) => t.classList.toggle('on', t.id === `tab-${b.dataset.tab}`));
   if (b.dataset.tab === 'proxy') loadProxies();
-  if (b.dataset.tab === 'ident') loadIdentities();
   if (b.dataset.tab === 'stats') loadStats();
   if (b.dataset.tab === 'log') loadLog(true);
   if (b.dataset.tab === 'tpl') loadTemplates();
@@ -60,8 +61,6 @@ $$('#tabs button').forEach((b) => b.addEventListener('click', () => {
 async function boot() {
   meta = await api('/api/meta');
   fillGeos($('#run-geo'), true);
-  fillGeos($('#gen-geo'), true);
-  for (const p of meta.platforms) $('#gen-os').append(Object.assign(el('option', '', p), { value: p }));
   drawer.renderFields('');
   await loadTemplates();
   $('#live').classList.add('on');
@@ -72,64 +71,6 @@ function fillGeos(sel, withAll) {
   if (withAll) sel.append(Object.assign(el('option', '', '全部地区'), { value: 'all' }));
   for (const g of meta.geos) sel.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
 }
-
-/* ---------------- identity ---------------- */
-
-$('#gen-go').addEventListener('click', async () => {
-  try {
-    const count = Number($('#gen-count').value) || 1;
-    const geo = $('#gen-geo').value;
-    const body = { count, os: $('#gen-os').value || undefined, useProxies: $('#gen-proxy').checked };
-    if (!body.useProxies && geo !== 'all') body.cc = geo;
-    const out = await api('/api/identities/generate', { method: 'POST', body });
-    $('#gen-out').textContent = `生成 ${out.rows.length} 条${out.note ? `（${out.note}）` : ''}`;
-    toast(`已生成 ${out.rows.length} 条身份`);
-    loadIdentities();
-  } catch (err) {
-    $('#gen-out').textContent = err.message;
-    toast(err.message, true);
-  }
-});
-
-async function loadIdentities() {
-  const status = $('#ident-filter').value;
-  const q = $('#ident-q').value;
-  const data = await api(`/api/identities?status=${status}&q=${encodeURIComponent(q)}&limit=200`);
-  $('#ident-count').textContent = `${data.free} 未用 / ${data.total} 共`;
-  const body = $('#ident-tbl tbody');
-  body.innerHTML = '';
-  for (const r of data.rows) {
-    const tr = el('tr');
-    tr.append(el('td', '', r.geo), el('td', '', r.ip), el('td', '', r.lang), el('td', '', `${r.platform} · ${r.model}`),
-      el('td', 'mono', '') /* placeholder */, el('td', '', r.consumed ? '已用' : '未用'));
-    tr.children[4].append(el('span', '', (r.ua || '').replace(/^Mozilla\/5\.0 /, '')));
-    const del = el('button', 'mini', '删');
-    del.addEventListener('click', async () => {
-      await api('/api/identities', { method: 'DELETE', body: { ids: [r.id] } });
-      loadIdentities();
-    });
-    const open = el('button', 'mini', '详情');
-    open.addEventListener('click', () => showIdentity(r));
-    const td = el('td');
-    td.append(open, del);
-    tr.append(td);
-    tr.title = `${r.id} · ${r.ip_source}`;
-    body.append(tr);
-  }
-}
-
-function showIdentity(r) {
-  const lines = [`编号 ${r.id}`, `地区 ${r.geo}  IP ${r.ip} (${r.ip_source})`, `语言 ${r.lang}  时区 ${r.tz}`, `平台 ${r.platform}  型号 ${r.brand} ${r.model}`, `UA ${r.ua}`];
-  drawer.setPreview(lines.join('\n'));
-}
-
-$('#ident-filter').addEventListener('change', loadIdentities);
-$('#ident-q').addEventListener('input', () => { clearTimeout(window._q); window._q = setTimeout(loadIdentities, 250); });
-$('#ident-del-used').addEventListener('click', async () => {
-  await api('/api/identities', { method: 'DELETE', body: { all: true, confirm: true, consumedOnly: true } });
-  toast('已删除已用身份');
-  loadIdentities();
-});
 
 /* ---------------- proxies ---------------- */
 
@@ -216,6 +157,85 @@ async function loadTemplates() {
   const runSel = $('#run-template');
   runSel.innerHTML = '';
   for (const t of templates) runSel.append(Object.assign(el('option', '', t.name), { value: t.id }));
+  loadFill();
+}
+
+/* Fill preview for the send screen: which slots are fixed, which get
+ * substituted, and by what. Identities are minted per signal, so this is the
+ * only place the request shape is shown before a run. */
+async function loadFill() {
+  const box = $('#run-fill');
+  const id = $('#run-template').value;
+  if (!id) {
+    box.innerHTML = '';
+    return;
+  }
+  const seq = ++fillSeq;
+  const cc = $('#run-geo').value;
+  box.innerHTML = '<p class="hint">预览中…</p>';
+  let data;
+  try {
+    data = await api(`/api/templates/${encodeURIComponent(id)}/fill`, { method: 'POST', body: { cc } });
+  } catch (err) {
+    if (seq === fillSeq) box.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+    return;
+  }
+  if (seq !== fillSeq) return; // a newer selection already ran
+  box.innerHTML = '';
+
+  const head = el('div', 'fill-head');
+  head.append(el('b', '', `${data.method} ${data.base}`));
+  if (data.identity) {
+    head.append(el('span', 'meta', `样本身份 ${data.identity.geo} · ${data.identity.ip}`));
+  }
+  const toggle = el('button', 'mini', '收起');
+  head.append(toggle);
+  const bodyBox = el('div', 'fill-body');
+  toggle.addEventListener('click', () => {
+    const off = bodyBox.classList.toggle('hidden');
+    toggle.textContent = off ? '展开' : '收起';
+  });
+  box.append(head, bodyBox);
+
+  const legend = el('p', 'hint');
+  legend.innerHTML = '<span class="tag fixed">固定</span> 原样发出 · <span class="tag sub">替换</span> 每次发射按身份填充';
+  bodyBox.append(legend);
+  if ($('#run-geo').value === 'all') legend.append(el('span', 'meta', ' · 地区选“全部”时每条国别随机，此处只是一例'));
+
+  const row = (label, cell, kind) => {
+    const r = el('div', `fill-row ${kind}`);
+    r.append(el('span', 'fill-name', label), el('span', 'fill-val', cell.out || '—'));
+    if (cell.filled) {
+      r.append(el('span', 'tag sub', `← ${cell.by.map((b) => `{{${b}}}`).join(' ')}`));
+      if (cell.raw !== cell.out) r.append(el('span', 'fill-raw', `原值 ${cell.raw}`));
+    } else {
+      r.append(el('span', 'tag fixed', '固定'));
+    }
+    return r;
+  };
+
+  const q = el('div');
+  q.append(el('h4', '', '查询参数'));
+  if (!data.query.length) q.append(el('p', 'hint', '无'));
+  data.query.forEach((c) => q.append(row(c.name, c, c.filled ? 'is-sub' : 'is-fixed')));
+
+  const h = el('div');
+  h.append(el('h4', '', '请求头'));
+  if (!data.headers.length) h.append(el('p', 'hint', '无'));
+  data.headers.forEach((c) => h.append(row(c.name, c, c.filled ? 'is-sub' : 'is-fixed')));
+
+  bodyBox.append(q, h);
+
+  if (data.body) {
+    const b = el('div');
+    b.append(el('h4', '', `正文（${data.body.type}）`));
+    b.append(row('body', data.body, data.body.filled ? 'is-sub' : 'is-fixed'));
+    bodyBox.append(b);
+  }
+
+  const ok = el('p', 'hint');
+  ok.textContent = `成功判据：HTTP ${data.success.status}${data.success.body ? ` 且正文含 “${data.success.body}”` : ''}`;
+  bodyBox.append(ok);
 }
 
 $('#tpl-list').addEventListener('change', (e) => {
@@ -226,6 +246,7 @@ $('#tpl-list').addEventListener('change', (e) => {
 function openTemplate(t) {
   currentTpl = t.id;
   $('#t-name').value = t.name;
+  $('#t-kind').value = t.kind || 'ctv';
   $('#t-url').value = t.url;
   $('#t-method').value = t.method;
   $('#t-status').value = t.successStatus;
@@ -290,6 +311,7 @@ $('#tpl-save').addEventListener('click', async () => {
     name: $('#t-name').value,
     url: $('#t-url').value,
     method: $('#t-method').value,
+    kind: $('#t-kind').value,
     successStatus: $('#t-status').value,
     successBody: $('#t-sbody').value,
     bodyType: $('#t-bodytype').value,
@@ -373,6 +395,9 @@ function insert(text) {
 $('#field-search').addEventListener('input', (e) => drawer.renderFields(e.target.value));
 
 /* ---------------- run ---------------- */
+
+$('#run-template').addEventListener('change', loadFill);
+$('#run-geo').addEventListener('change', loadFill);
 
 $('#run-spread').addEventListener('change', (e) => {
   $('#run-delay-wrap').classList.toggle('hidden', e.target.checked);

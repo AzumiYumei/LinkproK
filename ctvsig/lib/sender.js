@@ -12,7 +12,13 @@ const template = require('./template');
 
 async function sendSignal({ tpl, identity, proxy, timeout = 25000 }) {
   const started = Date.now();
-  const req = template.build(tpl, identity);
+  // one-shot handles: a stored identity may be reused, a signal may not be
+  const fresh = {
+    ...identity,
+    sub1: `LNK-${require('crypto').randomBytes(6).toString('hex')}`,
+    clickid: require('crypto').randomUUID(),
+  };
+  const req = template.build(tpl, fresh);
 
   const headers = { ...req.headers };
   const hasXff = Object.keys(headers).some((k) => k.toLowerCase() === 'x-forwarded-for');

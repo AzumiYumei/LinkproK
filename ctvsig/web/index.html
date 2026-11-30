@@ -15,7 +15,6 @@
   </div>
   <nav id="tabs">
     <button data-tab="run" class="on">发射</button>
-    <button data-tab="ident">身份库</button>
     <button data-tab="proxy">代理池</button>
     <button data-tab="tpl">模板</button>
     <button data-tab="stats">统计</button>
@@ -30,6 +29,7 @@
       <div class="card">
         <h2>运行配置</h2>
         <label>模板<select id="run-template"></select></label>
+        <div id="run-fill" class="fill-box"></div>
         <div class="row">
           <label>地区<select id="run-geo"></select></label>
           <label>数量<input id="run-count" type="number" min="1" max="200000" value="200"></label>
@@ -75,20 +75,20 @@
   <!-- ============ 身份库 ============ -->
   <section id="tab-ident" class="tab">
     <div class="card">
-      <h2>生成身份</h2>
-      <p class="hint">每条记录是一整户虚构电视：IP、地区、语言、时区、品牌、型号、系统、UA 相互对应，并附映射键（含请求头键）。你用哪些由模板决定。</p>
+      <h2>试生成身份</h2>
+      <p class="hint">每条是一整户虚构电视：IP、地区、语言、时区、品牌、型号、系统、UA 相互对应，并附映射键（含请求头键）。这里只是试看，不留库存——真正发信号时每条会即时生成一份，用完即弃。</p>
       <div class="row">
         <label>数量<input id="gen-count" type="number" min="1" max="5000" value="20"></label>
         <label>地区<select id="gen-geo"></select></label>
         <label>系统<select id="gen-os"><option value="">不限</option></select></label>
       </div>
       <label class="chk"><input id="gen-proxy" type="checkbox"> 用代理真实出口当 IP（地区跟随出口）</label>
-      <div class="row"><button id="gen-go" class="primary">生成</button></div>
+      <div class="row"><button id="gen-go" class="primary">试生成</button></div>
       <div id="gen-out" class="meta"></div>
     </div>
     <div class="card">
       <div class="row between">
-        <h2>已生成 <span id="ident-count" class="pill"></span></h2>
+        <h2>最近生成 <span id="ident-count" class="pill"></span></h2>
         <div class="row">
           <select id="ident-filter">
             <option value="free">未使用</option><option value="used">已使用</option><option value="">全部</option>
@@ -138,7 +138,10 @@
           <select id="tpl-list"></select>
         </div>
         <div id="tpl-form">
-          <label>名称<input id="t-name" placeholder="如 flickreels-ctv-tizen"></label>
+          <div class="row">
+            <label>名称<input id="t-name" placeholder="如 flickreels-vta-mobile"></label>
+            <label>设备形态<select id="t-kind"><option value="ctv">电视 CTV</option><option value="mobile">手机 Android</option></select></label>
+          </div>
           <label>接口地址<input id="t-url" placeholder="https://impressions.example.com/xxxx"></label>
           <div class="row">
             <label>方法<select id="t-method"><option>GET</option><option>POST</option></select></label>

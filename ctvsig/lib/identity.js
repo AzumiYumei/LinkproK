@@ -90,10 +90,46 @@ const SHELLS = {
       'Mozilla/5.0 (Linux; Android 10; Chromecast) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.166 Safari/537.36 CrKey/1.54.250000',
     ]);
   },
+  android(r, lang, model, osv) {
+    const os = osv || pick(r, [9, 10, 11, 12, 13, 14]);
+    const chrome = `${int(r, 96, 129)}.0.${int(r, 4000, 6800)}.${int(r, 60, 210)}`;
+    return `Mozilla/5.0 (Linux; Android ${os}; ${model}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Mobile Safari/537.36`;
+  },
 };
 
 /** Chromecast and Fire TV report a short hardware token, not the marketing name. */
 const SHORT_MODEL = { cast: (m) => (m === 'Chromecast' ? 'Chromecast' : m), fireos: () => 'AFTMM', roku: (m) => m };
+
+/* ---------- handset population (what a plain VTA impression runs on) ---------- */
+const HANDSETS = {
+  US: [['samsung', 'SM-A155U'], ['samsung', 'SM-G991U'], ['Google', 'Pixel 7'], ['motorola', 'moto g 5G'], ['OnePlus', 'LE2125'], ['TCL', '5185'], ['BLU', 'G91']],
+  GB: [['samsung', 'SM-A155F'], ['Google', 'Pixel 7a'], ['motorola', 'moto g54'], ['Nokia', 'G42'], ['Xiaomi', 'Redmi Note 12']],
+  CA: [['samsung', 'SM-A155W'], ['Google', 'Pixel 6a'], ['motorola', 'moto g 5G'], ['TCL', '5185']],
+  AU: [['samsung', 'SM-A155F'], ['Google', 'Pixel 7a'], ['Xiaomi', 'Redmi Note 12'], ['OPPO', 'CPH2269']],
+  DE: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi Note 12'], ['motorola', 'moto g54'], ['Nokia', 'G42']],
+  FR: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi Note 12'], ['Wiko', 'Power U10'], ['motorola', 'moto g54']],
+  ES: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['motorola', 'moto g54'], ['TCL', '5185']],
+  IT: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['motorola', 'moto g54'], ['OPPO', 'CPH2269']],
+  NL: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['Google', 'Pixel 7a']],
+  BR: [['motorola', 'moto g54'], ['samsung', 'SM-A155M'], ['Xiaomi', 'Redmi Note 12'], ['realme', 'RMX3630'], ['TCL', '5185']],
+  MX: [['motorola', 'moto g54'], ['samsung', 'SM-A155M'], ['Xiaomi', 'Redmi 12'], ['Nokia', 'G42']],
+  AR: [['motorola', 'moto g54'], ['samsung', 'SM-A155M'], ['Xiaomi', 'Redmi Note 12']],
+  IN: [['Redmi', '22120RN86'], ['samsung', 'SM-A155F'], ['realme', 'RMX3630'], ['vivo', 'V2231'], ['OPPO', 'CPH2477'], ['Infinix', 'X6819']],
+  ID: [['Redmi', '22120RN86'], ['samsung', 'SM-A155F'], ['OPPO', 'CPH2477'], ['realme', 'RMX3630'], ['Infinix', 'X6819']],
+  PH: [['Redmi', '22120RN86'], ['samsung', 'SM-A155F'], ['realme', 'RMX3630'], ['TECNO', 'KI5']],
+  VN: [['Redmi', '22120RN86'], ['samsung', 'SM-A155F'], ['OPPO', 'CPH2477'], ['vivo', 'V2231']],
+  TH: [['samsung', 'SM-A155F'], ['Redmi', '22120RN86'], ['OPPO', 'CPH2477'], ['realme', 'RMX3630']],
+  TR: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi Note 12'], ['OPPO', 'CPH2477'], ['TECNO', 'KI5']],
+  PL: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['motorola', 'moto g54']],
+  JP: [['samsung', 'SM-A155F'], ['Google', 'Pixel 7a'], ['Xiaomi', 'Redmi Note 12'], ['Sony', 'XQ-DQ44']],
+  KR: [['samsung', 'SM-A155N'], ['Google', 'Pixel 7a'], ['Xiaomi', 'Redmi Note 12']],
+  SA: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['TECNO', 'KI5'], ['Infinix', 'X6819']],
+  AE: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi Note 12'], ['TECNO', 'KI5']],
+  EG: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['TECNO', 'KI5'], ['Infinix', 'X6819']],
+  ZA: [['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12'], ['TECNO', 'KI5']],
+  NG: [['TECNO', 'KI5'], ['Infinix', 'X6819'], ['samsung', 'SM-A155F'], ['Xiaomi', 'Redmi 12']],
+};
+const HAND_OS = [9, 10, 11, 12, 13, 14];
 
 /* ---------- generation ---------- */
 
@@ -131,20 +167,33 @@ function makeIdentity(opts = {}) {
   const tz = geo.timezone(p, r);
   const org = pick(r, geo.ORGS[cc] || geo.ORGS.US);
 
-  const allowed = Object.keys(p.model);
-  const brand = opts.os ? brandWithOs(p, opts.os, r) || pick(r, allowed) : pick(r, allowed);
-  const [model, shell] = pick(r, p.model[brand]);
+  const isMobile = (opts.kind || 'ctv') === 'mobile';
+  let brand;
+  let model;
+  let shell;
+  if (isMobile) {
+    // a handset: the plain VTA shape — real cheap phone, real Android release
+    [brand, model] = pick(r, HANDSETS[cc] || HANDSETS.US);
+    shell = 'android';
+    opts.osVersion = pick(r, HAND_OS);
+  } else {
+    const allowed = Object.keys(p.model);
+    brand = opts.os ? brandWithOs(p, opts.os, r) || pick(r, allowed) : pick(r, allowed);
+    [model, shell] = pick(r, p.model[brand]);
+  }
 
   const ip = opts.ip || (opts.ipProxy ? opts.ipProxy : geo.address(p, r));
-  const isMobile = false;
 
-  const modelOut = (SHORT_MODEL[shell] || ((m) => m))(model);
-  const ua = SHELLS[shell](r, lang, modelOut);
+  const modelOut = isMobile ? model : (SHORT_MODEL[shell] || ((m) => m))(model);
+  const ua = SHELLS[shell](r, lang, modelOut, opts.osVersion);
 
   const gid = uuid(r);
-  const [w, h] = pick(r, [[1280, 720], [1366, 768], [1920, 1080], [1920, 1080], [1920, 1080], [2560, 1440], [3840, 2160]]);
+  const [w, h] = isMobile
+    ? pick(r, [[360, 800], [360, 780], [393, 873], [412, 915], [720, 1600]])
+    : pick(r, [[1280, 720], [1366, 768], [1920, 1080], [1920, 1080], [1920, 1080], [2560, 1440], [3840, 2160]]);
   const rec = {
     id: null,
+    kind: isMobile ? 'mobile' : 'ctv',
     geo: cc,
     ip,
     ip_source: src,
@@ -158,7 +207,7 @@ function makeIdentity(opts = {}) {
     brand,
     model: modelOut,
     os: shell,
-    os_version: String(pick(r, { tizen: [5, 6], webos: [5, 6], roku: [10, 11], androidtv: [9, 10, 11, 12], fireos: [7, 8, 9], cast: [10] }[shell] || [10])),
+    os_version: isMobile ? String(opts.osVersion) : String(pick(r, { tizen: [5, 6], webos: [5, 6], roku: [10, 11], androidtv: [9, 10, 11, 12], fireos: [7, 8, 9], cast: [10] }[shell] || [10])),
     screen: `${w}x${h}`,
     device_id: gid,
     gaid: gid.replace(/-/g, ''),
@@ -168,18 +217,21 @@ function makeIdentity(opts = {}) {
     sdk_version: `${int(r, 6, 9)}.${int(r, 0, 9)}.${int(r, 0, 9)}`,
     carrier: isMobile ? org : null,
     isp: org,
-    mtu: geo.mtu(r),
+    mtu: isMobile ? 1370 + Math.floor(r() * 60) : geo.mtu(r),
     mac: Array.from({ length: 6 }, () => hex(r, 2).toUpperCase()).join(':'),
     dnt: pick(r, [0, 0, 0, 1]),
-    connect_type: pick(r, [0, 0, 1]),
-    device_type: 3,
+    connect_type: isMobile ? pick(r, [2, 2, 1, 0]) : pick(r, [0, 0, 1]),
+    device_type: isMobile ? pick(r, [1, 1, 3]) : 3,
     keepalive: 0,
     fs: null,
     ciphers: geo.CIPHERS.join(':'),
-    display: pick(r, ['none', 'none', 'none', 'touch']),
-    dpr: pick(r, [1, 1, 1, 1.5]),
+    display: isMobile ? pick(r, ['touch', 'touch', 'none']) : pick(r, ['none', 'none', 'none', 'touch']),
+    dpr: isMobile ? pick(r, [2, 2.5, 3, 3.5]) : pick(r, [1, 1, 1, 1.5]),
     installed_at: null,
     household_id: `hh_${hex(r, 10)}`,
+    // one-shot per-signal handles; the sender mints a fresh pair per delivery
+    sub1: opts.sub1 || `LNK-${hex(r, 12)}`,
+    clickid: opts.clickid || uuid(r),
     created_at: new Date().toISOString(),
     label: `${cc} ${brand} ${modelOut}`,
     status: 'active',
@@ -204,7 +256,7 @@ function brandWithOs(p, os, r) {
 
 /* ---------- derived / key mapping ---------- */
 
-const SHORT = /^(hn|hwu|dg)$/;
+const SHORT = /^(hn|hwu|dg|sub1|clickid|kind)$/;
 
 /** Canonical field -> on-the-wire header name, for the fields a TV request
  * normally carries. Everything else can be bound as a query key as-is. */
@@ -241,6 +293,9 @@ const HEADER_MAP = {
   brand: 'X-Brand',
   household_id: 'X-Household-Id',
   app_id: 'X-App-Id',
+  sub1: 'X-Sub1',
+  clickid: 'X-Clickid',
+  kind: 'X-Kind',
 };
 const HEADER_KEYS = new Set(Object.values(HEADER_MAP).map((v) => v.toLowerCase()));
 
@@ -248,7 +303,7 @@ const HEADER_KEYS = new Set(Object.values(HEADER_MAP).map((v) => v.toLowerCase()
 const ALIAS = {
   af_ua: 'ua', af_ip: 'ip', af_lang: 'lang', af_model: 'model', af_os: 'os',
   af_os_version: 'os_version', af_device_id: 'device_id', af_gps_adid: 'gaid',
-  app_id: 'app_id', sdk: 'sdk_version',
+  app_id: 'app_id', sdk: 'sdk_version', af_sub1: 'sub1', af_clickid: 'clickid', click_id: 'clickid',
 };
 
 const FIELD_RULES = {
