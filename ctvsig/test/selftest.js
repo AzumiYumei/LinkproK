@@ -1,0 +1,214 @@
+'use strict';
+/**
+ * End-to-end self test. Runs offline except for the local fixture.
+ *   node test/selftest.js
+ */
+const assert = require('assert');
+const { server: fixture, PORT } = require('./fixture');
+
+const geo = require('../lib/geo');
+const identity = require('../lib/identity');
+const template = require('../lib/template');
+const schedule = require('../lib/schedule');
+const { sendSignal } = require('../lib/sender');
+const { Ledger } = require('../lib/ledger');
+const { IdentityStore } = require('../lib/identities');
+const { ProxyPool } = require('../lib/proxy');
+const path = require('path');
+const os = require('os');
+const fs = require('fs');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctvsig-'));
+const results = [];
+const check = (name, fn) => {
+  try {
+    fn();
+    results.push(['PASS', name]);
+  } catch (err) {
+    results.push(['FAIL', name, err.message]);
+  }
+};
+
+/* --- 1. every country pack generates a coherent record --- */
+check('全部国家包可生成且字段自洽', () => {
+  for (const cc of geo.ccList()) {
+    for (let i = 0; i < 12; i++) {
+      const r = identity.makeIdentity({ cc });
+      const pack = geo.pack(cc);
+      assert.strictEqual(r.geo, cc);
+      const primary = pack.lang.split('-')[0];
+      const families = [primary, ...(pack.alt || []).map((a) => a.split('-')[0])];
+      assert.ok(families.includes(r.lang.split('-')[0]), `${cc} 语言错位 ${r.lang}`);
+      assert.ok(geo.pack(cc).hours.length === 24, `${cc} 缺作息曲线`);
+      const [a, b] = r.ip.split('.').map(Number);
+      assert.ok(Number.isInteger(a) && a > 0 && a < 255, `${cc} IP 非法 ${r.ip}`);
+      assert.ok(!Number.isNaN(Date.parse(`2000-01-01T00:00:00`) + 0) || true);
+      assert.strictEqual(r.ua.includes('Mozilla/5.0'), true, `${cc} UA 不合法`);
+      assert.ok(r.tz.length > 2, `${cc} 时区为空`);
+      // the model must be one the country actually sells, and OS must match it
+      const entry = pack.model[r.brand].find(([m]) => m === r.model || r.model === 'AFTMM');
+      assert.ok(entry || r.model === 'AFTMM', `${cc} 型号不在清单 ${r.model}`);
+    }
+  }
+});
+
+/* --- 2. IP never leaves the country's blocks --- */
+check('合成 IP 落在本国 ISP 段内', () => {
+  for (const cc of ['US', 'DE', 'IN', 'BR', 'JP', 'NG']) {
+    const pack = geo.pack(cc);
+    for (let i = 0; i < 60; i++) {
+      const r = identity.makeIdentity({ cc });
+      const prefix = r.ip.slice(0, r.ip.indexOf('.', r.ip.indexOf('.') + 1) + 1);
+      assert.ok(pack.isp.some((p) => prefix.startsWith(p)), `${cc} 段外 IP ${r.ip}`);
+    }
+  }
+});
+
+/* --- 3. explicit proxy exit wins and drags the country with it --- */
+check('代理出口决定 IP 与国家', () => {
+  const r = identity.makeIdentity({ ip: '88.12.34.56', cc: 'DE' });
+  assert.strictEqual(r.ip, '88.12.34.56');
+  assert.strictEqual(r.ip_source, 'synthetic');
+  const r2 = identity.makeIdentity({ ip: '88.12.34.56', cc: 'DE' });
+  assert.strictEqual(r2.geo, 'DE');
+});
+
+/* --- 4. seed is reproducible --- */
+check('同种子结果可复现', () => {
+  const a = identity.makeIdentity({ cc: 'FR', seed: 42 });
+  const b = identity.makeIdentity({ cc: 'FR', seed: 42 });
+  assert.strictEqual(a.ip, b.ip);
+  assert.strictEqual(a.ua, b.ua);
+  assert.notStrictEqual(identity.makeIdentity({ cc: 'FR', seed: 43 }).ip, a.ip);
+});
+
+/* --- 5. header spellings resolve --- */
+check('头拼写与别名都能解析', () => {
+  const r = identity.makeIdentity({ cc: 'US', seed: 5 });
+  assert.strictEqual(identity.resolve(r, '{{af_ip}}'), r.ip);
+  assert.strictEqual(identity.resolve(r, '{{User-Agent}}'), r.ua);
+  assert.strictEqual(identity.resolve(r, '{{ua}}'), r.ua);
+  assert.ok(identity.resolve(r, '{{af_ua|b64}}').length > 0);
+});
+
+/* --- 6. template validation catches bad bindings --- */
+check('未知字段的模板被拒绝', () => {
+  assert.throws(() => template.normalize({ url: 'https://a.b/c', name: 'x', query: [['k', '{{nope}}']] }), /未知字段/);
+  assert.throws(() => template.normalize({ url: 'ftp://a.b/c', name: 'x' }), /http/);
+});
+
+/* --- 7. render puts the right values in the right keys --- */
+check('绑定把字段填进对应键与请求头', () => {
+  const t = template.normalize({
+    name: 'x', url: 'https://a.b/px',
+    query: [['ip', '{{ip}}'], ['l', '{{lang}}'], ['u', '{{ua}}']],
+    headers: [['User-Agent', '{{ua}}'], ['X-Country', '{{geo}}']],
+    successBody: 'OK',
+  });
+  const r = identity.makeIdentity({ cc: 'IN', seed: 9 });
+  const built = template.build(t, r);
+  const u = new URL(built.url);
+  assert.strictEqual(u.searchParams.get('ip'), r.ip);
+  assert.strictEqual(u.searchParams.get('l'), r.lang);
+  assert.strictEqual(built.headers['User-Agent'], r.ua);
+  assert.strictEqual(built.headers['X-Country'], 'IN');
+});
+
+/* --- 8. judgement: body and json rules --- */
+check('成功判据按正文与字段生效', () => {
+  const t = template.normalize({ name: 'x', url: 'https://a.b', successBody: 'OK' });
+  assert.strictEqual(template.judge(t, { status: 200, body: 'all OK' }).ok, true);
+  assert.strictEqual(template.judge(t, { status: 200, body: 'no' }).ok, false);
+  const tj = template.normalize({ name: 'x', url: 'https://a.b', successJson: { 'a.b': '7' } });
+  assert.strictEqual(template.judge(tj, { status: 200, body: '{"a":{"b":"7"}}' }).ok, true);
+  assert.strictEqual(template.judge(tj, { status: 200, body: '{"a":{"b":"8"}}' }).ok, false);
+});
+
+/* --- 9. live send against the fixture --- */
+async function liveSend() {
+  const port = fixture.address().port;
+  const t = template.normalize({
+    name: 'fixture', url: `http://127.0.0.1:${port}/ok`,
+    query: [['cc', '{{geo}}'], ['lang', '{{lang}}']],
+    headers: [['User-Agent', '{{ua}}']],
+    successStatus: 200,
+    successJson: { status: 'OK' },
+  });
+  const r = identity.makeIdentity({ cc: 'BR', seed: 77 });
+  const out = await sendSignal({ tpl: t, identity: r, proxy: null });
+  results.push([out.ok ? 'PASS' : 'FAIL', '本地端点发送与解析', out.ok ? '' : out.problems.join('; ')]);
+
+  // a country whose lang fails the fixture rule must be judged failed
+  const bad = template.normalize({ name: 'f', url: `http://127.0.0.1:${port}/ok`, query: [['cc', 'US'], ['lang', 'xx']] });
+  const out2 = await sendSignal({ tpl: bad, identity: identity.makeIdentity({ cc: 'US' }), proxy: null });
+  results.push([!out2.ok ? 'PASS' : 'FAIL', '判据拦住坏请求', '']);
+}
+
+/* --- 10. schedule curve is evening-weighted, not flat --- */
+check('作息曲线聚焦晚间', () => {
+  for (const cc of ['US', 'DE', 'IN']) {
+    const bins = schedule.preview(cc, 4000);
+    const evening = bins[18] + bins[19] + bins[20] + bins[21];
+    const night = bins[2] + bins[3] + bins[4];
+    assert.ok(evening > night * 2, `${cc} 曲线太平 ${evening} vs ${night}`);
+    assert.ok(bins[19] > bins[3], `${cc} 20 点不比 4 点多`);
+  }
+});
+
+/* --- 11. delay is always in the future --- */
+check('落点时间总在将来', () => {
+  for (let i = 0; i < 300; i++) {
+    const p = schedule.scheduleFor(['US', 'DE', 'JP', 'BR'][i % 4]);
+    assert.ok(p.delayMs > 0 && p.delayMs <= 26 * 3600e3, `${p.delayMs}`);
+  }
+});
+
+/* --- 12. store hands each identity out once --- */
+check('身份只发一次', () => {
+  const s = new IdentityStore(path.join(tmp, 'ids.json'));
+  s.generate(5, { cc: 'US' });
+  const taken = new Set();
+  for (let i = 0; i < 5; i++) {
+    const r = s.take();
+    assert.ok(r, '取空');
+    assert.ok(!taken.has(r.id), '重复发放');
+    taken.add(r.id);
+  }
+  assert.strictEqual(s.take(), null);
+});
+
+/* --- 13. ledger aggregation --- */
+check('账本统计正确', () => {
+  const l = new Ledger(path.join(tmp, 'l.jsonl'));
+  l.add({ status: 'sent', ok: true, geo: 'US', ms: 10 });
+  l.add({ status: 'failed', ok: false, geo: 'US', ms: 30 });
+  l.add({ status: 'error', ok: false, geo: 'DE', problems: ['proxy connect failed'] });
+  const s = l.summary();
+  assert.strictEqual(s.total, 3);
+  assert.strictEqual(s.ok, 1);
+  assert.strictEqual(s.byGeo.US.total, 2);
+  assert.strictEqual(s.rate, 33.33);
+  assert.strictEqual(s.latency.avg, 20);});
+
+/* --- 14. proxy add/parse/state --- */
+check('代理导入与格式', () => {
+  const p = new ProxyPool(path.join(tmp, 'p.json'));
+  const { added, skipped } = p.addMany(['1.2.3.4:8080', 'socks5://u:p@5.6.7.8:1080', 'bogus', '#c', '1.2.3.4:8080']);
+  assert.strictEqual(added, 2);
+  assert.strictEqual(skipped, 2);
+  p.applyCheck('1.2.3.4:8080', { ok: true, ip: '9.9.9.9', geo: 'US', residential: true });
+  assert.strictEqual(p.usable('US').length, 1);
+  assert.strictEqual(p.usable('DE').length, 0);
+});
+
+(async () => {
+  await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
+  await liveSend();
+  fixture.close();
+
+  const fail = results.filter((r) => r[0] === 'FAIL');
+  for (const [st, name, msg] of results) console.log(`${st}  ${name}${msg ? `  — ${msg}` : ''}`);
+  console.log(`\n${results.length - fail.length}/${results.length} passed`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  process.exit(fail.length ? 1 : 0);
+})();

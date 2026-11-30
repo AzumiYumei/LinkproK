@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "id": "flickreels-cta-gaid",
+  "app": {
+    "name": "FlickReels",
+    "package": "com.zyhwplatform.shortplay",
+    "store_id": "com.zyhwplatform.shortplay"
+  },
+  "arm": "cta_gaid",
+  "endpoint": {
+    "base": "https://flickreelsapp.onelink.me",
+    "path_prefix": "",
+    "template_id": "9hSQ"
+  },
+  "query": [
+    { "key": "af_xp", "value": "social" },
+    { "key": "pid", "value": "Social_tiktok_linkpro_10448" },
+    { "key": "c", "value": "linkpro-tk{zshi_2267339}" },
+    { "key": "deep_link_value", "value": "home_2267339_0_0_" },
+    { "key": "af_dp", "value": "playletszyhw://" },
+    { "key": "af_sub1", "value": "{{sub1}}" },
+    { "key": "af_ip", "value": "{{af_ip}}" },
+    { "key": "af_ua", "value": "{{af_ua}}" },
+    { "key": "af_model", "value": "{{af_model}}" },
+    { "key": "af_os_version", "value": "{{af_os_version}}" },
+    { "key": "redirect", "value": "false" },
+    { "key": "clickid", "value": "{{clickid}}" },
+    { "key": "advertising_id", "value": "{{gaid}}" }
+  ],
+  "headers": [
+    ["User-Agent", "{{af_ua}}"],
+    ["Accept", "*/*"],
+    ["Host", "flickreelsapp.onelink.me"],
+    ["Accept-Encoding", "identity"],
+    ["Connection", "close"]
+  ],
+  "markers": {
+    "sub1": "af_sub1",
+    "clickid": "clickid"
+  },
+  "identity": {
+    "ua": [
+      "Mozilla/5.0 (Linux; Android 8.1.0; Redmi 5 Plus) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.0.0 Mobile Safari/537.36"
+    ],
+    "model": ["Redmi 5 Plus"],
+    "os_version": ["8.1.0"],
+    "source_platform": "android",
+    "source_category": "smartphone"
+  },
+  "expect": {
+    "status": 200,
+    "body": "OK",
+    "echo": ["af_sub1", "clickid", "match_type"],
+    "forbid": []
+  },
+  "network": {
+    "signal_may_differ_from_device": true,
+    "af_ip_must_equal_device_egress": false
+  },
+  "lineage": {
+    "verified_baseline": "CVC-R-B002/CTA_GAID",
+    "verified_on": "2026-11-28"
+  },
+  "notes": "Deterministic arm: carries the real device GAID, so the match keys on the identifier instead of the IP. The only arm where af_ip need not equal the device egress."
+}

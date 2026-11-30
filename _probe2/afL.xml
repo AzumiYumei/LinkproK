@@ -1,0 +1,20 @@
+﻿<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <int name="AF_CACHE_VERSION" value="2" />
+    <string name="gcd">{&quot;retries&quot;:0,&quot;net&quot;:3965}</string>
+    <long name="prev_session_dur" value="1" />
+    <boolean name="ddl_sent" value="true" />
+    <long name="af_rc_max_age" value="86400" />
+    <string name="sentSuccessfully">true</string>
+    <int name="versionCode" value="101281" />
+    <string name="af_remote_config">eyJmZWF0dXJlcyI6e30sInZlciI6ImRlZmF1bHQudjEuMTYzNzE0OTUyOSJ9</string>
+    <string name="savedProperties">{&quot;waitForCustomerId&quot;:&quot;false&quot;,&quot;logLevel&quot;:&quot;0&quot;,&quot;AppUserId&quot;:&quot;79489678&quot;}</string>
+    <string name="AF_INSTALLATION">1795947243754-348370139417071192</string>
+    <boolean name="afUninstallToken_queued" value="false" />
+    <int name="appsFlyerCount" value="2" />
+    <long name="AppsFlyerTimePassedSincePrevLaunch" value="1795947261622" />
+    <boolean name="newGPReferrerSent" value="true" />
+    <long name="af_rc_timestamp" value="1795947255093" />
+    <string name="appsFlyerFirstInstall">2026-11-29_181412+0800</string>
+    <string name="attributionId">{&quot;af_status&quot;:&quot;Organic&quot;,&quot;af_message&quot;:&quot;organic install&quot;,&quot;is_first_launch&quot;:false}</string>
+</map>

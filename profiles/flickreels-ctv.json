@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "id": "flickreels-ctv",
+  "app": {
+    "name": "FlickReels",
+    "package": "com.zyhwplatform.shortplay",
+    "store_id": "com.zyhwplatform.shortplay"
+  },
+  "arm": "ctv",
+  "endpoint": {
+    "base": "https://impressions.onelink.me",
+    "path_prefix": "",
+    "template_id": "9hSQ"
+  },
+  "query": [
+    { "key": "af_xp", "value": "social" },
+    { "key": "pid", "value": "Social_tiktok_linkpro_10448" },
+    { "key": "c", "value": "linkpro-tk{zshi_2267339}" },
+    { "key": "deep_link_value", "value": "home_2267339_0_0_" },
+    { "key": "af_dp", "value": "playletszyhw://" },
+    { "key": "af_sub1", "value": "{{sub1}}" },
+    { "key": "af_viewthrough_lookback", "value": "24h" },
+    { "key": "af_ip", "value": "{{af_ip}}" },
+    { "key": "af_ua", "value": "{{af_ua}}" },
+    { "key": "af_xplatform", "value": "true" },
+    { "key": "af_xplatform_vt_lookback", "value": "72h" },
+    { "key": "af_source_platform", "value": "tizen" },
+    { "key": "af_source_device_category", "value": "tv" },
+    { "key": "clickid", "value": "{{clickid}}" }
+  ],
+  "headers": [
+    ["User-Agent", "{{af_ua}}"],
+    ["Accept", "*/*"],
+    ["Host", "impressions.onelink.me"],
+    ["Accept-Encoding", "identity"],
+    ["Connection", "close"]
+  ],
+  "markers": {
+    "sub1": "af_sub1",
+    "clickid": "clickid"
+  },
+  "identity": {
+    "ua": [
+      "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/3.0 TV Safari/537.36"
+    ],
+    "model": [],
+    "os_version": [],
+    "source_platform": "tizen",
+    "source_category": "tv"
+  },
+  "expect": {
+    "status": 200,
+    "body": "OK",
+    "echo": ["af_sub1", "clickid", "media_source", "campaign", "deep_link_value", "af_dp", "match_type", "af_source_platform", "af_source_device_category", "af_xplatform"],
+    "forbid": ["gps_adid", "advertising_id"]
+  },
+  "network": {
+    "signal_may_differ_from_device": true,
+    "af_ip_must_equal_device_egress": true
+  },
+  "lineage": {
+    "verified_baseline": "CVC-R-B002/CTV",
+    "verified_on": "2026-11-28",
+    "verified_device": "Redmi 5 Plus",
+    "mumu_confirmed": "2026-11-29",
+    "mumu_run": "_probe2/PASS.md"
+  },
+  "notes": "CTV/Tizen household impression. No identifier params: probabilistic by IP+UA. Verified end-to-end on MuMu with af_ip honoured over the TCP source."
+}

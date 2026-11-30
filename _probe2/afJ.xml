@@ -1,0 +1,18 @@
+﻿<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <int name="AF_CACHE_VERSION" value="2" />
+    <long name="prev_session_dur" value="14" />
+    <boolean name="ddl_sent" value="true" />
+    <long name="af_rc_max_age" value="86400" />
+    <string name="sentSuccessfully">true</string>
+    <string name="af_remote_config">eyJmZWF0dXJlcyI6e30sInZlciI6ImRlZmF1bHQudjEuMTYzNzE0OTUyOSJ9</string>
+    <int name="versionCode" value="101281" />
+    <string name="savedProperties">{&quot;waitForCustomerId&quot;:&quot;false&quot;,&quot;logLevel&quot;:&quot;0&quot;,&quot;AppUserId&quot;:&quot;79489678&quot;}</string>
+    <string name="AF_INSTALLATION">1795946320063-5310667263968966073</string>
+    <boolean name="afUninstallToken_queued" value="false" />
+    <int name="appsFlyerCount" value="2" />
+    <long name="af_rc_timestamp" value="1795946349658" />
+    <long name="AppsFlyerTimePassedSincePrevLaunch" value="1795946371108" />
+    <boolean name="newGPReferrerSent" value="true" />
+    <string name="appsFlyerFirstInstall">2026-11-29_175854+0800</string>
+</map>

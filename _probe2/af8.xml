@@ -1,0 +1,7 @@
+﻿adb.exe : Unknown id: /data/data/com.zyhwplatform.shortplay/shared_prefs/appsflyer-data.xml
+所在位置 行:2 字符: 1
++ & $ADB -s 127.0.0.1:16384 shell "su -c cat /data/data/com.zyhwplatfor ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Unknown id: /da...sflyer-data.xml:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 

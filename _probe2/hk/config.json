@@ -1,0 +1,20 @@
+{
+  "mixed-port": 17890,
+  "allow-lan": false,
+  "mode": "rule",
+  "log-level": "warning",
+  "external-controller": "127.0.0.1:17891",
+  "proxies": [
+    {
+      "name": "HK-Aliyun",
+      "type": "ss",
+      "server": "47.239.78.15",
+      "port": 18443,
+      "cipher": "aes-256-gcm",
+      "password": "jjwZFrogCqQF4PPww7Z84M8N6qbvU6rvxV79WTWa6NI",
+      "udp": false
+    }
+  ],
+  "proxy-groups": [{ "name": "PROXY", "type": "select", "proxies": ["HK-Aliyun"] }],
+  "rules": ["MATCH,PROXY"]
+}

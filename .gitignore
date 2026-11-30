@@ -1,0 +1,19 @@
+# runtime
+node_modules/
+*.tmp
+*.log
+
+# ctvsig runtime state (example template is tracked)
+ctvsig/data/*
+!ctvsig/data/templates.example.json
+
+# old CLI runtime ledger / claim pool
+data/ledger.jsonl
+data/claim-ips.json
+
+# probe artifacts: APKs and screenshots, bulk raw logs
+_probe/apk/
+_probe/*.png
+_probe2/*.apk
+_probe2/*.png
+_probe2/lc*.txt

@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ctvsig · CTV 归因信号台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="live"></span>
+    <strong>ctvsig</strong>
+    <span class="sub">CTV S2S 信号发射台</span>
+  </div>
+  <nav id="tabs">
+    <button data-tab="run" class="on">发射</button>
+    <button data-tab="ident">身份库</button>
+    <button data-tab="proxy">代理池</button>
+    <button data-tab="tpl">模板</button>
+    <button data-tab="stats">统计</button>
+    <button data-tab="log">明细</button>
+  </nav>
+</header>
+
+<main>
+  <!-- ============ 发射 ============ -->
+  <section id="tab-run" class="tab on">
+    <div class="grid2">
+      <div class="card">
+        <h2>运行配置</h2>
+        <label>模板<select id="run-template"></select></label>
+        <div class="row">
+          <label>地区<select id="run-geo"></select></label>
+          <label>数量<input id="run-count" type="number" min="1" max="200000" value="200"></label>
+        </div>
+        <div class="row">
+          <label>并发<input id="run-conc" type="number" min="1" max="400" value="24"></label>
+          <label>失败重试<input id="run-retry" type="number" min="0" max="5" value="1"></label>
+        </div>
+        <label class="chk"><input id="run-spread" type="checkbox" checked> 按当地作息曲线铺开（推荐）</label>
+        <label id="run-window-wrap">铺开窗口（小时，留空自动）<input id="run-window" type="number" min="0.05" max="24" step="0.05" placeholder="自动"></label>
+        <label id="run-delay-wrap" class="hidden">每条间隔（毫秒）<input id="run-delay" type="number" min="0" value="800"></label>
+        <p class="hint" id="run-hint"></p>
+        <div class="row">
+          <button id="run-start" class="primary">开始发射</button>
+          <button id="run-stop" disabled>停止</button>
+        </div>
+        <div id="run-current" class="meta"></div>
+      </div>
+      <div class="card">
+        <h2>实时</h2>
+        <div class="kpis small">
+          <div><b id="live-sent">0</b><span>成功</span></div>
+          <div><b id="live-fail">0</b><span>判失败</span></div>
+          <div><b id="live-err">0</b><span>异常</span></div>
+          <div><b id="live-left">0</b><span>待发</span></div>
+        </div>
+        <div class="bar"><i id="live-bar"></i></div>
+        <h3>当地小时分布</h3>
+        <canvas id="hour-canvas" height="90"></canvas>
+        <h3>信号流</h3>
+        <ul id="stream" class="stream"></ul>
+      </div>
+    </div>
+    <div class="card">
+      <h2>运行记录</h2>
+      <table class="tbl" id="runs-tbl">
+        <thead><tr><th>开始</th><th>模板</th><th>地区</th><th>进度</th><th>成功/失败</th><th>状态</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 身份库 ============ -->
+  <section id="tab-ident" class="tab">
+    <div class="card">
+      <h2>生成身份</h2>
+      <p class="hint">每条记录是一整户虚构电视：IP、地区、语言、时区、品牌、型号、系统、UA 相互对应，并附映射键（含请求头键）。你用哪些由模板决定。</p>
+      <div class="row">
+        <label>数量<input id="gen-count" type="number" min="1" max="5000" value="20"></label>
+        <label>地区<select id="gen-geo"></select></label>
+        <label>系统<select id="gen-os"><option value="">不限</option></select></label>
+      </div>
+      <label class="chk"><input id="gen-proxy" type="checkbox"> 用代理真实出口当 IP（地区跟随出口）</label>
+      <div class="row"><button id="gen-go" class="primary">生成</button></div>
+      <div id="gen-out" class="meta"></div>
+    </div>
+    <div class="card">
+      <div class="row between">
+        <h2>已生成 <span id="ident-count" class="pill"></span></h2>
+        <div class="row">
+          <select id="ident-filter">
+            <option value="free">未使用</option><option value="used">已使用</option><option value="">全部</option>
+          </select>
+          <input id="ident-q" placeholder="搜 IP / UA / 编号" class="narrow">
+          <button id="ident-del-used">删除已用</button>
+        </div>
+      </div>
+      <table class="tbl" id="ident-tbl">
+        <thead><tr><th>地区</th><th>IP</th><th>语言</th><th>平台 / 型号</th><th>UA</th><th>状态</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 代理池 ============ -->
+  <section id="tab-proxy" class="tab">
+    <div class="card">
+      <h2>导入代理</h2>
+      <p class="hint">一行一条：<code>host:port</code>、<code>http://user:pass@host:port</code>、<code>socks5://host:port</code>。体检会读出真实出口 IP 与国家，只有通了且有出口的才进轮换。</p>
+      <textarea id="proxy-text" rows="6" placeholder="127.0.0.1:8080&#10;socks5://user:pass@host:1080"></textarea>
+      <div class="row"><button id="proxy-add" class="primary">导入</button></div>
+      <div id="proxy-out" class="meta"></div>
+    </div>
+    <div class="card">
+      <div class="row between">
+        <h2>代理 <span id="proxy-sum" class="pill"></span></h2>
+        <div class="row">
+          <button id="proxy-check">体检全部</button>
+          <button id="proxy-check-bad">重测异常</button>
+        </div>
+      </div>
+      <div class="bar"><i id="check-bar"></i></div>
+      <table class="tbl" id="proxy-tbl">
+        <thead><tr><th></th><th>代理</th><th>出口 IP</th><th>地区</th><th>运营商</th><th>类型</th><th>延迟</th><th>状态</th><th>已发</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 模板 ============ -->
+  <section id="tab-tpl" class="tab">
+    <div class="grid2 wide-left">
+      <div class="card">
+        <div class="row between">
+          <h2>模板</h2>
+          <select id="tpl-list"></select>
+        </div>
+        <div id="tpl-form">
+          <label>名称<input id="t-name" placeholder="如 flickreels-ctv-tizen"></label>
+          <label>接口地址<input id="t-url" placeholder="https://impressions.example.com/xxxx"></label>
+          <div class="row">
+            <label>方法<select id="t-method"><option>GET</option><option>POST</option></select></label>
+            <label>成功状态码<input id="t-status" type="number" value="200"></label>
+          </div>
+          <div class="bind-editor">
+            <div class="row between"><h3>查询参数</h3><button class="mini" data-add="query">+ 行</button></div>
+            <div id="t-query"></div>
+          </div>
+          <div class="bind-editor">
+            <div class="row between"><h3>请求头</h3><button class="mini" data-add="headers">+ 行</button></div>
+            <div id="t-headers"></div>
+          </div>
+          <div class="bind-editor">
+            <div class="row between"><h3>请求体</h3><select id="t-bodytype"><option value="none">无</option><option value="json">JSON</option><option value="form">表单</option></select></div>
+            <textarea id="t-body" rows="4" class="mono"></textarea>
+          </div>
+          <h3>判定</h3>
+          <label>正文必须包含<input id="t-sbody" placeholder="如 OK"></label>
+          <div class="bind-editor">
+            <div class="row between"><h3>JSON 字段</h3><button class="mini" data-add="json">+ 行</button></div>
+            <div id="t-json"></div>
+            <label class="chk"><input id="t-json-all" type="checkbox"> 全部命中才算成功（否则任一命中）</label>
+          </div>
+          <label>备注<textarea id="t-notes" rows="2"></textarea></label>
+          <div class="row">
+            <button id="tpl-save" class="primary">保存模板</button>
+            <button id="tpl-new">新建</button>
+            <button id="tpl-del" class="danger">删除</button>
+            <button id="tpl-probe">实发一次</button>
+          </div>
+          <p id="tpl-msg" class="msg"></p>
+        </div>
+      </div>
+      <div class="card">
+        <h2>绑定字段</h2>
+        <p class="hint">点字段插入到光标处；带 <code>头</code> 标记的已有请求头拼写。</p>
+        <input id="field-search" placeholder="筛字段">
+        <div id="field-list" class="fields"></div>
+        <h3>预览</h3>
+        <pre id="tpl-preview" class="preview">（点「预览」或实发查看）</pre>
+        <div class="row"><button id="tpl-preview-btn">预览请求</button></div>
+        <h3>实测返回</h3>
+        <pre id="tpl-probe-out" class="preview"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 统计 ============ -->
+  <section id="tab-stats" class="tab">
+    <div class="card">
+      <h2>总览 <span class="pill" id="st-total"></span></h2>
+      <div class="kpis">
+        <div><b id="st-ok">0</b><span>成功</span></div>
+        <div><b id="st-fail">0</b><span>判失败</span></div>
+        <div><b id="st-err">0</b><span>异常</span></div>
+        <div><b id="st-rate">0%</b><span>成功率</span></div>
+        <div><b id="st-lat">0ms</b><span>平均延迟</span></div>
+      </div>
+      <p class="hint">判失败指到达但不符合成功判据；异常指连接/代理/TLS 层面没打通。返回正文与请求全文都在明细里。</p>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h2>按地区</h2>
+        <table class="tbl" id="st-geo"><thead><tr><th>地区</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="card">
+        <h2>按模板</h2>
+        <table class="tbl" id="st-tpl"><thead><tr><th>模板</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>按小时</h2>
+      <canvas id="hour-total" height="120"></canvas>
+    </div>
+  </section>
+
+  <!-- ============ 明细 ============ -->
+  <section id="tab-log" class="tab">
+    <div class="card">
+      <div class="row between">
+        <h2>信号明细</h2>
+        <div class="row">
+          <select id="log-status">
+            <option value="">全部状态</option><option value="sent">成功</option><option value="failed">判失败</option><option value="error">异常</option>
+          </select>
+          <button id="log-refresh">刷新</button>
+          <button id="log-clear" class="danger">清空</button>
+        </div>
+      </div>
+      <table class="tbl" id="log-tbl">
+        <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>IP</th><th>模板</th><th>HTTP</th><th>延迟</th><th>返回</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="row"><button id="log-more">更多</button></div>
+      <pre id="log-detail" class="preview hidden"></pre>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

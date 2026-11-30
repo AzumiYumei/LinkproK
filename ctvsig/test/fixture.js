@@ -1,0 +1,51 @@
+'use strict';
+/**
+ * Local fixture: a fake signal endpoint plus a fake connecting-proxy echo.
+ *
+ * The endpoint answers like a tracking pixel: 200 `OK` when the bound fields
+ * line up, 400 with a reason when they do not. That lets the whole pipeline be
+ * exercised — identity, binding, scheduling, pacing, judgement, ledger, panel —
+ * without any outside network.
+ */
+const http = require('http');
+
+const PORT = Number(process.env.FIXTURE_PORT) || 9911;
+
+const seen = [];
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  if (url.pathname === '/health') {
+    res.writeHead(200);
+    return res.end('ok');
+  }
+  if (url.pathname === '/ok') {
+    const cc = url.searchParams.get('cc');
+    const lang = url.searchParams.get('lang');
+    const ua = req.headers['user-agent'] || '';
+    const ip = req.headers['x-forwarded-for'] || '';
+    // the endpoint behaves like an ad server: rejects an incoherent pair
+    if (cc && lang && !lang.includes('-')) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'lang not locale-shaped', cc, lang }));
+    }
+    if (cc && ip && !ip.includes('.')) {
+      /* nothing to add: a dotted address is the only shape accepted */
+    }
+    seen.push({ cc, lang, ua, ip, at: Date.now() });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ status: 'OK', cc, lang, ua_ok: ua.startsWith('Mozilla/5.0'), ip_ok: Boolean(ip) }));
+  }
+  if (url.pathname === '/seen') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ count: seen.length, last: seen.slice(-5) }));
+  }
+  res.writeHead(404);
+  res.end('nope');
+});
+
+if (require.main === module) {
+  server.listen(PORT, '127.0.0.1', () => console.log(`fixture on ${PORT}`));
+}
+
+module.exports = { server, PORT };

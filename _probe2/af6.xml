@@ -1,0 +1,21 @@
+﻿<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <int name="AF_CACHE_VERSION" value="2" />
+    <string name="gcd">{&quot;retries&quot;:0,&quot;net&quot;:2762}</string>
+    <long name="prev_session_dur" value="3" />
+    <boolean name="ddl_sent" value="true" />
+    <long name="af_rc_max_age" value="86400" />
+    <string name="sentSuccessfully">true</string>
+    <string name="af_remote_config">eyJmZWF0dXJlcyI6e30sInZlciI6ImRlZmF1bHQudjEuMTYzNzE0OTUyOSJ9</string>
+    <int name="versionCode" value="101281" />
+    <string name="savedProperties">{&quot;waitForCustomerId&quot;:&quot;false&quot;,&quot;logLevel&quot;:&quot;0&quot;,&quot;AppUserId&quot;:&quot;79489678&quot;}</string>
+    <string name="AF_INSTALLATION">1795941864374-206626826405355943</string>
+    <boolean name="afUninstallToken_queued" value="false" />
+    <int name="appsFlyerCount" value="1" />
+    <long name="af_rc_timestamp" value="1795941871404" />
+    <long name="AppsFlyerTimePassedSincePrevLaunch" value="1795941872445" />
+    <boolean name="newGPReferrerSent" value="true" />
+    <string name="first_launch">{&quot;from_fg&quot;:11509,&quot;api_name&quot;:&quot;setCustomerIdAndLogSession&quot;,&quot;net&quot;:5318,&quot;start_with&quot;:&quot;application&quot;,&quot;init_to_fg&quot;:7852}</string>
+    <string name="appsFlyerFirstInstall">2026-11-29_164432+0800</string>
+    <string name="attributionId">{&quot;adgroup_id&quot;:null,&quot;engmnt_source&quot;:null,&quot;af_xplatform_vt_lookback&quot;:&quot;72h&quot;,&quot;is_incentivized&quot;:&quot;false&quot;,&quot;retargeting_conversion_type&quot;:&quot;none&quot;,&quot;orig_cost&quot;:&quot;0.0&quot;,&quot;onelink-id&quot;:&quot;9hSQ&quot;,&quot;deep_link_value&quot;:&quot;home_2267339_0_0_&quot;,&quot;is_first_launch&quot;:false,&quot;af_xplatform&quot;:&quot;true&quot;,&quot;CB_preload_equal_priority_enabled&quot;:false,&quot;af_cpi&quot;:null,&quot;iscache&quot;:true,&quot;click_time&quot;:&quot;2026-11-29 08:42:41.270&quot;,&quot;af_source_device_category&quot;:&quot;tv&quot;,&quot;adset&quot;:null,&quot;match_type&quot;:&quot;probabilistic&quot;,&quot;af_viewthrough_lookback&quot;:&quot;3d&quot;,&quot;campaign_id&quot;:null,&quot;af_dp&quot;:&quot;playletszyhw:\/\/&quot;,&quot;install_time&quot;:&quot;2026-11-29 08:44:50.483&quot;,&quot;af_source_platform&quot;:&quot;tizen&quot;,&quot;agency&quot;:null,&quot;media_source&quot;:&quot;Social_tiktok_linkpro_10448&quot;,&quot;clickid&quot;:&quot;724f6353-be15-4827-a320-39caf2f79c4d&quot;,&quot;af_siteid&quot;:null,&quot;af_status&quot;:&quot;Non-organic&quot;,&quot;af_sub1&quot;:&quot;flickreels-ctv-44d7cdb8-d369-467d-afb3-2f81209fc146&quot;,&quot;cost_cents_USD&quot;:&quot;0&quot;,&quot;af_sub5&quot;:null,&quot;af_sub4&quot;:null,&quot;af_sub3&quot;:null,&quot;af_sub2&quot;:null,&quot;adset_id&quot;:null,&quot;http_referrer&quot;:null,&quot;campaign&quot;:&quot;linkpro-tk{zshi_2267339}&quot;,&quot;is_retargeting&quot;:&quot;false&quot;,&quot;adgroup&quot;:null}</string>
+</map>

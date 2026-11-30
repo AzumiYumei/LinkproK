@@ -1,0 +1,7 @@
+﻿adb.exe : run-as: package not debuggable: com.zyhwplatform.shortplay
+所在位置 行:2 字符: 1
++ & $ADB -s 127.0.0.1:16384 shell "run-as com.zyhwplatform.shortplay ca ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (run-as: package...tform.shortplay:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 

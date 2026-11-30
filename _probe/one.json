@@ -1,0 +1,15 @@
+﻿{
+  "gaid": "23018c31-6ad4-4e48-81b8-ada421a2d7fe",
+  "kind": "handset",
+  "geo": "ID",
+  "tz": "Asia/Jakarta",
+  "proxy": "http://127.0.0.1:7897",
+  "ip": "66.90.98.106",
+  "ua": "Mozilla/5.0 (Linux; Android 14; vivo V2140 Build/RP1A.200720.011) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.6668.100 Mobile Safari/537.36",
+  "vta": 200,
+  "vtaOk": true,
+  "ctt": 200,
+  "store": "market://details?id=com.kwshortvideo.kalostv&referrer=deep_link_sub2%3D2310219%26deep_link_sub1%3D16078%26af_ad%3Dkalos_ctv_banner%26deep_link_sub3%3D708759%26af_channel%3Dmoboboost%26af_dp%3Dkalostv%253A%252F%252Fkalostv_main%26deep_link_sub5%3Den%26deep_link_value%3Da3c-pJD2-Xysc-YcRa-TOYHFR-en23-1DIKR-CEM-d2s%26af_siteid%3D12111254431%26pid%3Dmoboboost_int%26af_tranid%3DMTMzNzYwNzAzMDkyMzIwNjg0NjQ%3D%26c%3D%7Brlt%2F2310219%7D",
+  "tranid": "13376070309232068464",
+  "status": "sent"
+}

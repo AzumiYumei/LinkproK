@@ -1,0 +1,58 @@
+'use strict';
+/**
+ * One signal = one identity + one template render + one HTTP exchange.
+ *
+ * The identity's `ip` is both declared (if a binding uses it) and used as
+ * `X-Forwarded-For` unless the template already set that header. That is the
+ * behaviour that makes an IP-claimed impression line up with the connection a
+ * real TV would have made.
+ */
+const net = require('./net');
+const template = require('./template');
+
+async function sendSignal({ tpl, identity, proxy, timeout = 25000 }) {
+  const started = Date.now();
+  const req = template.build(tpl, identity);
+
+  const headers = { ...req.headers };
+  const hasXff = Object.keys(headers).some((k) => k.toLowerCase() === 'x-forwarded-for');
+  if (!hasXff && identity.ip) headers['X-Forwarded-For'] = identity.ip;
+
+  let res;
+  try {
+    res = await net.request({
+      url: req.url,
+      method: req.method,
+      headers,
+      body: req.body,
+      proxy: proxy ? net.parseProxy(proxy) : null,
+      timeout,
+      follow: false,
+    });
+  } catch (err) {
+    const verdict = template.judge(tpl, { status: 0, body: '', error: err.message });
+    return {
+      ok: false,
+      status: 'error',
+      httpStatus: 0,
+      ms: Date.now() - started,
+      body: '',
+      problems: verdict.problems,
+      request: { method: req.method, url: req.url, headers },
+    };
+  }
+
+  const verdict = template.judge(tpl, res);
+  return {
+    ok: verdict.ok,
+    status: verdict.ok ? 'sent' : 'failed',
+    httpStatus: res.status,
+    ms: Date.now() - started,
+    body: res.body,
+    problems: verdict.problems,
+    request: { method: req.method, url: req.url, headers },
+    upstreamHeaders: res.headers,
+  };
+}
+
+module.exports = { sendSignal };

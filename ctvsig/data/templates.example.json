@@ -1,0 +1,35 @@
+[
+  {
+    "id": "tpl_example_ctv",
+    "name": "示例 · 通用 CTV 曝光",
+    "enabled": true,
+    "method": "GET",
+    "url": "https://impressions.example.com/XXXXXX",
+    "query": [
+      ["af_xp", "social"],
+      ["af_ip", "{{ip}}"],
+      ["af_ua", "{{ua}}"],
+      ["af_lang", "{{lang}}"],
+      ["af_source_platform", "{{platform}}"],
+      ["af_source_device_category", "tv"],
+      ["af_model", "{{model}}"],
+      ["af_os_version", "{{os_version}}"],
+      ["af_viewthrough_lookback", "24h"]
+    ],
+    "headers": [
+      ["User-Agent", "{{ua}}"],
+      ["Accept-Language", "{{lang}}"],
+      ["X-Forwarded-For", "{{ip}}"],
+      ["X-Device-Id", "{{device_id}}"]
+    ],
+    "bodyType": "none",
+    "body": "",
+    "successStatus": 200,
+    "successBody": "OK",
+    "successJson": {},
+    "successJsonMode": "any",
+    "notes": "示例：把接口换成你的曝光地址即可。键可换成任意字段，用不到的行删掉。",
+    "createdAt": "2026-11-29T00:00:00.000Z",
+    "updatedAt": "2026-11-29T00:00:00.000Z"
+  }
+]

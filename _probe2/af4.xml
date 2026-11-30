@@ -1,0 +1,19 @@
+﻿<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <int name="AF_CACHE_VERSION" value="2" />
+    <long name="prev_session_dur" value="16" />
+    <long name="af_rc_max_age" value="86400" />
+    <boolean name="ddl_sent" value="true" />
+    <string name="sentSuccessfully">true</string>
+    <string name="af_remote_config">eyJmZWF0dXJlcyI6e30sInZlciI6ImRlZmF1bHQudjEuMTYzNzE0OTUyOSJ9</string>
+    <int name="versionCode" value="101281" />
+    <string name="savedProperties">{&quot;waitForCustomerId&quot;:&quot;false&quot;,&quot;logLevel&quot;:&quot;0&quot;,&quot;AppUserId&quot;:&quot;79489678&quot;}</string>
+    <string name="AF_INSTALLATION">1795894593131-9077285494597273980</string>
+    <boolean name="afUninstallToken_queued" value="false" />
+    <int name="appsFlyerCount" value="3" />
+    <long name="af_rc_timestamp" value="1795894634594" />
+    <long name="AppsFlyerTimePassedSincePrevLaunch" value="1795894633518" />
+    <boolean name="newGPReferrerSent" value="true" />
+    <string name="appsFlyerFirstInstall">2026-11-29_033649+0800</string>
+    <string name="attributionId">{&quot;adgroup_id&quot;:null,&quot;engmnt_source&quot;:null,&quot;af_xplatform_vt_lookback&quot;:&quot;72h&quot;,&quot;af_adset_id&quot;:&quot;r085g6p&quot;,&quot;is_incentivized&quot;:&quot;false&quot;,&quot;retargeting_conversion_type&quot;:&quot;none&quot;,&quot;orig_cost&quot;:&quot;0.0&quot;,&quot;onelink-id&quot;:&quot;9hSQ&quot;,&quot;is_first_launch&quot;:false,&quot;af_xplatform&quot;:&quot;true&quot;,&quot;CB_preload_equal_priority_enabled&quot;:false,&quot;af_cpi&quot;:null,&quot;iscache&quot;:true,&quot;click_time&quot;:&quot;2026-11-28 03:54:54.074&quot;,&quot;adset&quot;:null,&quot;match_type&quot;:&quot;probabilistic&quot;,&quot;af_viewthrough_lookback&quot;:&quot;3d&quot;,&quot;campaign_id&quot;:&quot;ii1lqiw&quot;,&quot;install_time&quot;:&quot;2026-11-28 19:37:04.119&quot;,&quot;af_c_id&quot;:&quot;ii1lqiw&quot;,&quot;agency&quot;:null,&quot;media_source&quot;:&quot;thetradedesk_int&quot;,&quot;clickid&quot;:&quot;4f6ecb08-7433-495e-976f-5c1627c6b906&quot;,&quot;af_siteid&quot;:&quot;www.ezyzip.com&quot;,&quot;af_status&quot;:&quot;Non-organic&quot;,&quot;af_sub1&quot;:null,&quot;af_os_version&quot;:&quot;2&quot;,&quot;cost_cents_USD&quot;:&quot;0&quot;,&quot;af_ad_id&quot;:&quot;d8s2y46s&quot;,&quot;af_sub5&quot;:null,&quot;af_sub4&quot;:null,&quot;af_adset&quot;:&quot;{zshi_0_13423_810595_TDD鐩存姇}&quot;,&quot;af_sub3&quot;:null,&quot;af_sub2&quot;:null,&quot;adset_id&quot;:null,&quot;af_os&quot;:&quot;2.0.0&quot;,&quot;http_referrer&quot;:&quot;https:\/\/www.ezyzip.com\/&quot;,&quot;campaign&quot;:&quot;%%TTDCAMPAIGNID%%&quot;,&quot;is_retargeting&quot;:&quot;false&quot;,&quot;adgroup&quot;:null}</string>
+</map>
