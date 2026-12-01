@@ -4,6 +4,9 @@
   "private": true,
   "description": "CTV S2S 归因信号发射台：关联一致的虚假电视家庭、可绑定的信号键、按当地作息的并发调度与统计面板",
   "main": "server.js",
+  "dependencies": {
+    "geoidentity": "file:../geoidentity-sdk"
+  },
   "scripts": {
     "start": "node server.js",
     "test": "node test/selftest.js && node test/e2e.js"

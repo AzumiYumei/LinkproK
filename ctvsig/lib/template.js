@@ -10,7 +10,8 @@
  * Bindings are validated against the identity key catalog on save, which is
  * what keeps a mismatch (typo, renamed field) from quietly sending empties.
  */
-const { resolve, keyCatalog, makeIdentity, HEADER_MAP } = require('./identity');
+const sdk = require('./sdk');
+const { resolve, HEADER_MAP } = sdk;
 
 const METHODS = new Set(['GET', 'POST']);
 const BODY_TYPES = new Set(['none', 'json', 'form']);
@@ -78,12 +79,12 @@ function bindings(text) {
 }
 
 const CATALOG = new Set(
-  keyCatalog(makeIdentity({ seed: 1 }))
+  sdk.keys(sdk.generate({ seed: 1 }))
     .map((x) => x.key.toLowerCase())
     .concat(
       Object.keys(HEADER_MAP).map((k) => k.toLowerCase()),
       Object.values(HEADER_MAP).map((k) => k.toLowerCase()),
-      Object.keys(require('./identity').ALIAS).map((k) => k.toLowerCase()),
+      Object.keys(sdk.ALIAS).map((k) => k.toLowerCase()),
     ),
 );
 const isBindable = (name) => CATALOG.has(String(name).toLowerCase());
@@ -154,15 +155,15 @@ function judge(t, res) {
 
 /** Sample request rendered with a throwaway identity, for the UI preview. */
 function preview(t) {
-  const identity = makeIdentity({ seed: 12345, kind: t.kind });
+  const identity = sdk.generate({ seed: 12345, kind: t.kind });
   const req = build(t, identity);
   return { identity, request: req };
 }
 
 /** Bindable key catalog paired with a sample value, for the binding picker. */
 function keyCatalogSample() {
-  const sample = makeIdentity({ seed: 7 });
-  return keyCatalog(sample).map((entry) => ({ ...entry, header: HEADER_MAP[entry.key] || null }));
+  // the SDK catalog already carries each key's header spelling and a sample
+  return sdk.keys(sdk.generate({ seed: 7 }));
 }
 
 module.exports = { TemplateError, normalize, build, judge, preview, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample };

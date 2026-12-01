@@ -15,7 +15,7 @@ const { ProxyPool, Governor } = require('./lib/proxy');
 const { IdentityStore } = require('./lib/identities');
 const { Ledger } = require('./lib/ledger');
 const template = require('./lib/template');
-const identityLib = require('./lib/identity');
+const sdk = require('./lib/sdk');
 const { Run } = require('./lib/runner');
 const schedule = require('./lib/schedule');
 
@@ -133,11 +133,16 @@ async function route(req, res, url) {
 
   /* -- meta -- */
   if (method === 'GET' && pathname === '/api/meta') {
-    const geos = require('./lib/geo').PACKS;
+    const geos = sdk.geo.PACKS;
     return json(res, 200, {
       fields: template.keyCatalogSample(),
       platforms: ['tizen', 'webos', 'roku', 'androidtv', 'fireos', 'cast'],
-      geos: Object.keys(geos).map((cc) => ({ cc, lang: geos[cc].lang, tz: geos[cc].tz, brands: Object.keys(geos[cc].model) })),
+      geos: Object.keys(geos).map((cc) => ({
+        cc,
+        lang: geos[cc].lang,
+        tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
+        brands: Object.keys(geos[cc].model),
+      })),
       limits: { maxConcurrency: CONFIG.maxConcurrency },
     });
   }
@@ -282,7 +287,7 @@ async function route(req, res, url) {
     if (!t) return bad(res, 404, '模板不存在');
     const body = await readBody(req);
     const cc = body.cc && body.cc !== 'all' ? String(body.cc) : undefined;
-    const identity = identityLib.makeIdentity({ cc, kind: t.kind, seed: Date.now() });
+    const identity = sdk.generate({ country: cc, kind: t.kind, seed: Date.now() });
     const built = template.build(t, identity);
     const href = new URL(built.url);
     // values in order, since a template may repeat a key

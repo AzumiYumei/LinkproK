@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
-const identity = require('../lib/identity');
+const sdk = require('../lib/sdk');
 
 const N = Number(process.argv[2] || 500000);
 
@@ -23,7 +23,7 @@ async function main() {
   const fd = fs.openSync(file, 'w');
   const batch = [];
   for (let i = 0; i < N; i++) {
-    const r = identity.makeIdentity({ cc: null, kind: i % 2 ? 'mobile' : 'ctv' });
+    const r = sdk.generate({ kind: i % 2 ? 'mobile' : 'ctv' });
     if (ips.has(r.ip)) dup++;
     ips.add(r.ip);
     blocks.add(r.ip.split('.').slice(0, 3).join('.'));

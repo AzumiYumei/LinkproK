@@ -2,9 +2,10 @@
 
 CTV / 手机 S2S 广告归因信号发射台。给一条曝光接口批量灌假用户信号，每条信号背后是一整户**自相**的虚构设备：IP 落目标国真实住宅段，语言、机型、系统、UA 由该国与机型决定。
 
-零依赖，Node ≥ 18。
+身份生成由独立 SDK [`geoidentity`](../geoidentity-sdk) 提供（`file:../geoidentity-sdk` 依赖，本目录内 `lib/sdk.js` 统一入口；未 `npm install` 时自动回退同级源码树）。本仓库零第三方依赖，Node ≥ 18。
 
 ```
+npm install          # 首次：链接同级 geoidentity SDK
 start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 ```
 
@@ -36,10 +37,12 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 
 | 类别 | 键 |
 |---|---|
-| 网络 | `ip` `ip_source` `org` `isp` `mtu` `connect_type` |
-| 地域 | `geo` `lang` `tz` `timezone_offset` `gmt_offset_header` |
-| 设备 | `brand` `model` `platform` `platform_header` `os` `os_version` `screen` `device_id` `gaid` `idfv` `mac` |
-| 应用/标记 | `app_version` `sdk_version` `sub1` `clickid` |
+| 网络 | `ip` `ip_source` `isp` `org` `mtu` `connect_type` `mac` |
+| 地域 | `geo` `lang` `tz` `offset` `gmt` `city` `region` `postal` `area_code` `lat` `lng` |
+| 设备 | `brand` `model` `platform` `platform_header` `os` `os_version` `screen` `dpr` `display` `device_id` `gaid` `idfv` `carrier` |
+| 应用/标记 | `app_version` `sdk_version` `sub1` `clickid` `household_id` |
+
+字段全集、边界与语义都在 SDK 的 [README](../geoidentity-sdk/README.md) 里；面板「绑定字段」抽屉即由 SDK 的键目录实时生成。
 
 `{{User-Agent}}` 这类头名可直接绑定，`{{键|b64}}` 做 base64。
 

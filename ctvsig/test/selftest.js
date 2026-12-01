@@ -6,8 +6,10 @@
 const assert = require('assert');
 const { server: fixture, PORT } = require('./fixture');
 
-const geo = require('../lib/geo');
-const identity = require('../lib/identity');
+const sdk = require('../lib/sdk');
+const geo = sdk.geo;
+// 生成与解析都来自 geoidentity SDK；保留旧调用签名以便断言不变
+const identity = { makeIdentity: sdk.generate, resolve: sdk.resolve };
 const template = require('../lib/template');
 const schedule = require('../lib/schedule');
 const { sendSignal } = require('../lib/sender');
@@ -59,7 +61,7 @@ check('合成 IP 落在本国 ISP 段内', () => {
     for (let i = 0; i < 60; i++) {
       const r = identity.makeIdentity({ cc });
       const prefix = r.ip.slice(0, r.ip.indexOf('.', r.ip.indexOf('.') + 1) + 1);
-      assert.ok(pack.isp.some((p) => prefix.startsWith(p)), `${cc} 段外 IP ${r.ip}`);
+      assert.ok(pack.isp.some(([pre]) => prefix.startsWith(pre)), `${cc} 段外 IP ${r.ip}`);
     }
   }
 });
@@ -68,7 +70,7 @@ check('合成 IP 落在本国 ISP 段内', () => {
 check('代理出口决定 IP 与国家', () => {
   const r = identity.makeIdentity({ ip: '88.12.34.56', cc: 'DE' });
   assert.strictEqual(r.ip, '88.12.34.56');
-  assert.strictEqual(r.ip_source, 'synthetic');
+  assert.strictEqual(r.ip_source, 'real');
   const r2 = identity.makeIdentity({ ip: '88.12.34.56', cc: 'DE' });
   assert.strictEqual(r2.geo, 'DE');
 });
@@ -87,7 +89,7 @@ check('手机形态生成 mobile UA 与唯一标记', () => {
   const a = identity.makeIdentity({ cc: 'US', kind: 'mobile' });
   assert.strictEqual(a.kind, 'mobile');
   assert.ok(/Mobile Safari/.test(a.ua), a.ua);
-  assert.strictEqual(a.carrier, a.org, '手机应带运营商');
+  assert.ok(sdk.data.CARRIERS.US.includes(a.carrier), `运营商应是当地移动运营商：${a.carrier}`);
   assert.ok(/^\d{3,4}x\d{3,4}$/.test(a.screen), a.screen);
   const b = identity.makeIdentity({ cc: 'US', kind: 'mobile' });
   assert.notStrictEqual(a.clickid, b.clickid);

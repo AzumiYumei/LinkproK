@@ -15,7 +15,7 @@
  * Concurrency is a soft ceiling: the dispatcher never exceeds it, and each
  * proxy is paced by a per-key governor.
  */
-const geo = require('./geo');
+const sdk = require('./sdk');
 
 const HOUR_MS = 3600 * 1000;
 
@@ -45,8 +45,8 @@ function msUntilHour(tz, hour, now = new Date()) {
  *    [now, now+window], which is what a live burst wants.
  */
 function scheduleFor(cc, { random = Math.random, now = new Date(), windowHours = 0 } = {}) {
-  const pack = geo.pack(cc);
-  const tz = pack ? geo.timezone(pack, random) : 'UTC';
+  const pack = cc ? sdk.geo.pack(cc) : null;
+  const tz = pack ? sdk.geo.timezone(pack, random) : 'UTC';
   const weights = pack ? pack.hours : Array(24).fill(1);
   let hour = 0;
   let delayMs = 0;
