@@ -161,6 +161,22 @@ async function liveSend() {
   const out = await sendSignal({ tpl: t, identity: r, proxy: null });
   results.push([out.ok ? 'PASS' : 'FAIL', '本地端点发送与解析', out.ok ? '' : out.problems.join('; ')]);
 
+  // the platform reads the device off the chain: XFF must be this identity's
+  // IP, both when the template omits it and when it sets a stale literal
+  const xffOf = (req2) => Object.entries(req2.headers)
+    .filter(([k]) => k.toLowerCase() === 'x-forwarded-for').map(([, v]) => v);
+  const injected = xffOf(out.request);
+  results.push([injected.length === 1 && injected[0] === r.ip ? 'PASS' : 'FAIL', '缺 XFF 时补上身份 IP', injected.join('|')]);
+
+  const stale = template.normalize({
+    name: 'stale', url: `http://127.0.0.1:${port}/ok`,
+    headers: [['User-Agent', '{{ua}}'], ['X-Forwarded-For', '9.9.9.9']],
+    successStatus: 200,
+  });
+  const out3 = await sendSignal({ tpl: stale, identity: r, proxy: null });
+  const rewritten = xffOf(out3.request);
+  results.push([rewritten.length === 1 && rewritten[0] === r.ip ? 'PASS' : 'FAIL', '模板写死 XFF 也会被本条 IP 覆盖', rewritten.join('|')]);
+
   // a country whose lang fails the fixture rule must be judged failed
   const bad = template.normalize({ name: 'f', url: `http://127.0.0.1:${port}/ok`, query: [['cc', 'US'], ['lang', 'xx']] });
   const out2 = await sendSignal({ tpl: bad, identity: identity.makeIdentity({ cc: 'US' }), proxy: null });

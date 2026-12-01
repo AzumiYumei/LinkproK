@@ -21,8 +21,14 @@ async function sendSignal({ tpl, identity, proxy, timeout = 25000 }) {
   const req = template.build(tpl, fresh);
 
   const headers = { ...req.headers };
-  const hasXff = Object.keys(headers).some((k) => k.toLowerCase() === 'x-forwarded-for');
-  if (!hasXff && identity.ip) headers['X-Forwarded-For'] = identity.ip;
+  // the chain head must be this signal's own IP: if a proxy appends to it, or a
+  // stale literal is left in the template, the platform reads the wrong device.
+  // So the template's slot is a placeholder position, not a source of truth.
+  const xffKey = Object.keys(headers).find((k) => k.toLowerCase() === 'x-forwarded-for');
+  if (identity.ip) {
+    if (xffKey) headers[xffKey] = identity.ip;
+    else headers['X-Forwarded-For'] = identity.ip;
+  }
 
   let res;
   try {

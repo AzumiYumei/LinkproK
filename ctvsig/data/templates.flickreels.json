@@ -72,6 +72,10 @@
       [
         "Accept-Encoding",
         "identity"
+      ],
+      [
+        "X-Forwarded-For",
+        "{{ip}}"
       ]
     ],
     "bodyType": "none",
@@ -161,6 +165,10 @@
       [
         "Accept-Encoding",
         "identity"
+      ],
+      [
+        "X-Forwarded-For",
+        "{{ip}}"
       ]
     ],
     "bodyType": "none",
