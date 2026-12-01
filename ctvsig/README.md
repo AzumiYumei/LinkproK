@@ -9,7 +9,7 @@ npm install          # 首次：链接同级 geoidentity SDK
 start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 ```
 
-只监听回环地址。首次启动自带两条 FlickReels 模板（VTA 与 CTV）。
+只监听回环地址。首次启动自带三条 FlickReels 模板（VTA、CTV、CTV-Facebook）。
 
 ## 五个能力
 
@@ -19,14 +19,15 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 4. **代理池体检**：拿出口 IP 与国家、判住宅/机房，通的才进轮换；空池时直连发送。
 5. **判定与统计**：按模板判据判定，明细含完整请求与返回，面板出成功率、延迟、地区与小时分布。
 
-## FlickReels VTA 模板
+## FlickReels 模板
 
-`flickreels-vta` 与 `flickreels-ctv` 两条都内置，共用同一 `9hSQ` 模板，只有形态与跨平台标识不同：
+`flickreels-vta`、`flickreels-ctv`、`flickreels-ctv-fb` 三条内置，同打 `9hSQ` 曝光口，只有渠道、形态与跨平台标识不同：
 
-- **VTA**：无设备 ID、普通曝光（不带 `af_xplatform`）、mobile UA，12 个键
-- **CTV**：`af_xplatform=true` + `af_source_platform`/`af_source_device_category`、电视 UA、不带 `af_model`/`af_os_version`，13 个键
+- **VTA**（TikTok）：无设备 ID、普通曝光（不带 `af_xplatform`）、mobile UA，12 个键
+- **CTV**（TikTok）：`af_xplatform=true` + `af_source_platform`/`af_source_device_category`、电视 UA、不带 `af_model`/`af_os_version`，13 个键
+- **CTV-Facebook**：同 CTV 形态，但 `pid`/`c`/`deep_link_value` 走 Facebook 链路（`linkpro-fb` · 2267338），多 `af_xplatform_vt_lookback=72h`，无 `clickid`
 
-两者都是 200 + 正文精确 `OK` 判定；`af_sub1` / `clickid` 每条新生成。B002 的 CTV 同样是概率匹配，无真实电视展示证据时按合成 CTV 处理。
+三条都是 200 + 正文精确 `OK` 判定；`af_sub1` 每条新生成。B002 的 CTV 同样是概率匹配，无真实电视展示证据时按合成 CTV 处理。
 
 注意事项：
 
