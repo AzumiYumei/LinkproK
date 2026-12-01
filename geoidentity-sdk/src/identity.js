@@ -1,0 +1,229 @@
+'use strict';
+/**
+ * 生成一份地区自洽的虚构用户身份。
+ *
+ * 一份记录里的每个字段都从同一个国家包派生：IP 落该国真实住宅段，语言属该国，
+ * 城市/时区/邮编/区号同城，电视型号该国在售且与系统外壳配对，安卓机版本是该
+ * 机型真跑过的。于是记录里没有任何字段会互相打架。
+ *
+ * opts:
+ *   cc         指定国家（不填按 density 权重随机）
+ *   kind       'ctv' | 'mobile'（默认 ctv）
+ *   os         指定电视系统外壳
+ *   ip         直接指定 IPv4（如真实代理出口）
+ *   country    指定真实出口，配合 ip 使用
+ *   only       收窄随机国家池
+ *   seed       可复现
+ *   proxy      代理对象 { ip, geo }，以出口为准
+ */
+const crypto = require('crypto');
+const _ = require('./util');
+const geo = require('./geo');
+const data = require('./data');
+const ua = require('./ua');
+const { fingerprint } = require('./verify');
+
+/** 首部字段 → 线上 header 名。其余字段可按原样当查询键。 */
+const HEADER_MAP = {
+  ua: 'User-Agent', lang: 'Accept-Language', platform: 'X-Platform', model: 'X-Model',
+  os: 'X-OS', os_version: 'X-OS-Version', device_id: 'X-Device-Id', gaid: 'X-Gaid', idfv: 'X-Idfv',
+  app_version: 'X-App-Version', sdk_version: 'X-Sdk-Version', screen: 'X-Screen',
+  tz: 'X-Timezone', offset: 'X-Timezone-Offset', gmt: 'X-Gmt-Offset', ip: 'X-Forwarded-For',
+  dnt: 'DNT', connect_type: 'X-Connect-Type', device_type: 'X-Device-Type', ciphers: 'X-Ciphers',
+  display: 'X-Display', dpr: 'X-Dpr', mtu: 'X-Mtu', carrier: 'X-Carrier', isp: 'X-Isp', mac: 'X-Mac',
+  brand: 'X-Brand', household_id: 'X-Household-Id', postal: 'X-Postal', region: 'X-Region',
+  city: 'X-City', sub1: 'X-Sub1', clickid: 'X-Clickid', kind: 'X-Kind',
+};
+const HEADER_KEYS = new Set(Object.values(HEADER_MAP).map((v) => v.toLowerCase()));
+
+/** {{...}} 绑定里接受的短别名（对齐常见抓包字段）。 */
+const ALIAS = {
+  af_ua: 'ua', af_ip: 'ip', af_lang: 'lang', af_model: 'model', af_os: 'os',
+  af_os_version: 'os_version', af_device_id: 'device_id', af_gps_adid: 'gaid',
+  app_id: 'app_id', sdk: 'sdk_version', af_sub1: 'sub1', af_clickid: 'clickid', click_id: 'clickid',
+};
+const SHORT_FIELDS = /^(kind|_seed)$/;
+
+/* ---------- 生成 ---------- */
+
+function makeIdentity(opts = {}) {
+  const r = _.rng(opts.seed);
+  const ccIn = opts.country || opts.cc;
+  const [cc, p] = geo.weightedCountry(r, ccIn, opts.only);
+
+  const cityRow = geo.city(p, r);
+  const [cityName, tz, postalPattern, area] = cityRow;
+  const lang = geo.locale(p, r);
+  // 段与运营商名取自同一条 ISP 记录，IP 与 isp 字段因此不会不一致
+  const [ispPrefix, ispName] = _.pick(r, p.isp);
+
+  // IP：真实出口优先；否则在该 ISP 段里合成
+  const ip = opts.ip || opts.proxy || _.addressIn(ispPrefix, r);
+  const ipSource = _.isIPv4(opts.ip || opts.proxy) ? 'real' : 'synthetic';
+
+  let isMobile = (opts.kind || 'ctv') === 'mobile';
+  if (opts.kind && opts.kind !== 'mobile' && opts.kind !== 'ctv') throw new Error(`kind 只能是 ctv/mobile，收到 ${opts.kind}`);
+  let model;
+  let osPrefix;
+  let osVersion;
+  let uaString;
+  let brand;
+  if (isMobile) {
+    const [mBrand, mModel] = _.pick(r, p.handsets);
+    model = mModel;
+    brand = mBrand;
+    osPrefix = 'android';
+    const shell = ua.mobile(r, model);
+    uaString = shell.ua;
+    osVersion = shell.osVersion;
+  } else {
+    if (opts.os && !ua.TV_SHELLS[opts.os]) {
+      throw new Error(`未知系统外壳: ${opts.os}（可选 ${Object.keys(ua.TV_SHELLS).join('/')}）`);
+    }
+    const withShell = opts.os ? pickBrandWithShell(r, p, opts.os) : null;
+    if (opts.os && !withShell) throw new Error(`${cc} 没有 ${opts.os} 外壳的机型`);
+    const shellBrand = withShell || _.pick(r, Object.keys(p.model));
+    const [tvModel, shellName] = _.pick(r, p.model[shellBrand]);
+    brand = shellBrand;
+    osPrefix = shellName;
+    // 外壳构造器一次给出 UA 与系统版本，首部字段与 UA 必然一致
+    const shell = ua.TV_SHELLS[shellName](r, lang, tvModel);
+    uaString = shell.ua;
+    osVersion = shell.osVersion;
+    // 硬件串：UA 里展示的可能与营销名不同（如 Roku 的 4800X）
+    model = shell.hardware || tvModel;
+  }
+
+  const offset = _.TZ_OFFSET_MIN[tz];
+  const deviceId = _.uuid(r);
+  const [w, h] = isMobile
+    ? _.pick(r, [[360, 800], [360, 780], [393, 873], [412, 915], [720, 1600]])
+    : _.pick(r, [[1280, 720], [1366, 768], [1920, 1080], [1920, 1080], [1920, 1080], [2560, 1440], [3840, 2160]]);
+
+  const geoCoords = require('./coords').COORDS[cityName];
+  const jitter = (v) => v == null ? null : Number((v + (r() - 0.5) * 0.06).toFixed(4));
+  // JS getTimezoneOffset 同号（西为正）；表里缺失时给一个合理默认
+  const offsetMin = offset == null ? (isMobile ? -480 : 0) : offset;
+
+  const rec = {
+    kind: isMobile ? 'mobile' : 'ctv',
+    geo: cc,
+    ip,
+    ip_source: ipSource,
+    isp: ispName,
+    org: ispName,
+    lang,
+    tz,
+    offset: offsetMin,
+    gmt: _.gmt(offsetMin),
+    city: cityName,
+    region: (data.CITY_REGION[cc] || {})[cityName] || _.pick(r, p.regions),
+    postal: _.fromPattern(r, postalPattern),
+    area_code: area,
+    lat: jitter(geoCoords && geoCoords[0]),
+    lng: jitter(geoCoords && geoCoords[1]),
+    platform: isMobile ? 'android' : osPrefix,
+    platform_header: osPrefix === 'fireos' ? 'android' : osPrefix,
+    brand,
+    model,
+    os: osPrefix,
+    os_version: String(osVersion),
+    screen: `${w}x${h}`,
+    device_id: deviceId,
+    gaid: deviceId.replace(/-/g, ''),
+    idfv: osPrefix === 'tizen' || osPrefix === 'webos' || osPrefix === 'roku' ? _.uuid(r) : null,
+    ua: uaString,
+    app_version: `${_.int(r, 1, 5)}.${_.int(r, 0, 12)}.${_.int(r, 0, 30)}`,
+    sdk_version: `${_.int(r, 6, 9)}.${_.int(r, 0, 9)}.${_.int(r, 0, 9)}`,
+    carrier: isMobile ? _.pick(r, data.CARRIERS[cc] || [ispName]) : null,
+    mtu: isMobile ? 1370 + Math.floor(r() * 60) : geo.mtu(r),
+    mac: `${ua.OUI[brand] || '02:00:00'}:${_.hex(r, 2).toUpperCase()}:${_.hex(r, 2).toUpperCase()}:${_.hex(r, 2).toUpperCase()}`,
+    dnt: _.pick(r, [0, 0, 0, 1]),
+    connect_type: isMobile ? _.pick(r, [2, 2, 1, 0]) : _.pick(r, [0, 0, 1]),
+    device_type: isMobile ? _.pick(r, [1, 1, 3]) : 3,
+    ciphers: 'AES-128-GCM',
+    display: isMobile ? _.pick(r, ['touch', 'touch', 'none']) : _.pick(r, ['none', 'none', 'none', 'touch']),
+    dpr: isMobile ? _.pick(r, [2, 2.5, 3, 3.5]) : _.pick(r, [1, 1, 1, 1.5]),
+    household_id: `hh_${_.hex(r, 10)}`,
+    sub1: opts.sub1 || `LNK-${_.hex(r, 12)}`,
+    clickid: opts.clickid || _.uuid(r),
+    created_at: new Date().toISOString(),
+    label: `${cc} ${brand} ${model}`,
+    _seed: opts.seed ?? null,
+  };
+
+  // 派生字段同时镜像到它的线上 header 拼写
+  for (const k of Object.keys(rec)) {
+    if (SHORT_FIELDS.test(k) || HEADER_KEYS.has(k.toLowerCase())) continue;
+    const hk = HEADER_MAP[k];
+    if (hk) rec[hk] = String(rec[k] ?? '');
+  }
+
+  rec.id = recipeId(cc, `${ip}|${deviceId}`);
+  if (opts.withFingerprint) rec.fingerprint = fingerprint(rec, _.rng(opts.seed == null ? undefined : [opts.seed, 17]));
+  return rec;
+}
+
+function pickBrandWithShell(r, p, shell) {
+  const hits = Object.keys(p.model).filter((b) => p.model[b].some(([, s]) => s === shell));
+  return hits.length ? _.pick(r, hits) : null;
+}
+
+/* ---------- 批量 / 流式 ---------- */
+
+/**
+ * 生成 N 条。country 为固定国家会得到 N 个该国的不同用户；
+ * 不传则按权重混合。可选 only 收窄池。`onRecord` 回调用于逐条处理大集合。
+ */
+function makeIdentities(count, opts = {}) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const fixedIp = opts.ip ? opts.ip : null;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const seed = opts.seed == null ? null : [opts.seed, i];
+    let base = { ...opts, seed };
+    if (fixedIp) delete base.proxies;
+    if (!fixedIp && opts.proxies && opts.proxies.length) {
+      const proxy = opts.proxies[i % opts.proxies.length];
+      base = { ...base, ip: proxy.ip, country: proxy.geo || proxy.country || opts.country };
+    }
+    const rec = makeIdentity(base);
+    if (opts.onRecord) opts.onRecord(rec, i);
+    else out.push(rec);
+  }
+  return out;
+}
+
+/* ---------- 绑定解析 ---------- */
+
+/** {{name}} / {{name|b64}}：从记录取值，未知字段给空串。 */
+function resolve(rec, value) {
+  if (rec == null) return String(value ?? '');
+  return String(value ?? '').replace(/\{\{\s*([a-z0-9_-]+)\s*(?:\|\s*([a-z0-9_]+))?\s*\}\}/gi, (m, name, fmt) => {
+    let v = rec[name] ?? rec[ALIAS[name.toLowerCase()]];
+    if (v == null) {
+      const lower = name.toLowerCase();
+      const hit = Object.keys(rec).find((k) => k.toLowerCase() === lower);
+      if (hit) v = rec[hit];
+    }
+    if (v == null) return '';
+    return fmt === 'b64' ? Buffer.from(String(v)).toString('base64') : String(v);
+  });
+}
+
+/** 列出可绑定键和示例值（供 UI/自检）。 */
+function keyCatalog(sample) {
+  const out = [];
+  for (const k of Object.keys(sample)) {
+    if (k.startsWith('_') || k === 'id' || k === 'created_at' || k === 'status' || k === 'label' || k === 'note') continue;
+    if (HEADER_KEYS.has(k)) continue;
+    out.push({ key: k, header: HEADER_MAP[k] || null, sample: String(sample[k] ?? '') });
+  }
+  return out;
+}
+
+function recipeId(cc, salt) {
+  return `${String(cc).toUpperCase()}${crypto.createHash('sha1').update(String(salt)).digest('hex').slice(0, 8)}`;
+}
+
+module.exports = { makeIdentity, makeIdentities, resolve, keyCatalog, recipeId, HEADER_MAP, ALIAS };

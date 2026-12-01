@@ -1,0 +1,16 @@
+{
+  "name": "geoidentity",
+  "version": "1.0.0",
+  "description": "地区自洽的虚假用户信息生成 SDK：给一个地区，得到一套互相咬合的 IP/运营商/城市/时区/语言/设备/UA",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "bin": { "geoidentity": "bin/cli.js" },
+  "files": ["src", "bin", "README.md"],
+  "scripts": {
+    "test": "node test/test.js",
+    "demo": "node bin/cli.js US --mobile -n 3"
+  },
+  "keywords": ["fake-user", "identity", "proxy", "geo", "user-agent", "test-data", "seed"],
+  "license": "MIT",
+  "engines": { "node": ">=14" }
+}
