@@ -65,6 +65,7 @@ async function boot() {
   fillGeos($('#run-geo'), true);
   drawer.renderFields('');
   await loadTemplates();
+  await loadSchedulePreview();
   $('#live').classList.add('on');
 }
 
@@ -407,8 +408,67 @@ $('#run-spread').addEventListener('change', (e) => {
   $('#run-hint').textContent = e.target.checked
     ? '每条按所在国的本地时钟曲线落点。窗口内越接近当地晚间越密，窗口留空则按批量大小自动。'
     : '按固定间隔顺序发送，不看当地几点。';
+  if (e.target.checked) loadSchedulePreview();
 });
 $('#run-hint').textContent = '每条按所在国的本地时钟曲线落点。窗口内越接近当地晚间越密，窗口留空则按批量大小自动。';
+
+/* Planned vs actual local-hour chart. The plan comes from /api/schedule
+ * (same planner the run uses), the actual bars accumulate from the live run
+ * — so after a run you can see the two match instead of trusting the label. */
+let hourPlan = Array(24).fill(0);
+let hourActual = Array(24).fill(0);
+
+async function loadSchedulePreview() {
+  if (!$('#run-spread').checked) {
+    hourPlan = Array(24).fill(0);
+    drawHourChart();
+    $('#hour-note').textContent = '当前为固定间隔模式，不按当地作息落点。';
+    return;
+  }
+  const geo = $('#run-geo').value;
+  const count = Number($('#run-count').value) || 240;
+  const conc = Number($('#run-conc').value) || 24;
+  const win = Number($('#run-window').value) || '';
+  try {
+    const data = await api(`/api/schedule?geo=${encodeURIComponent(geo)}&count=${count}&concurrency=${conc}${win ? `&window=${win}` : ''}`);
+    hourPlan = data.bins;
+    drawHourChart();
+    $('#hour-note').textContent = `按当地作息计划的落点分布（${geo === 'all' ? '全部地区' : geo}，窗口 ${data.hours.toFixed(2)} 小时）。开始后叠加实际发出的当地小时。`;
+  } catch {
+    /* preview is best-effort */
+  }
+}
+
+function drawHourChart() {
+  const canvas = $('#hour-canvas');
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 600;
+  const h = 90;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+  const maxPlan = Math.max(1, ...hourPlan);
+  const bw = w / 24;
+  for (let i = 0; i < 24; i++) {
+    const ph = (hourPlan[i] / maxPlan) * (h - 16);
+    ctx.fillStyle = '#3a5677';
+    ctx.fillRect(i * bw + 1, h - 14 - ph, bw - 2, ph);
+    if (hourActual[i] > 0) {
+      const ah = (hourActual[i] / maxPlan) * (h - 16);
+      ctx.fillStyle = i >= 18 || i <= 1 ? '#4ea1ff' : '#7f95ad';
+      ctx.fillRect(i * bw + 1, h - 14 - Math.min(ah, h - 16), bw - 2, Math.min(ah, h - 16));
+    }
+  }
+  ctx.fillStyle = '#8496a8';
+  ctx.font = '9px sans-serif';
+  for (let i = 0; i < 24; i += 4) ctx.fillText(String(i), i * bw + 1, h - 2);
+}
+['#run-geo', '#run-count', '#run-conc', '#run-window'].forEach((sel) => {
+  $(sel).addEventListener('change', loadSchedulePreview);
+});
 
 $('#run-start').addEventListener('click', async () => {
   try {
@@ -418,6 +478,7 @@ $('#run-start').addEventListener('click', async () => {
       count: Number($('#run-count').value),
       concurrency: Number($('#run-conc').value),
       retries: Number($('#run-retry').value),
+      recordMode: $('#run-record').value,
       spread: $('#run-spread').checked,
       spreadHours: Number($('#run-window').value) || undefined,
       delayMs: Number($('#run-delay').value),
@@ -428,6 +489,9 @@ $('#run-start').addEventListener('click', async () => {
     $('#run-start').disabled = true;
     $('#stream').innerHTML = '';
     resetLive(out.run.stats);
+    hourActual = Array(24).fill(0);
+    hourPlan = out.run.planBins && out.run.planBins.some((v) => v > 0) ? out.run.planBins : hourPlan;
+    drawHourChart();
     $('#run-current').textContent = `运行 ${out.run.id} · ${out.run.templateName} · 共 ${out.run.stats.total}`;
     toast('已开始');
     loadRuns();
@@ -454,6 +518,7 @@ async function loadRuns() {
   const data = await api('/api/runs');
   const body = $('#runs-tbl tbody');
   body.innerHTML = '';
+  const RECORD_TEXT = { all: '全部', fail: '仅失败', none: '不记录' };
   for (const r of data.rows.slice(0, 30)) {
     const done = r.stats.done + r.stats.skipped;
     const tr = el('tr');
@@ -462,7 +527,8 @@ async function loadRuns() {
       el('td', '', r.templateName || r.templateId),
       el('td', '', (r.def && r.def.geoMode) || '—'),
       el('td', '', `${done}/${r.stats.total}`),
-      el('td', '', ``, ),
+      el('td', '', ``),
+      el('td', '', RECORD_TEXT[(r.def && r.def.recordMode) || 'all'] || '—'),
       el('td', '', ({ running: '进行中', stopping: '停止中', stopped: '已停', finished: '完成', pending: '待开始' })[r.state] || r.state),
     );
     tr.children[4].innerHTML = `<span class="s-ok">${r.stats.sent}</span> / <span class="s-fail">${r.stats.failed + r.stats.error}</span>`;
@@ -480,7 +546,7 @@ async function loadRuns() {
 async function loadStats() {
   const d = await api('/api/stats');
   const s = d.ledger;
-  $('#st-total').textContent = `${s.total} 条`;
+  $('#st-total').textContent = `${s.total} 条${s.ephemeral ? `（含 ${s.ephemeral} 条未落盘）` : ''}`;
   $('#st-ok').textContent = s.ok;
   $('#st-fail').textContent = s.fail;
   $('#st-err').textContent = s.err;
@@ -550,6 +616,7 @@ async function loadLog(reset) {
       el('td', '', fmtTime(r.ts)),
       el('td', r.status === 'sent' ? 's-ok' : r.status === 'failed' ? 's-fail' : 's-err', STATUS_TEXT[r.status] || r.status),
       el('td', '', r.geo || '—'),
+      el('td', '', r.localHour != null ? `${String(r.localHour).padStart(2, '0')}:00` : '—'),
       el('td', '', r.ip || '—'),
       el('td', '', r.templateName || r.template || '—'),
       el('td', '', String(r.httpStatus ?? '—')),
@@ -560,9 +627,9 @@ async function loadLog(reset) {
       const box = $('#log-detail');
       box.classList.remove('hidden');
       box.textContent = [
-        `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}`,
+        `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? '（未落盘，仅本会话）' : ''}`,
         `身份 ${r.identity}  地区 ${r.geo}  IP ${r.ip} (${r.ipSource})  代理 ${r.proxy}`,
-        `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms`,
+        `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms${r.localHour != null ? `  当地 ${String(r.localHour).padStart(2, '0')}:00（${r.tz || '?'}）` : ''}`,
         r.problems.length ? `问题 ${r.problems.join('; ')}` : '',
         r.request ? `\n${r.request.method} ${r.request.url}\n${Object.entries(r.request.headers).map(([k, v]) => `${k}: ${v}`).join('\n')}` : '',
         `\n返回:\n${r.body}`,
@@ -602,10 +669,16 @@ es.onmessage = (ev) => {
     const li = el('li');
     const cls = e.status === 'sent' ? 'ok' : e.status === 'failed' ? 'fail' : 'err';
     li.append(el('span', 't', fmtTime(new Date().toISOString())), el('span', cls, STATUS_TEXT[e.status] || e.status), el('span', '', `#${e.slot}`), el('span', '', e.geo || ''), el('span', 'mono', e.label || ''));
+    if (e.localHour != null) li.append(el('span', '', `当地 ${String(e.localHour).padStart(2, '0')}:00`));
+    if (e.persisted === false) li.append(el('span', 'dimtag', '未落盘'));
     if (e.problems && e.problems.length) li.append(el('span', 'err', e.problems[0]));
     const list = $('#stream');
     list.prepend(li);
     while (list.children.length > 120) list.lastChild.remove();
+    if (e.localHour != null) {
+      hourActual[e.localHour]++;
+      drawHourChart();
+    }
   }
   if (e.type === 'end' || e.type === 'run-error') {
     if (e.type === 'run-error') toast(`运行出错：${e.error}`, true);

@@ -2,22 +2,155 @@
 /**
  * Emission scheduler.
  *
- * Two layers:
+ * `planWindow` is what actually shapes a run: it lays `count` slots over
+ * [base, base+span) so their density follows the viewing curve of the
+ * countries in play at *their own* local clock —
  *
- *  - `pickHour`: the local clock of the *country* an identity belongs to is
- *    weighted by that country's viewing curve, so a burst looks like a stack
- *    of households in their own evening rather than one flat tap. Each pending
- *    slot is pre-assigned a local hour (= a wall-clock instant), and only fires
- *    once real time reaches it.
- *  - `runCron`: the clock stays live for the whole run, so slots spread across
- *    hours fire at those hours instead of all at once at start.
+ *   - the window is cut into whole-hour buckets;
+ *   - each bucket is weighted by the mixed curve value at that bucket's local
+ *     hour (mixed across countries by slot share, and inside a country across
+ *     its time zones by city share);
+ *   - slots are allotted to buckets in proportion (cumulative rounding) and
+ *     spread evenly inside their bucket.
  *
- * Concurrency is a soft ceiling: the dispatcher never exceeds it, and each
- * proxy is paced by a per-key governor.
+ * The resulting table is non-decreasing by construction, so the dispatcher can
+ * walk it with a single cursor, and `bins` reports the planned send counts per
+ * local hour for the panel.
+ *
+ * `scheduleFor`/`msUntilHour` are the older absolute-clock helpers (wait for a
+ * wall-clock hour); kept for previews and tests.
  */
 const sdk = require('./sdk');
 
 const HOUR_MS = 3600 * 1000;
+
+/** Local hour [0..24) for a fixed-offset zone (getTimezoneOffset sign). */
+function localHourAt(offsetMin, ms) {
+  const min = Math.floor(ms / 60000) - (Number(offsetMin) || 0);
+  return Math.floor((((min % 1440) + 1440) % 1440) / 60);
+}
+
+/**
+ * True local hour [0..24) in `tz` at `ms`, DST included (cached formatter per
+ * zone). Falls back to the SDK's fixed-offset table, then UTC. This is the
+ * basis for both planning and actual-hour bins, so plan and actual stay
+ * comparable year-round.
+ */
+const _hourFmt = new Map();
+function tzHour(tz, ms) {
+  if (!tz) return new Date(ms).getUTCHours();
+  let fmt = _hourFmt.get(tz);
+  if (fmt === undefined) {
+    try {
+      fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hour12: false });
+      fmt.format(ms); // probe: throws for an unknown zone
+    } catch {
+      fmt = null;
+    }
+    _hourFmt.set(tz, fmt);
+  }
+  if (fmt) {
+    const h = Number(fmt.format(ms)) % 24;
+    if (Number.isInteger(h) && !Number.isNaN(h)) return h;
+  }
+  const off = sdk.util.TZ_OFFSET_MIN[tz];
+  if (off != null) return localHourAt(off, ms);
+  return new Date(ms).getUTCHours();
+}
+
+/** One country as a planner group: its slot share and time-zone mix. */
+function countryGroup(cc, share) {
+  const pack = cc ? sdk.geo.pack(cc) : null;
+  if (!pack) return { cc, share, zones: [{ tz: 'UTC', w: 1, hours: Array(24).fill(1) }] };
+  const counts = new Map();
+  for (const [, tz] of pack.cities) counts.set(tz, (counts.get(tz) || 0) + 1);
+  let total = 0;
+  for (const w of counts.values()) total += w;
+  return {
+    cc,
+    share,
+    zones: [...counts.entries()].map(([tz, w]) => ({
+      tz,
+      w: w / total,
+      hours: pack.hours,
+    })),
+  };
+}
+
+/**
+ * Planner groups for a country list. `null` means "no pinned country" (direct
+ * egress with a synthetic identity): the SDK then picks by density, so the
+ * group is expanded over all countries by their own density weight.
+ */
+function buildGroups(countries) {
+  const list = countries && countries.length ? countries : [null];
+  const share = 1 / list.length;
+  const groups = [];
+  for (const cc of list) {
+    if (cc) {
+      groups.push(countryGroup(cc, share));
+      continue;
+    }
+    const all = sdk.geo.ccList();
+    const dens = all.map((c) => [c, sdk.geo.MARKETS[c].density || 1]);
+    const total = dens.reduce((a, [, w]) => a + w, 0);
+    for (const [c, w] of dens) groups.push(countryGroup(c, share * (w / total)));
+  }
+  return groups;
+}
+
+/** Mixed curve weight of the instant `ms` under `groups`. */
+function mixWeight(groups, ms) {
+  let w = 0;
+  for (const g of groups) {
+    for (const z of g.zones) w += g.share * z.w * z.hours[tzHour(z.tz, ms)];
+  }
+  return w;
+}
+
+/**
+ * Weighted slot plan. Returns:
+ *   at   Float64Array — non-decreasing wake times inside [base, base+span)
+ *   bins number[24]   — planned send counts by local hour (for the panel)
+ */
+function planWindow({ countries, count, baseMs, spanMs } = {}) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const at = new Float64Array(n);
+  const bins = Array(24).fill(0);
+  if (!n) return { at, bins };
+  const groups = buildGroups(countries);
+  const span = Math.max(0, Number(spanMs) || 0);
+  const H = Math.max(1, Math.ceil(span / HOUR_MS));
+  const width = span / H;
+  const base = Number(baseMs) || Date.now();
+  const w = new Array(H);
+  let totalW = 0;
+  for (let k = 0; k < H; k++) {
+    w[k] = Math.max(1e-9, mixWeight(groups, base + k * width));
+    totalW += w[k];
+  }
+  // cumulative rounding: targets are monotone, so no bucket receives a
+  // negative share and the last one lands exactly on n
+  let acc = 0;
+  let cursor = 0;
+  let i = 0;
+  for (let k = 0; k < H; k++) {
+    acc += w[k];
+    const target = Math.round((acc / totalW) * n);
+    const c = target - cursor;
+    cursor = target;
+    if (!c) continue;
+    const start = base + (k * span) / H;
+    for (let j = 0; j < c; j++) at[i++] = start + ((j + Math.random()) / c) * width;
+    for (const g of groups) {
+      for (const z of g.zones) {
+        bins[tzHour(z.tz, start + width / 2)] += c * g.share * z.w;
+      }
+    }
+  }
+  for (let h = 0; h < 24; h++) bins[h] = Math.round(bins[h]);
+  return { at, bins };
+}
 
 /** Offset (ms) from `now` until `hour:00` in `tz`, wrapping at 24h. */
 function msUntilHour(tz, hour, now = new Date()) {
@@ -84,6 +217,17 @@ function preview(cc, n = 120, windowHours = 3) {
   return bins;
 }
 
+/** Local hour of `ms` in `tz`, DST-aware (see tzHour). */
+function localHourOf(tz, ms = Date.now()) {
+  return tzHour(tz, ms);
+}
+
+/** The window a run stretches over when the operator leaves it blank. */
+function autoSpreadHours(count, concurrency = 16) {
+  const waves = (Number(count) || 0) / Math.max(1, Number(concurrency) || 16);
+  return Math.max(0.05, Math.min(6, waves * 0.02 + (Number(count) || 0) / 400));
+}
+
 /** Wait `ms` but stay responsive to an abort signal. */
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -96,4 +240,7 @@ function sleep(ms, signal) {
   });
 }
 
-module.exports = { scheduleFor, msUntilHour, preview, sleep, HOUR_MS };
+module.exports = {
+  planWindow, localHourAt, localHourOf, autoSpreadHours,
+  scheduleFor, msUntilHour, preview, sleep, HOUR_MS,
+};

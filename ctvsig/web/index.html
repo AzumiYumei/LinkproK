@@ -38,6 +38,13 @@
           <label>并发<input id="run-conc" type="number" min="1" max="400" value="24"></label>
           <label>失败重试<input id="run-retry" type="number" min="0" max="5" value="1"></label>
         </div>
+        <div class="row">
+          <label>记录明细<select id="run-record">
+            <option value="all">记录全部信号</option>
+            <option value="fail">仅记录失败信号</option>
+            <option value="none">不记录（只统计）</option>
+          </select></label>
+        </div>
         <label class="chk"><input id="run-spread" type="checkbox" checked> 按当地作息曲线铺开（推荐）</label>
         <label id="run-window-wrap">铺开窗口（小时，留空自动）<input id="run-window" type="number" min="0.05" max="24" step="0.05" placeholder="自动"></label>
         <label id="run-delay-wrap" class="hidden">每条间隔（毫秒）<input id="run-delay" type="number" min="0" value="800"></label>
@@ -57,8 +64,12 @@
           <div><b id="live-left">0</b><span>待发</span></div>
         </div>
         <div class="bar"><i id="live-bar"></i></div>
-        <h3>当地小时分布</h3>
+        <div class="row between">
+          <h3>当地小时分布</h3>
+          <span class="hint"><i class="swatch plan"></i>计划 <i class="swatch act"></i>实际已发</span>
+        </div>
         <canvas id="hour-canvas" height="90"></canvas>
+        <p class="hint" id="hour-note">按所选国家当地作息曲线落点：越接近当地晚间越密。开始发射后，深色叠加实际发出的当地小时。</p>
         <h3>信号流</h3>
         <ul id="stream" class="stream"></ul>
       </div>
@@ -66,7 +77,7 @@
     <div class="card">
       <h2>运行记录</h2>
       <table class="tbl" id="runs-tbl">
-        <thead><tr><th>开始</th><th>模板</th><th>地区</th><th>进度</th><th>成功/失败</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>开始</th><th>模板</th><th>地区</th><th>进度</th><th>成功/失败</th><th>记录</th><th>状态</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -214,7 +225,7 @@
       </div>
     </div>
     <div class="card">
-      <h2>按小时</h2>
+      <h2>按小时 <span class="pill">信号发出时，该户的当地小时</span></h2>
       <canvas id="hour-total" height="120"></canvas>
     </div>
   </section>
@@ -233,7 +244,7 @@
         </div>
       </div>
       <table class="tbl" id="log-tbl">
-        <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>IP</th><th>模板</th><th>HTTP</th><th>延迟</th><th>返回</th></tr></thead>
+        <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>当地</th><th>IP</th><th>模板</th><th>HTTP</th><th>延迟</th><th>返回</th></tr></thead>
         <tbody></tbody>
       </table>
       <div class="row"><button id="log-more">更多</button></div>

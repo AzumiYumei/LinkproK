@@ -330,12 +330,14 @@ async function route(req, res, url) {
     // no egress configured: still probe over the direct connection
     const proxyKey = proxy ? proxy.key : null;
     const out = await require('./lib/sender').sendSignal({ tpl: t, identity, proxy: proxyKey, timeout: CONFIG.timeout });
+    const localHour = schedule.localHourOf(identity.tz);
     ledger.add({
       run: 'probe', template: t.id, templateName: t.name, identity: identity.id, geo: identity.geo,
       ip: identity.ip, ipSource: identity.ip_source, proxy: proxyKey, status: out.status,
       httpStatus: out.httpStatus, ms: out.ms, ok: out.ok, problems: out.problems, body: out.body, request: out.request,
+      tz: identity.tz || null, localHour,
     });
-    return json(res, 200, { ...out, identity, proxy: proxyKey });
+    return json(res, 200, { ...out, identity, proxy: proxyKey, localHour });
   }
 
   /* -- runs -- */
@@ -349,10 +351,12 @@ async function route(req, res, url) {
     if (!def.count || def.count < 1) return bad(res, 400, 'count 必须 ≥ 1');
     const t = templates.find((x) => x.id === def.templateId);
     if (!t) return bad(res, 404, '模板不存在');
+    // recording mode: all | fail | none — unknown values fall back to 'all'
+    const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
     // no proxy is not fatal: with an empty pool the run egresses directly
     const noProxy = pool.usable(def.geoMode === 'all' ? null : def.geoMode).length === 0;
     const run = new Run({
-      def: { ...def, concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency), timeout: CONFIG.timeout },
+      def: { ...def, recordMode, concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency), timeout: CONFIG.timeout },
       template: t,
       identities,
       proxies: pool,
@@ -394,8 +398,19 @@ async function route(req, res, url) {
 
   /* -- scheduling preview -- */
   if (pathname === '/api/schedule' && method === 'GET') {
-    const cc = url.searchParams.get('geo') || 'US';
-    return json(res, 200, { geo: cc, bins: schedule.preview(cc, 240) });
+    const { searchParams } = url;
+    const cc = searchParams.get('geo');
+    const count = Math.min(Math.max(Number(searchParams.get('count')) || 240, 1), 20000);
+    const concurrency = Math.min(Math.max(Number(searchParams.get('concurrency')) || 24, 1), 400);
+    const windowHours = Number(searchParams.get('window')) || schedule.autoSpreadHours(count, concurrency);
+    const countries = cc && cc !== 'all' ? [String(cc).toUpperCase()] : null;
+    const plan = schedule.planWindow({
+      countries,
+      count,
+      baseMs: Date.now(),
+      spanMs: Math.max(0.05, windowHours) * schedule.HOUR_MS,
+    });
+    return json(res, 200, { geo: cc || 'all', hours: windowHours, bins: plan.bins });
   }
 
   return bad(res, 404, '未找到接口');

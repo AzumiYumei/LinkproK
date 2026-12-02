@@ -5,6 +5,13 @@
  * Rows keep the resolved request (URL/headers/body) as well as the reply, so a
  * "failed" can be re-read weeks later instead of guessed at. Aggregation is
  * done on read; the panel only ever asks for summaries.
+ *
+ * Recording mode (`add(row, { persist })`):
+ *   - persist true  → row hits disk (the default for probes and 'all' runs);
+ *   - persist false → row only tally+ring, `persisted: false` flag. Keeps the
+ *     session's live stats and the recent-log view complete without growing
+ *     the file — after a restart only persisted rows remain, and `ephemeral`
+ *     in the summary says how many session-only rows are in the counters.
  */
 const fs = require('fs');
 const store = require('./store');
@@ -26,11 +33,15 @@ class Ledger {
     // line count of the live file, so trimming never has to read it back
     this._lines = store.countLines(file);
     this._stale = false;
+    // rows tallied in memory but never written (recordMode 'fail'/'none');
+    // counts only rows present in the live counters, so it resets whenever
+    // those counters are rebuilt from disk (boot, trim) and on clear
+    this._ephemeral = 0;
     this.agg = null;
     this._seed();
   }
 
-  add(row) {
+  add(row, { persist = true } = {}) {
     const rec = {
       ts: store.nowIso(),
       run: row.run || null,
@@ -51,10 +62,17 @@ class Ledger {
       label: row.label || null,
       error: row.error || null,
       note: row.note || null,
+      tz: row.tz || null,
+      localHour: Number.isInteger(row.localHour) ? row.localHour : null,
     };
-    store.appendLine(this.file, rec);
-    this.count++;
-    this._lines++;
+    if (persist) {
+      store.appendLine(this.file, rec);
+      this.count++;
+      this._lines++;
+    } else {
+      rec.persisted = false;
+      this._ephemeral++;
+    }
     this._tally(this.agg, rec);
     this.agg.recent.unshift(rec);
     if (this.agg.recent.length > RING) this.agg.recent.pop();
@@ -124,7 +142,9 @@ class Ledger {
     s.byTemplate[t] = s.byTemplate[t] || { ok: 0, fail: 0, err: 0, total: 0 };
     s.byTemplate[t][key]++;
     s.byTemplate[t].total++;
-    const h = new Date(r.ts).getHours();
+    // prefer the household's own clock (recorded at send time); older rows
+    // and rows without a tz fall back to the sender's local hour
+    const h = Number.isInteger(r.localHour) ? r.localHour : new Date(r.ts).getHours();
     if (Number.isInteger(h)) s.byHour[h]++;
     if (typeof r.ms === 'number') {
       s.latency.n++;
@@ -139,9 +159,14 @@ class Ledger {
    * and reading it back as one string (plus a 500k-entry parsed array) would
    * spike the service straight past its memory cap. Only the newest `RING`
    * rows are kept for the panel.
+   *
+   * A rebuild only sees persisted rows, so counters lose any session-only
+   * rows they held; `_ephemeral` resets with them so the count always matches
+   * what the live counters actually include.
    */
   _seed() {
     this._stale = false;
+    this._ephemeral = 0;
     const s = this._blank();
     let keep = [];
     store.streamLines(this.file, (line) => {
@@ -169,6 +194,7 @@ class Ledger {
       n: s.latency.n, avg: s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0, max: s.latency.max,
     };
     out.recent = s.recent.slice(0, 20);
+    out.ephemeral = this._ephemeral;
     return out;
   }
 
@@ -185,6 +211,7 @@ class Ledger {
     store.writeJson(`${this.file}.bak.json`, tail.slice(-5000));
     fs.writeFileSync(this.file, '');
     this._lines = 0;
+    this._ephemeral = 0;
     this.agg = this._blank();
   }
 }

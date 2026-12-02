@@ -110,6 +110,102 @@ const api = (base, p, method = 'GET', body) =>
   const final = (await api(base, '/api/runs')).data.rows.find((r) => r.id === rid);
   ok('批量跑完且全部成功', final && final.state === 'finished' && final.stats.sent === 20 && final.stats.done === 20, JSON.stringify(final?.stats));
 
+  // 5b. spread run carries the weighted plan; slots actually fire at their
+  // planned times (verify a couple of sends land, then stop the long window)
+  const spreadRun = await api(base, '/api/runs', 'POST', {
+    templateId: tid, geoMode: 'DE', count: 60, concurrency: 8, retries: 0, spread: true, spreadHours: 0.05,
+  });
+  const srid = spreadRun.data.run?.id;
+  const sr = spreadRun.data.run;
+  const planTotal = (sr.planBins || []).reduce((a, b) => a + b, 0);
+  ok('铺开发射带计划分布且总量守恒', Math.abs(planTotal - 60) <= 4 && sr.planBins.length === 24, `planTotal=${planTotal}`);
+  let fired = 0;
+  for (let i = 0; i < 80 && fired < 2; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const me = (await api(base, '/api/runs')).data.rows.find((r) => r.id === srid);
+    fired = (me.actualBins || []).reduce((a, b) => a + b, 0);
+  }
+  ok('铺开运行确有条目按时刻发出', fired >= 2, `fired=${fired}`);
+  await api(base, `/api/runs/${srid}/stop`, 'POST', {});
+  let sFinal;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    sFinal = (await api(base, '/api/runs')).data.rows.find((r) => r.id === srid);
+    const actualTotal = (sFinal.actualBins || []).reduce((a, b) => a + b, 0);
+    const attempted = sFinal.stats.sent + sFinal.stats.failed + sFinal.stats.error;
+    if (sFinal.state === 'stopped' && actualTotal === attempted && attempted >= fired) break;
+  }
+  {
+    const actualTotal = (sFinal.actualBins || []).reduce((a, b) => a + b, 0);
+    const attempted = sFinal.stats.sent + sFinal.stats.failed + sFinal.stats.error;
+    ok('实际当地小时桶与发出次数吻合', actualTotal === attempted && attempted >= fired, `actual=${actualTotal} attempted=${attempted}`);
+  }
+
+  // 5c. schedule preview endpoint mirrors the planner
+  const sched = await api(base, '/api/schedule?geo=DE&count=240');
+  ok('作息预览接口', sched.code === 200 && sched.data.bins.length === 24 && sched.data.bins.reduce((a, b) => a + b, 0) > 0, JSON.stringify(sched.data).slice(0, 200));
+
+  // 5d. recordMode 'none' must not grow the ledger file by this run's rows
+  const quiet = await api(base, '/api/runs', 'POST', {
+    templateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, spread: false, delayMs: 0, recordMode: 'none',
+  });
+  const qid = quiet.data.run?.id;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const list = await api(base, '/api/runs');
+    const me = list.data.rows.find((r) => r.id === qid);
+    if (me && me.state !== 'running' && me.state !== 'pending') break;
+  }
+  const qFinal = (await api(base, '/api/runs')).data.rows.find((r) => r.id === qid);
+  ok('不记录模式跑完且落盘数为零', qFinal.state === 'finished' && qFinal.stats.recorded === 0, JSON.stringify(qFinal?.stats));
+  const noneLogs = await api(base, `/api/ledger?run=${qid}&limit=10`);
+  ok('不记录模式明细行均为未落盘', noneLogs.data.total === 6 && noneLogs.data.rows.every((r) => r.persisted === false), JSON.stringify(noneLogs.data).slice(0, 160));
+  const diskBefore = fs.readFileSync(cfg.CONFIG.ledgerFile, 'utf8').trim().split('\n').filter(Boolean);
+  ok('不记录模式文件里零行', !diskBefore.some((line) => line.includes(qid)), `文件 ${diskBefore.length} 行`);
+
+  // 5e. recordMode 'fail' persists only non-successes
+  const failRun = await api(base, '/api/runs', 'POST', {
+    templateId: tid, geoMode: 'DE', count: 4, concurrency: 2, retries: 0, spread: false, delayMs: 0, recordMode: 'fail',
+  });
+  const frid = failRun.data.run?.id;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const list = await api(base, '/api/runs');
+    const me = list.data.rows.find((r) => r.id === frid);
+    if (me && me.state !== 'running' && me.state !== 'pending') break;
+  }
+  const fFinal = (await api(base, '/api/runs')).data.rows.find((r) => r.id === frid);
+  ok('仅失败模式同样跑完', fFinal.state === 'finished' && fFinal.stats.done === 4, JSON.stringify(fFinal?.stats));
+  // all four succeeded against the fixture, so 'fail' kept zero rows on disk
+  const failLogs = await api(base, `/api/ledger?run=${frid}&limit=10`);
+  ok('仅失败模式全成功时内存可见且未落盘', failLogs.data.total === 4 && failLogs.data.rows.every((r) => r.persisted === false), JSON.stringify(failLogs.data).slice(0, 160));
+  const diskAfterOk = fs.readFileSync(cfg.CONFIG.ledgerFile, 'utf8');
+  ok('仅失败模式成功后盘上无该运行', !diskAfterOk.includes(frid), '');
+
+  // 5f. a genuinely failing run must still get persisted under 'fail'
+  const badTpl = await api(base, '/api/templates', 'POST', {
+    name: 'e2e-bad',
+    url: `http://127.0.0.1:${fxPort}/ok`,
+    query: [['cc', 'US'], ['lang', 'xx']],
+  });
+  const btid = badTpl.data.row?.id;
+  const badRun = await api(base, '/api/runs', 'POST', {
+    templateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, spread: false, delayMs: 0, recordMode: 'fail',
+  });
+  const brid = badRun.data.run?.id;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const list = await api(base, '/api/runs');
+    const me = list.data.rows.find((r) => r.id === brid);
+    if (me && me.state !== 'running' && me.state !== 'pending') break;
+  }
+  const bFinal = (await api(base, '/api/runs')).data.rows.find((r) => r.id === brid);
+  ok('判失败跑完', bFinal.state === 'finished' && bFinal.stats.failed === 3, JSON.stringify(bFinal?.stats));
+  const bLogs = await api(base, `/api/ledger?run=${brid}&limit=10`);
+  ok('仅失败模式失败行落盘', bLogs.data.total === 3 && bLogs.data.rows.every((r) => r.persisted !== false && r.status === 'failed'), JSON.stringify(bLogs.data).slice(0, 200));
+  const diskLines2 = fs.readFileSync(cfg.CONFIG.ledgerFile, 'utf8').trim().split('\n').filter(Boolean);
+  ok('失败行确实写进文件', diskLines2.some((line) => line.includes(brid)), `文件 ${diskLines2.length} 行`);
+
   // 6 stats + ledger reflect it
   const stats = await api(base, '/api/stats');
   ok('统计汇总到位', stats.data.ledger.ok >= 20 && stats.data.ledger.rate > 90, JSON.stringify(stats.data.ledger).slice(0, 200));

@@ -94,6 +94,10 @@ code { background: #0b1219; padding: 1px 5px; border-radius: 4px; color: #9fc3e8
 .stream .ok { color: var(--ok); }
 .stream .fail { color: var(--fail); }
 .stream .err { color: var(--err); }
+.stream .dimtag { color: var(--dim); font-size: 10px; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+.swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin: 0 2px 0 6px; vertical-align: baseline; }
+.swatch.plan { background: #3a5677; }
+.swatch.act { background: #4ea1ff; }
 .fields { max-height: 320px; overflow: auto; display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
 .fields button { font-size: 11px; padding: 3px 7px; border-radius: 5px; background: var(--panel2); }
 .fields button.hdr { border-color: #3a5677; color: #9fc3e8; }

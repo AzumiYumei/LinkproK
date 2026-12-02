@@ -3,14 +3,16 @@
  * Run director: turns a run definition into a paced signal stream.
  *
  * A run has a template, a slot count, and a policy (which countries, which
- * proxies, pace). Slots live in flat typed arrays — one timestamp, country
- * index, state byte and retry counter per slot — so a multi-million-slot run
- * costs ~12 bytes per slot instead of a heap object per slot and stays inside
- * the service memory cap. The timestamp table is built in non-decreasing order
- * (stratified sampling over the spread window), so the dispatcher walks it
- * with a single cursor and never rescans millions of slots. Each signal mints
- * its identity at send time and lets it go when the exchange ends, so memory
- * and disk stay flat no matter how many slots a run holds.
+ * proxies, pace, recording mode). Slots live in flat typed arrays — one
+ * timestamp, country index, state byte and retry counter per slot — so a
+ * multi-million-slot run costs ~12 bytes per slot instead of a heap object per
+ * slot and stays inside the service memory cap. When spreading, the timestamp
+ * table is built by `schedule.planWindow` in non-decreasing order and weighted
+ * by each country's local viewing curve, so the dispatcher walks it with a
+ * single cursor and never rescans millions of slots. Each signal mints its
+ * identity at send time and lets it go when the exchange ends, so memory and
+ * disk stay flat no matter how many slots a run holds — and with
+ * `recordMode: 'fail'`/`'none'` the disk cost drops further still.
  *
  * Failure of one slot never stops the run: bad proxies are parked by the pool
  * and the slot is retried on another egress, up to `retries`. Retries sit in a
@@ -19,6 +21,7 @@
  */
 const { sendSignal } = require('./sender');
 const { Governor, STATE } = require('./proxy');
+const schedule = require('./schedule');
 
 const PENDING = 0;
 const RUNNING = 1;
@@ -47,16 +50,26 @@ class Run {
     this._count = 0;
     this._maxRetries = 1;
     this._retryList = [];
-    this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0 };
+    this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0, recorded: 0 };
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
+    // planned vs actual distribution over local hours [0..23]; planBins is
+    // filled by prepare() when spreading, actualBins by _fire() as signals go
+    this.planBins = Array(24).fill(0);
+    this.actualBins = Array(24).fill(0);
+    this.recordMode = ['all', 'fail', 'none'].includes(this.def.recordMode) ? this.def.recordMode : 'all';
   }
 
   /** Build the slot table. Nothing is minted yet — a slot only carries the
    * country it must egress from and the moment it matures. The identity is
    * made inside `_fire` once the proxy is chosen, so memory and disk stay flat
-   * no matter how many slots a run holds. */
+   * no matter how many slots a run holds.
+   *
+   * When `spread` is on, maturities come from `schedule.planWindow`: slot
+   * density follows the viewing curve of the run's countries at their own
+   * local clock, so a burst looks like households in their evening. With
+   * `spread` off, slots follow the fixed `delayMs` gap (or fire at once). */
   prepare() {
     const { count, geoMode, spread, delayMs, retries } = this.def;
     const cc = !geoMode || geoMode === 'all' ? null : String(geoMode).toUpperCase();
@@ -66,37 +79,35 @@ class Run {
     const base = Date.now();
     // shape the window from both size and pace: a batch that can drain in one
     // concurrency wave gets a short window, a big one stretches across the hour
-    const waves = n / Math.max(1, this.def.concurrency || 16);
-    const spreadHours = Math.max(0, Number(this.def.spreadHours) || Math.max(0.05, Math.min(6, waves * 0.02 + n / 400)));
+    const spreadHours = Math.max(0, Number(this.def.spreadHours) || schedule.autoSpreadHours(n, this.def.concurrency));
     this._countries = countries;
     this._count = n;
     this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
     this._retryList = [];
-    const at = new Float64Array(n);
     const geoIdx = new Uint16Array(n);
     const state = new Uint8Array(n);
     const tries = new Uint8Array(n);
+    let at;
     if (spread) {
-      // stratified over the window: each slot samples its own sub-interval, so
-      // the table comes out non-decreasing with a jitter of one stratum width
-      // (a few ms at million-slot scale) and the cursor never looks back
-      const span = Math.max(0, spreadHours * 3600 * 1000 - 1500);
-      for (let i = 0; i < n; i++) {
-        at[i] = base + 1500 + ((i + Math.random()) / n) * span;
-        geoIdx[i] = i % countries.length;
-      }
-    } else if (Number(delayMs) > 0) {
-      // human jitter inside the requested gap; ±40% of one gap keeps rows in
-      // order (step stays positive) while the spacing still reads as a gap
-      const step = Number(delayMs);
-      for (let i = 0; i < n; i++) {
-        at[i] = base + (i + (Math.random() * 0.8 - 0.4)) * step;
-        geoIdx[i] = i % countries.length;
-      }
+      // curve-weighted plan: density follows each country's local viewing
+      // clock (see lib/schedule.js), and the table stays non-decreasing so
+      // the dispatcher keeps its single-cursor walk
+      const plan = schedule.planWindow({ countries, count: n, baseMs: base + 1500, spanMs: Math.max(3000, spreadHours * 3600 * 1000 - 1500) });
+      at = plan.at;
+      this.planBins = plan.bins;
     } else {
-      at.fill(base);
-      for (let i = 0; i < n; i++) geoIdx[i] = i % countries.length;
+      at = new Float64Array(n);
+      if (Number(delayMs) > 0) {
+        // human jitter inside the requested gap; ±40% of one gap keeps rows
+        // in order (step stays positive) while the spacing still reads as a gap
+        const step = Number(delayMs);
+        for (let i = 0; i < n; i++) at[i] = base + (i + (Math.random() * 0.8 - 0.4)) * step;
+      } else {
+        at.fill(base);
+      }
+      this.planBins = Array(24).fill(0);
     }
+    for (let i = 0; i < n; i++) geoIdx[i] = i % countries.length;
     this._at = at;
     this._geoIdx = geoIdx;
     this._state = state;
@@ -118,6 +129,8 @@ class Run {
       def: this.def,
       stats: { ...this.stats },
       pending: this._pending,
+      planBins: this.planBins.slice(),
+      actualBins: this.actualBins.slice(),
     };
   }
 
@@ -169,6 +182,8 @@ class Run {
       this.proxies.inflight(proxyKey, 1);
       this.proxies.markUsed(proxyKey);
     }
+    // household's clock at departure, for the actual-hour histogram
+    const localHour = schedule.localHourOf(identity.tz);
     let out;
     try {
       out = await sendSignal({
@@ -185,6 +200,19 @@ class Run {
       this.proxies.setState(proxyKey, STATE.bad);
     }
 
+    // actual local-hour histogram: what the household's clock read when the
+    // signal left, whether a row is kept or not (counted from the departure
+    // hour captured before the request)
+    this.actualBins[localHour]++;
+
+    // recording policy:
+    //   'all'  → every row to disk;
+    //   'fail' → only failures/errors to disk;
+    //   'none' → nothing to disk.
+    // In every mode the row is tallied in memory, so the session's stats,
+    // recent list and live feed stay complete; rows below the mode's bar are
+    // marked `persisted:false` and vanish on restart.
+    const toDisk = this.recordMode === 'all' || (this.recordMode === 'fail' && !out.ok);
     const row = this.ledger.add({
       run: this.id,
       template: this.tpl.id,
@@ -203,7 +231,11 @@ class Run {
       request: out.request,
       label: identity.label,
       error: out.status === 'error' ? out.problems.join('; ') : null,
-    });
+      note: toDisk ? null : '未落盘（仅本会话内存）',
+      tz: identity.tz || null,
+      localHour,
+    }, { persist: toDisk });
+    if (toDisk) this.stats.recorded++;
 
     this.stats[out.ok ? 'sent' : out.status === 'failed' ? 'failed' : 'error']++;
     this._event('slot', {
@@ -214,6 +246,8 @@ class Run {
       geo: identity.geo,
       label: identity.label,
       problems: out.problems,
+      localHour,
+      persisted: toDisk,
       row,
     });
 

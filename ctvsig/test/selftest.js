@@ -196,6 +196,36 @@ check('作息曲线聚焦晚间', () => {
   }
 });
 
+/* --- 10b. weighted plan: follows the curve, stays sorted, bins add up --- */
+check('计划表按作息加权且单调不降', () => {
+  const base = Date.now();
+  const plan = schedule.planWindow({ countries: ['US'], count: 3000, baseMs: base, spanMs: 24 * schedule.HOUR_MS });
+  const evening = plan.bins[18] + plan.bins[19] + plan.bins[20] + plan.bins[21];
+  const night = plan.bins[2] + plan.bins[3] + plan.bins[4];
+  assert.ok(evening > night, `计划未随曲线倾斜 ${evening} vs ${night}`);
+  const total = plan.bins.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(total - 3000) <= 30, `计划总量偏差过大 ${total}`);
+  assert.strictEqual(plan.at.length, 3000);
+  for (let i = 1; i < plan.at.length; i++) {
+    assert.ok(plan.at[i] >= plan.at[i - 1], `计划表乱序 @${i}`);
+  }
+  assert.ok(plan.at[plan.at.length - 1] < base + 24 * schedule.HOUR_MS + 60000);
+});
+
+/* --- 10c. local hour conversion, DST included --- */
+check('当地小时换算正确（含夏令时）', () => {
+  const winter = Date.UTC(2026, 0, 15, 12, 0, 0); // 12:00 UTC, January
+  assert.strictEqual(schedule.localHourOf('America/New_York', winter), 7, '纽约冬令时 U-5');
+  assert.strictEqual(schedule.localHourOf('Europe/Berlin', winter), 13, '柏林冬令时 U+1');
+  assert.strictEqual(schedule.localHourOf('Asia/Kolkata', winter), 17, '印度 U+5:30');
+  assert.strictEqual(schedule.localHourOf('Australia/Sydney', winter), 23, '悉尼夏令时 U+11');
+  const summer = Date.UTC(2026, 6, 15, 12, 0, 0); // 12:00 UTC, July
+  assert.strictEqual(schedule.localHourOf('America/New_York', summer), 8, '纽约夏令时 U-4');
+  assert.strictEqual(schedule.localHourOf('Europe/Berlin', summer), 14, '柏林夏令时 U+2');
+  assert.strictEqual(schedule.localHourOf('Australia/Sydney', summer), 22, '悉尼冬令时 U+10');
+  assert.strictEqual(schedule.localHourOf('Not/AZone', winter), new Date(winter).getUTCHours(), '未知时区退回 UTC');
+});
+
 /* --- 11. delay is always in the future --- */
 check('落点时间总在将来', () => {
   for (let i = 0; i < 300; i++) {
@@ -228,7 +258,25 @@ check('账本统计正确', () => {
   assert.strictEqual(s.ok, 1);
   assert.strictEqual(s.byGeo.US.total, 2);
   assert.strictEqual(s.rate, 33.33);
-  assert.strictEqual(s.latency.avg, 20);});
+  assert.strictEqual(s.latency.avg, 20);
+});
+
+/* --- 13b. ephemeral rows count in memory but never hit the file --- */
+check('未落盘记录只进内存不写文件', () => {
+  const file = path.join(tmp, 'e.jsonl');
+  const l = new Ledger(file);
+  l.add({ status: 'sent', ok: true, geo: 'US', ms: 5 });
+  l.add({ status: 'sent', ok: true, geo: 'US', ms: 5 }, { persist: false });
+  const s = l.summary();
+  assert.strictEqual(s.total, 2, '内存计数必须包含未落盘行');
+  assert.strictEqual(s.ephemeral, 1);
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
+  assert.strictEqual(lines.length, 1, '未落盘行不能写进文件');
+  // local-hour preference: a row with the household clock tallies by it
+  const l2 = new Ledger(path.join(tmp, 'e2.jsonl'));
+  l2.add({ status: 'sent', ok: true, geo: 'US', localHour: 21 });
+  assert.strictEqual(l2.summary().byHour[21], 1, '有 localHour 的行应按当地小时入桶');
+});
 
 /* --- 14. proxy add/parse/state --- */
 check('代理导入与格式', () => {
