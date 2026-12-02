@@ -7,10 +7,18 @@
  *
  *   - without `weights`, the window is cut into 24 segments and each segment is
  *     weighted by the mixed viewing curve of the countries in play at *their
- *     own* local clock (same behaviour as before: evening-heavy);
+ *     own* local clock (same behaviour as before: evening-heavy); `hours`
+ *     replaces the country tables with a caller-supplied 24-hour clock table
+ *     (a built-in strategy preset), still sampled at each zone's local time;
  *   - with `weights` (a saved or custom curve, one value per segment), the
  *     segment densities are taken straight from the curve — that is how a
  *     user-drawn window-progress curve becomes slot times.
+ *
+ * `noise` (0..1, default 0) roughens the per-segment weights by a random
+ * factor in [1-noise, 1+noise] before allotment: two tasks built from the same
+ * curve stop sharing one plan, so repeated runs don't look identical. It is
+ * drawn once per plan with `random` (injectable for tests); noise 0 keeps the
+ * old deterministic behaviour.
  *
  * Slots are allotted to segments in proportion (cumulative rounding) and
  * spread evenly inside their segment. The resulting table is non-decreasing by
@@ -104,10 +112,10 @@ function buildGroups(countries) {
 }
 
 /** Mixed curve weight of the instant `ms` under `groups`. */
-function mixWeight(groups, ms) {
+function mixWeight(groups, ms, hours) {
   let w = 0;
   for (const g of groups) {
-    for (const z of g.zones) w += g.share * z.w * z.hours[tzHour(z.tz, ms)];
+    for (const z of g.zones) w += g.share * z.w * (hours || z.hours)[tzHour(z.tz, ms)];
   }
   return w;
 }
@@ -117,8 +125,13 @@ function mixWeight(groups, ms) {
  *   at   Float64Array — non-decreasing wake times inside [base, base+span)
  *   bins number[24]   — planned send counts by local hour (for the panel)
  *   segs number[K]    — planned send counts per window segment (K = 24)
+ *
+ * `hours` (24 values, optional): replace the per-country tables of the
+ * no-weights path with a caller-supplied local-clock table (strategy preset).
+ * `noise` (0..1, optional): multiply each segment weight by
+ * 1 + (random*2-1)*noise before allotment.
  */
-function planWindow({ countries, count, baseMs, spanMs, weights } = {}) {
+function planWindow({ countries, count, baseMs, spanMs, weights, hours, noise = 0, random = Math.random } = {}) {
   const n = Math.max(0, Math.floor(Number(count) || 0));
   const at = new Float64Array(n);
   const bins = Array(24).fill(0);
@@ -129,11 +142,27 @@ function planWindow({ countries, count, baseMs, spanMs, weights } = {}) {
   const span = Math.max(0, Number(spanMs) || 0);
   const width = span / K;
   const base = Number(baseMs) || Date.now();
-  const w = new Array(K);
+  const raw = new Array(K);
   if (weights && weights.length) {
-    for (let k = 0; k < K; k++) w[k] = Math.max(1e-9, Number(weights[k]) || 0);
+    for (let k = 0; k < K; k++) raw[k] = Math.max(1e-9, Number(weights[k]) || 0);
+  } else if (hours && hours.length) {
+    for (let k = 0; k < K; k++) {
+      const mid = base + (k + 0.5) * width;
+      let w = 0;
+      for (const g of groups) {
+        for (const z of g.zones) w += g.share * z.w * Math.max(0, Number(hours[tzHour(z.tz, mid)]) || 0);
+      }
+      raw[k] = Math.max(1e-9, w);
+    }
   } else {
-    for (let k = 0; k < K; k++) w[k] = Math.max(1e-9, mixWeight(groups, base + (k + 0.5) * width));
+    for (let k = 0; k < K; k++) raw[k] = Math.max(1e-9, mixWeight(groups, base + (k + 0.5) * width));
+  }
+  // optional roughening: same curve, different draw — keeps repeated tasks
+  // from sharing one identical layout (density stays, exact placement drifts)
+  const nz = Math.max(0, Math.min(1, Number(noise) || 0));
+  const w = new Array(K);
+  for (let k = 0; k < K; k++) {
+    w[k] = nz > 0 ? Math.max(1e-9, raw[k] * (1 + (random() * 2 - 1) * nz)) : raw[k];
   }
   let totalW = 0;
   for (const v of w) totalW += v;

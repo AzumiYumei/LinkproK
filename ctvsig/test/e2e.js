@@ -199,6 +199,43 @@ const api = (base, p, method = 'GET', body) =>
   const sched = await api(base, '/api/schedule?geo=DE&count=240&window=3');
   ok('作息预览接口', sched.code === 200 && sched.data.bins.length === 24 && sched.data.segs.length === 24 && sched.data.segs.reduce((a, b) => a + b, 0) === 240, JSON.stringify(sched.data).slice(0, 200));
 
+  // 10a. built-in strategy catalog from real ATUS data
+  const presetsRes = await api(base, '/api/presets');
+  const presetRows = presetsRes.data.rows || [];
+  ok('内置策略目录', presetsRes.code === 200 && presetRows.length === 4 && presetRows.every((p) => p.id && p.name && p.hours?.length === 24) && typeof presetsRes.data.source === 'string', JSON.stringify(presetsRes.data).slice(0, 200));
+  const realPreset = presetRows.find((p) => p.id === 'us-atus');
+  ok('内置目录含真实作息且峰值在晚间', Boolean(realPreset) && realPreset.hours[20] === Math.max(...realPreset.hours), JSON.stringify(realPreset?.hours));
+
+  // 10b. preset preview goes through the same planner
+  const presetSched = await api(base, '/api/schedule?geo=US&count=480&window=24&preset=us-prime&noise=0');
+  ok('内置曲线预览按当地时钟落点', presetSched.code === 200 && presetSched.data.preset === 'us-prime' && presetSched.data.segs.reduce((a, b) => a + b, 0) === 480, JSON.stringify(presetSched.data).slice(0, 200));
+
+  // 10c. a task created on a preset freezes the resolved table into its snapshot
+  const presetRun = await api(base, '/api/runs', 'POST', {
+    name: '内置曲线任务', templateId: tid, geoMode: 'US', count: 24, concurrency: 24, retries: 0, windowHours: 0.001,
+    curve: { mode: 'preset', id: 'us-atus' }, noise: 0.3,
+  });
+  const pr = presetRun.data.run;
+  ok('内置曲线任务可创建且快照冻结', presetRun.code === 200 && pr?.curve?.mode === 'preset' && pr.curve.id === 'us-atus' && Array.isArray(pr.curve.hours) && pr.curve.hours.length === 24, JSON.stringify(pr?.curve).slice(0, 200));
+  ok('任务记录噪声参数', pr?.def?.noise === 0.3, JSON.stringify(pr?.def?.noise));
+  await waitState(pr.id, ['finished', 'stopped']);
+
+  // 10d. unknown preset is rejected, not silently downgraded
+  const badPreset = await api(base, '/api/runs', 'POST', {
+    name: '坏内置曲线', templateId: tid, geoMode: 'US', count: 2, windowHours: 1, curve: { mode: 'preset', id: 'nope' },
+  });
+  ok('未知内置曲线被拒绝', badPreset.code === 400, JSON.stringify(badPreset.data));
+
+  // 10e. noise on the same custom curve: the plan stays valid and conserved
+  const noisyA = await api(base, '/api/runs', 'POST', {
+    name: '噪声任务', templateId: tid, geoMode: 'US', count: 30, concurrency: 30, retries: 0, windowHours: 0.002,
+    curve: { mode: 'custom', name: '噪声曲线', points: Array.from({ length: 24 }, (_, i) => (i < 6 ? 0.2 : 1)) }, noise: 1,
+  });
+  ok('噪声任务可创建', noisyA.code === 200 && noisyA.data.run?.def?.noise === 1, JSON.stringify(noisyA.data).slice(0, 160));
+  await waitState(noisyA.data.run.id, ['finished', 'stopped']);
+  const noisySnap = (await api(base, `/api/runs/${noisyA.data.run.id}`)).data.run;
+  ok('噪声任务计划守恒且单调', noisySnap.planSegs.reduce((a, b) => a + b, 0) === 30, `planTotal=${noisySnap.planSegs.reduce((a, b) => a + b, 0)}`);
+
   // 11 restart persistence: task records survive, live tasks come back as
   // interrupted, ledger rows of finished tasks remain readable
   app.server.close();

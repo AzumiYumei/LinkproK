@@ -19,6 +19,7 @@ const store = require('./lib/store');
 const { IdentityStore } = require('./lib/identities');
 const { Ledger } = require('./lib/ledger');
 const { CurveStore } = require('./lib/curves');
+const presets = require('./lib/presets');
 const template = require('./lib/template');
 const sdk = require('./lib/sdk');
 const schedule = require('./lib/schedule');
@@ -235,6 +236,11 @@ async function route(req, res, url) {
     return json(res, 200, { ok: curves.remove(id) });
   }
 
+  /* -- built-in strategy curves (BLS ATUS-based) -- */
+  if (pathname === '/api/presets' && method === 'GET') {
+    return json(res, 200, { source: presets.SOURCE, rows: presets.list() });
+  }
+
   /* -- templates -- */
   if (pathname === '/api/templates' && method === 'GET') {
     return json(res, 200, { rows: templates });
@@ -332,26 +338,34 @@ async function route(req, res, url) {
     const t = templates.find((x) => x.id === def.templateId);
     if (!t) return bad(res, 404, '模板不存在');
 
-    // curve snapshot: 'local' (built-in local-hours shape) or 'custom' (the
-    // task's own 24-segment points). The snapshot is frozen into the task, so
-    // editing or deleting the saved curve later never changes this task.
+    // curve snapshot: 'local' (built-in local-hours shape), 'preset' (built-in
+    // US strategy from real ATUS data, resolved by id and frozen into the task)
+    // or 'custom' (the task's own 24-segment points). The snapshot is frozen
+    // into the task, so editing or deleting a saved curve later never changes
+    // this task.
     const rawCurve = def.curve && typeof def.curve === 'object' ? def.curve : {};
     const points = Array.isArray(rawCurve.points)
       ? rawCurve.points.slice(0, 24).map((v) => Math.max(0, Number(v) || 0))
       : [];
     const custom = rawCurve.mode === 'custom' && points.some((v) => v > 0);
     if (rawCurve.mode === 'custom' && !custom) return bad(res, 400, '自定义曲线不能全为零');
-    const curve = custom
-      ? { mode: 'custom', shape: 'window', name: String(rawCurve.name || '自定义曲线').slice(0, 60), points }
-      : { mode: 'local', shape: 'local', name: '按当地作息' };
+    const preset = rawCurve.mode === 'preset' ? presets.get(rawCurve.id) : null;
+    if (rawCurve.mode === 'preset' && !preset) return bad(res, 400, '内置曲线不存在');
+    const curve = preset
+      ? { mode: 'preset', shape: 'clock', id: preset.id, preset: preset.name, name: preset.name, hours: preset.hours }
+      : custom
+        ? { mode: 'custom', shape: 'window', name: String(rawCurve.name || '自定义曲线').slice(0, 60), points }
+        : { mode: 'local', shape: 'local', name: '按当地作息' };
 
     const windowHours = Math.max(0, Math.min(168, Number(def.windowHours) || 0));
+    const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
     const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
     const run = new Run({
       def: {
         ...def,
         name: String(def.name || '').slice(0, 60) || null,
         curve,
+        noise,
         windowHours,
         recordMode,
         concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
@@ -405,7 +419,7 @@ async function route(req, res, url) {
     return bad(res, 404, '未找到接口');
   }
 
-  /* -- scheduling preview (built-in local-hours shape) -- */
+  /* -- scheduling preview (built-in local-hours shape, strategy preset, or saved curve) -- */
   if (pathname === '/api/schedule' && method === 'GET') {
     const { searchParams } = url;
     const cc = searchParams.get('geo');
@@ -413,13 +427,17 @@ async function route(req, res, url) {
     const concurrency = Math.min(Math.max(Number(searchParams.get('concurrency')) || 24, 1), 400);
     const windowHours = Number(searchParams.get('window')) || require('./lib/schedule').autoSpreadHours(count, concurrency);
     const countries = cc && cc !== 'all' ? [String(cc).toUpperCase()] : null;
+    const preset = presets.get(searchParams.get('preset'));
+    const noise = Math.max(0, Math.min(1, Number(searchParams.get('noise')) || 0));
     const plan = require('./lib/schedule').planWindow({
       countries,
       count,
       baseMs: Date.now(),
       spanMs: Math.max(0.05, windowHours) * 3600 * 1000,
+      hours: preset ? preset.hours : undefined,
+      noise,
     });
-    return json(res, 200, { geo: cc || 'all', hours: windowHours, bins: plan.bins, segs: plan.segs });
+    return json(res, 200, { geo: cc || 'all', hours: windowHours, preset: preset ? preset.id : null, noise, bins: plan.bins, segs: plan.segs });
   }
 
   return bad(res, 404, '未找到接口');

@@ -59,6 +59,7 @@ input[type=number] { width: 100%; }
 textarea { width: 100%; resize: vertical; }
 select { width: 100%; }
 .row > button, .row > select { width: auto; }
+.row > label.w130 { flex: 0 0 130px; min-width: 0; }
 button { cursor: pointer; }
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.primary { background: var(--acc); border-color: var(--acc); color: #04121f; font-weight: 600; }

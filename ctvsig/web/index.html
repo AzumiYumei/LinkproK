@@ -46,12 +46,15 @@
           </select></label>
           <label>窗口（小时）<input id="run-window" type="number" min="0" max="168" step="0.05" value="2" title="0 = 尽快发，不按窗口铺开"></label>
         </div>
-        <label>发射曲线<select id="run-curve"></select></label>
+        <div class="row">
+          <label>发射曲线<select id="run-curve"></select></label>
+          <label class="w130">噪声（±%）<input id="run-noise" type="number" min="0" max="100" step="5" value="0" title="0 = 不打散；计划在每个分段密度上叠加 ±该比例的随机扰动，同一条曲线每次任务不重样"></label>
+        </div>
         <div class="curve-box">
           <canvas id="run-curve-canvas" height="84"></canvas>
           <p class="hint" id="run-curve-note"></p>
         </div>
-        <p class="hint" id="run-hint">任务按曲线在窗口内铺开信号，多条任务可同时进行；窗口填 0 表示尽快发。</p>
+        <p class="hint" id="run-hint">任务按曲线在窗口内铺开信号，多条任务可同时进行；窗口填 0 表示尽快发。内置的美国策略曲线来自 BLS ATUS 分时观看数据；噪声给计划加入逐段随机扰动，避免同曲线任务轨迹完全一致。</p>
         <div class="row">
           <button id="run-start" class="primary">开始任务</button>
         </div>
@@ -101,12 +104,25 @@
         <p class="hint">任务创建时快照所用曲线；之后改曲线、删曲线都不影响已建任务。</p>
       </div>
       <div class="card">
-        <div class="row between"><h2>曲线库 <span class="pill" id="curve-count"></span></h2><button id="curve-refresh" class="mini">刷新</button></div>
-        <table class="tbl" id="curve-tbl">
-          <thead><tr><th>名称</th><th>形状</th><th>更新</th><th></th></tr></thead>
+        <div class="row between">
+          <h2>内置策略曲线 <span class="pill">美国</span></h2>
+        </div>
+        <p class="hint" id="preset-src"></p>
+        <table class="tbl" id="preset-tbl">
+          <thead><tr><th>名称</th><th>说明</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
+    </div>
+    <div class="card">
+      <div class="row between">
+        <h2>曲线库 <span class="pill" id="curve-count"></span></h2>
+        <button id="curve-refresh" class="mini">刷新</button>
+      </div>
+      <table class="tbl" id="curve-tbl">
+        <thead><tr><th>名称</th><th>形状</th><th>更新</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
     </div>
   </section>
 

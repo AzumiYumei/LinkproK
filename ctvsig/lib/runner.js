@@ -85,7 +85,11 @@ class Run {
    * The window is shaped from the task's curve:
    *   - `curve.mode === 'custom'` (a saved/drawn curve): segment densities are
    *     the curve's 24 values, straight over the window;
+   *   - `curve.mode === 'preset'` (a built-in strategy): a 24-value local-clock
+   *     table sampled at each participant's own local hour, like `local`;
    *   - otherwise the built-in local-hours curve of the task's countries;
+   *   - `def.noise` (0..1, optional) roughens the per-segment weights so two
+   *     tasks on the same curve don't share one identical layout;
    *   - `windowHours <= 0` means "fire as fast as concurrency allows" (no
    *     spread), keeping the old burst behaviour without a separate mode. */
   prepare() {
@@ -118,7 +122,11 @@ class Run {
       const weights = curve.mode === 'custom' && Array.isArray(curve.points) && curve.points.length
         ? curve.points
         : undefined;
-      const plan = schedule.planWindow({ countries, count: n, baseMs: base, spanMs: span, weights });
+      const hours = curve.mode === 'preset' && Array.isArray(curve.hours) && curve.hours.length === 24
+        ? curve.hours
+        : undefined;
+      const noise = Math.max(0, Math.min(1, Number(this.def.noise) || 0));
+      const plan = schedule.planWindow({ countries, count: n, baseMs: base, spanMs: span, weights, hours, noise });
       at = plan.at;
       this.planSegs = plan.segs;
       this.planBins = plan.bins;

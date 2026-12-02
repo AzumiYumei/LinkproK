@@ -226,6 +226,79 @@ check('自定义权重决定分段计划', () => {
   for (let i = 1; i < plan.at.length; i++) assert.ok(plan.at[i] >= plan.at[i - 1], '自定义权重计划乱序');
 });
 
+/* --- 10e. built-in US strategy presets: real shape, frozen tables --- */
+check('内置美国策略曲线形状与总量', () => {
+  const presets = require('../lib/presets');
+  const rows = presets.list();
+  assert.strictEqual(rows.length, 4);
+  for (const p of rows) {
+    assert.strictEqual(p.hours.length, 24, `${p.id} 应为 24 小时表`);
+    assert.ok(p.hours.some((v) => v > 0), `${p.id} 不能全为零`);
+    assert.ok(p.name && p.desc, `${p.id} 缺名称或说明`);
+  }
+  const byId = Object.fromEntries(rows.map((p) => [p.id, p]));
+  // the faithful table must peak in prime time and dip overnight
+  const real = byId['us-atus'].hours;
+  const evening = real[19] + real[20] + real[21];
+  const night = real[2] + real[3] + real[4] + real[5];
+  assert.ok(evening > night * 15, `真实作息晚间应远高于凌晨 ${evening} vs ${night}`);
+  assert.ok(real[20] === Math.max(...real), '真实作息峰值应在 20 点');
+  // day-only keeps the 08–17 slice and zeroes the rest
+  const day = byId['us-day'].hours;
+  assert.ok(day.slice(8, 18).every((v) => v > 0) && day.slice(0, 8).every((v) => v === 0) && day.slice(18).every((v) => v === 0), '白天档应只保留 08–17 点');
+  // twin adds its block to the same average, so noon must sit above us-atus
+  assert.ok(byId['us-twin'].hours[12] > real[12], '双峰应加浓午间');
+  // tables are copies: a caller mutating them cannot poison the catalog
+  rows[0].hours[0] = 999;
+  assert.notStrictEqual(presets.list()[0].hours[0], 999);
+});
+
+/* --- 10f. preset tables feed the planner like local-hours tables --- */
+check('内置曲线按当地时钟入计划', () => {
+  const presets = require('../lib/presets');
+  const base = Date.UTC(2026, 0, 15, 0, 0, 0);
+  const plan = schedule.planWindow({
+    countries: ['US'],
+    count: 2400,
+    baseMs: base,
+    spanMs: 24 * schedule.HOUR_MS,
+    hours: presets.get('us-prime').hours,
+  });
+  const total = plan.segs.reduce((a, b) => a + b, 0);
+  assert.strictEqual(total, 2400);
+  for (let i = 1; i < plan.at.length; i++) assert.ok(plan.at[i] >= plan.at[i - 1], '内置曲线计划乱序');
+  const evening = plan.bins[19] + plan.bins[20] + plan.bins[21];
+  const night = plan.bins[2] + plan.bins[3] + plan.bins[4];
+  assert.ok(evening > night * 5, `内置曲线应晚间集中 ${evening} vs ${night}`);
+});
+
+/* --- 10g. optional noise roughens the plan but keeps it a valid plan --- */
+check('噪声干扰可复现、有界、总量不变', () => {
+  const base = Date.now();
+  const weights = [1, 3, 5, 2, 8, 6, 1, 1, 2, 4, 7, 3, 1, 2, 6, 9, 4, 2, 5, 8, 3, 1, 2, 4].map((v, i) => v / (i + 1));
+  const clean = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights });
+  const seq = [0.9, 0.1, 0.7, 0.3, 0.5, 0.2, 0.8, 0.4, 0.6, 0.05, 0.95, 0.35, 0.65, 0.15, 0.85, 0.45, 0.55, 0.25, 0.75, 0.5, 0.5, 0.5, 0.5, 0.5];
+  let k = 0;
+  const rnd = () => seq[k++ % seq.length];
+  const noisy = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights, noise: 0.5, random: rnd });
+  const sum = (arr) => arr.reduce((a, b) => a + b, 0);
+  assert.strictEqual(sum(noisy.segs), 1200, '加噪后总量必须守恒');
+  assert.strictEqual(noisy.at.length, 1200);
+  for (let i = 1; i < noisy.at.length; i++) assert.ok(noisy.at[i] >= noisy.at[i - 1], '加噪后计划乱序');
+  assert.notDeepStrictEqual(noisy.segs, clean.segs, '加噪后分段应与无噪声不同');
+  // same injected randomness -> same plan (reproducible), zero noise -> identical to clean
+  let k2 = 0;
+  const noisy2 = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights, noise: 0.5, random: () => seq[k2++ % seq.length] });
+  assert.deepStrictEqual(noisy2.segs, noisy.segs, '同一随机序列应得到同一计划');
+  const zero = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights, noise: 0 });
+  assert.deepStrictEqual(zero.segs, clean.segs, '噪声 0 应与原行为一致');
+  // noise never invents density where the curve has none: a zero-weight
+  // segment must stay empty even at full noise
+  const gap = weights.map((v, i) => (i === 5 ? 0 : v));
+  const nz = schedule.planWindow({ countries: ['US'], count: 600, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights: gap, noise: 1, random: rnd });
+  assert.strictEqual(nz.segs[5], 0, '全噪下零密度段仍应保持为零');
+});
+
 /* --- 10c. local hour conversion, DST included --- */
 check('当地小时换算正确（含夏令时）', () => {
   const winter = Date.UTC(2026, 0, 15, 12, 0, 0); // 12:00 UTC, January

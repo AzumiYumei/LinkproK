@@ -14,6 +14,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 let meta = { fields: [], platforms: [], geos: [] };
 let templates = [];
 let curves = [];
+let presets = [];
 let fillSeq = 0;
 let currentTpl = null;
 let lastFocus = null;
@@ -69,6 +70,7 @@ async function boot() {
   fillGeos($('#run-geo'), true);
   drawer.renderFields('');
   await loadTemplates();
+  await loadPresets();
   await loadCurves();
   await refreshRunOptions();
   await loadRuns();
@@ -559,6 +561,50 @@ $('#curve-use').addEventListener('click', async () => {
 
 $('#curve-refresh').addEventListener('click', () => loadCurves());
 
+/* ---------------- built-in strategy curves ---------------- */
+
+async function loadPresets() {
+  const data = await api('/api/presets');
+  presets = data.rows;
+  $('#preset-src').textContent = `数据源：${data.source}`;
+  const body = $('#preset-tbl tbody');
+  body.innerHTML = '';
+  for (const p of presets) {
+    const nameTd = el('td');
+    nameTd.append(el('span', '', p.name), ' ');
+    const spark = el('canvas', 'spark');
+    spark.width = 110;
+    spark.height = 26;
+    drawSpark(spark, p.hours.map((v) => Math.max(0, v)));
+    nameTd.append(spark);
+    const use = el('button', 'mini', '用于任务');
+    use.addEventListener('click', () => usePresetForTask(p));
+    const td = el('td');
+    td.append(use);
+    trAppend(body, nameTd, el('td', '', p.desc), td);
+  }
+  // keep the run select in step with the fetched catalog
+  if ($('#run-curve')) refreshRunOptions();
+}
+
+function trAppend(body, ...cells) {
+  const tr = el('tr');
+  tr.append(...cells);
+  body.append(tr);
+  return tr;
+}
+
+function usePresetForTask(p) {
+  const sel = $('#run-curve');
+  const opt = [...sel.options].find((o) => o.value === p.id);
+  if (!opt) return toast('内置曲线列表未刷新', true);
+  sel.value = p.id;
+  $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'run'));
+  $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-run'));
+  refreshCurvePreview();
+  toast(`已选择内置曲线「${p.name}」`);
+}
+
 /* ================= run (tasks) ================= */
 
 function refreshRunOptions() {
@@ -566,6 +612,12 @@ function refreshRunOptions() {
   const keep = sel.value;
   sel.innerHTML = '';
   sel.append(Object.assign(el('option', '', '内置 · 按当地作息曲线'), { value: 'local' }));
+  if (presets.length) {
+    const group = el('optgroup');
+    group.label = '内置策略 · 美国（ATUS）';
+    for (const p of presets) group.append(Object.assign(el('option', '', p.name), { value: p.id }));
+    sel.append(group);
+  }
   for (const c of curves) sel.append(Object.assign(el('option', '', `自定义 · ${c.name}`), { value: c.id }));
   if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
   refreshCurvePreview();
@@ -577,6 +629,7 @@ async function refreshCurvePreview() {
   const canvas = $('#run-curve-canvas');
   const note = $('#run-curve-note');
   const windowHours = Number($('#run-window').value) || 0;
+  const noisePct = Number($('#run-noise').value) || 0;
   if (windowHours <= 0) {
     note.textContent = '窗口为 0：尽快发，不按曲线铺开。';
     const dpr = window.devicePixelRatio || 1;
@@ -588,16 +641,24 @@ async function refreshCurvePreview() {
     drawCurveShape(ctx, w, 84, Array(SEG).fill(0.1));
     return;
   }
-  if (sel === 'local') {
+  const noiseNote = noisePct > 0 ? `；噪声 ±${noisePct}%（每次任务重掷）` : '';
+  if (sel === 'local' || presets.some((p) => p.id === sel)) {
     const seq = ++previewSeq;
     const geo = $('#run-geo').value;
     const count = Number($('#run-count').value) || 240;
+    const presetQ = sel === 'local' ? '' : `&preset=${encodeURIComponent(sel)}`;
+    const noise = Math.min(1, noisePct / 100);
     try {
-      const data = await api(`/api/schedule?geo=${encodeURIComponent(geo)}&count=${count}&window=${windowHours}`);
+      const data = await api(`/api/schedule?geo=${encodeURIComponent(geo)}&count=${count}&window=${windowHours}${presetQ}&noise=${noise}`);
       if (seq !== previewSeq) return;
       const segs = data.segs && data.segs.length ? data.segs : Array(SEG).fill(1);
       drawSegsOnCanvas(canvas, segs, 84);
-      note.textContent = `按涉入国家的当地观看曲线落点（${geo === 'all' ? '全部地区' : geo}，窗口 ${windowHours} 小时）。`;
+      if (sel === 'local') {
+        note.textContent = `按涉入国家的当地观看曲线落点（${geo === 'all' ? '全部地区' : geo}，窗口 ${windowHours} 小时）${noiseNote}。`;
+      } else {
+        const p = presets.find((x) => x.id === sel);
+        note.textContent = `内置策略「${p ? p.name : sel}」：按当地时钟 ${windowHours} 小时窗口落点${noiseNote}。`;
+      }
     } catch {
       /* preview is best-effort */
     }
@@ -611,8 +672,10 @@ async function refreshCurvePreview() {
   canvas.height = 84 * dpr;
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
+  // saved curves are window-progress shapes: show them as-is (noise reshapes
+  // density, not the drawn layout; the run-time snapshot applies it)
   drawCurveShape(ctx, w, 84, c.points);
-  note.textContent = `自定义曲线「${c.name}」：窗口 ${windowHours} 小时，按段密度落点。`;
+  note.textContent = `自定义曲线「${c.name}」：窗口 ${windowHours} 小时，按段密度落点${noiseNote}。`;
 }
 
 function drawSegsOnCanvas(canvas, segs, height) {
@@ -772,7 +835,8 @@ function updateLiveCard(card, entry) {
   const run = entry.run;
   const ui = card._ui;
   const s = run.stats || {};
-  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${run.templateName || ''} · ${run.def?.geoMode || '—'}`;
+  const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
+  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${run.templateName || ''} · ${run.def?.geoMode || '—'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
   const left = Math.max(0, (s.total || 0) - (s.done || 0) - (s.skipped || 0));
   ui.cells[0].b.textContent = s.sent ?? 0;
   ui.cells[1].b.textContent = s.failed ?? 0;
@@ -850,6 +914,8 @@ $('#run-start').addEventListener('click', async () => {
   let curve;
   if (curveSel === 'local') {
     curve = { mode: 'local' };
+  } else if (presets.some((p) => p.id === curveSel)) {
+    curve = { mode: 'preset', id: curveSel };
   } else {
     const c = curves.find((x) => x.id === curveSel);
     if (!c) return toast('所选曲线不存在', true);
@@ -865,6 +931,7 @@ $('#run-start').addEventListener('click', async () => {
       retries: Number($('#run-retry').value),
       recordMode: $('#run-record').value,
       windowHours: Number($('#run-window').value) || 0,
+      noise: Math.min(1, Math.max(0, (Number($('#run-noise').value) || 0) / 100)),
       curve,
     };
     const out = await api('/api/runs', { method: 'POST', body });
@@ -882,7 +949,7 @@ $('#run-geo').addEventListener('change', () => {
   loadFill();
   refreshCurvePreview();
 });
-['#run-count', '#run-window'].forEach((sel) => $(sel).addEventListener('change', refreshCurvePreview));
+['#run-count', '#run-window', '#run-noise'].forEach((sel) => $(sel).addEventListener('change', refreshCurvePreview));
 $('#run-curve').addEventListener('change', refreshCurvePreview);
 
 /* ================= stats: per-task ================= */
@@ -993,12 +1060,18 @@ async function refreshDetail(reset, more = false) {
   $('#dt-lat').textContent = `${sum.latency.avg}ms`;
   const done = (run.stats?.done || 0) + (run.stats?.skipped || 0);
   $('#dt-progress').textContent = `${done}/${run.stats?.total ?? '—'}`;
-  const curveName = run.curve?.mode === 'custom' ? `自定义「${run.curve.name}」` : '按当地作息';
+  const curveName = run.curve?.mode === 'custom'
+    ? `自定义「${run.curve.name}」`
+    : run.curve?.mode === 'preset'
+      ? `内置「${run.curve.preset || run.curve.name}」`
+      : '按当地作息';
+  const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
   $('#dt-meta').textContent = [
     `任务 ${run.id}`,
     `模板 ${run.templateName || run.templateId}`,
     `地区 ${run.def?.geoMode || '—'}`,
     `曲线 ${curveName}`,
+    noisePct > 0 ? `噪声 ±${noisePct}%` : '',
     `窗口 ${run.def?.windowHours ? `${run.def.windowHours} 小时` : '尽快发'}`,
     `开始 ${fmtDate(run.startedAt)}`,
     run.endedAt ? `结束 ${fmtDate(run.endedAt)}` : '',
