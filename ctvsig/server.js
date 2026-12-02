@@ -2,8 +2,13 @@
 /**
  * Zero-dependency HTTP API + static panel.
  *
- * Bind defaults to loopback: the panel drives real sends, and a proxy list can
- * carry credentials, so it should not be exposed without intent.
+ * Bind defaults to loopback: the panel drives real sends, so it should not be
+ * exposed without intent.
+ *
+ * Everything is scoped to a task (`run`). Several tasks may run at once; each
+ * keeps its own curve, counters, window and ledger rows. Task records survive
+ * a restart (runs.json); a task that was running when the service stopped is
+ * loaded back as `interrupted` so its rows stay viewable.
  */
 const http = require('http');
 const fs = require('fs');
@@ -11,20 +16,21 @@ const path = require('path');
 const { URL } = require('url');
 const { CONFIG } = require('./lib/config');
 const store = require('./lib/store');
-const { ProxyPool, Governor } = require('./lib/proxy');
 const { IdentityStore } = require('./lib/identities');
 const { Ledger } = require('./lib/ledger');
+const { CurveStore } = require('./lib/curves');
 const template = require('./lib/template');
 const sdk = require('./lib/sdk');
-const { Run } = require('./lib/runner');
 const schedule = require('./lib/schedule');
+const { Run, LIVE_STATES, reviveState } = require('./lib/runner');
 
 const WEB = path.resolve(__dirname, 'web');
 const MAX_BODY = 8 * 1024 * 1024;
+const ARCHIVE_LIMIT = 500;
 
-const pool = new ProxyPool();
 const identities = new IdentityStore();
 const ledger = new Ledger();
+const curves = new CurveStore();
 let templates = store.readJson(CONFIG.templatesFile, []);
 if (!fs.existsSync(CONFIG.templatesFile)) {
   // first boot: seed the bundled starters
@@ -34,6 +40,7 @@ if (!fs.existsSync(CONFIG.templatesFile)) {
     store.writeJson(CONFIG.templatesFile, seed);
   }
 }
+/** id -> Run (live) or plain snapshot (archive). */
 const runs = new Map();
 const clients = new Set();
 
@@ -80,7 +87,20 @@ function saveTemplates() {
   store.writeJson(CONFIG.templatesFile, templates);
 }
 
+/** Persist the task records (cap the archive list). Called on create/end/del
+ * and stop, not on every progress event. */
+function saveRuns() {
+  const archive = [...runs.values()]
+    .map(snapshotOf)
+    .sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))
+    .slice(0, ARCHIVE_LIMIT);
+  store.writeJson(CONFIG.runsFile, archive);
+}
+
+const snapshotOf = (r) => (typeof r.snapshot === 'function' ? r.snapshot() : r);
+
 function broadcast(event) {
+  if (event.type === 'end' || event.type === 'run-error') saveRuns();
   const frame = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of clients) {
     try {
@@ -94,6 +114,17 @@ function broadcast(event) {
     }
   }
 }
+
+/* ---------- boot: restore task records ---------- */
+
+(function loadRuns() {
+  const raw = store.readJson(CONFIG.runsFile, []);
+  if (!Array.isArray(raw)) return;
+  for (const snap of raw) {
+    if (!snap || !snap.id) continue;
+    runs.set(snap.id, { ...snap, state: reviveState(snap.state) });
+  }
+})();
 
 /* ---------- static ---------- */
 
@@ -115,6 +146,43 @@ function serveStatic(req, res, pathname) {
   }
   res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' });
   fs.createReadStream(file).pipe(res);
+}
+
+/* ---------- task helpers ---------- */
+
+/** Pending/in-flight rows of a task. A live task is served from the session
+ * ring (never blocks on disk); an archive from disk (streamed once, cached). */
+function taskRows(run, { status, offset = 0, limit = 100 } = {}) {
+  const live = typeof run.snapshot === 'function' && LIVE_STATES.has(run.state);
+  if (live) return { ...ledger.listRing(run.id, { status, offset, limit }), scope: 'session' };
+  const scan = ledger.runScan(run.id);
+  const page = ledger.listRun(scan.rows, { status, offset, limit });
+  return { ...page, scope: 'disk', truncated: scan.truncated };
+}
+
+function taskDetail(run, query) {
+  const snap = snapshotOf(run);
+  const status = query.get('status') || null;
+  const offset = Number(query.get('offset')) || 0;
+  const limit = Math.min(Number(query.get('limit')) || 100, 500);
+  const page = taskRows(run, { status, offset, limit });
+  // counters: session aggregates when available (complete and cheap),
+  // otherwise re-aggregated from the task's rows
+  const live = typeof run.snapshot === 'function' && LIVE_STATES.has(run.state);
+  const summary = ledger.summaryFor(run.id) || (live ? ledger.summarize(ledger.ringRows(run.id)) : ledger.runScan(run.id).summary);
+  return {
+    run: snap,
+    ledger: { total: page.total, rows: page.rows, scope: page.scope, truncated: Boolean(page.truncated) },
+    summary,
+    sampled: live,
+    // true when the session detail view had to shed rows: counters stay
+    // complete, but the row list holds only the newest window
+    capped: live && ledger.ringCapped(run.id),
+    // ephemeral rows shed from the session and never persisted: gone for good,
+    // so the detail list is genuinely partial (counters are not)
+    lost: ledger.ringLost(run.id),
+    runtime: snap.stats || null,
+  };
 }
 
 /* ---------- routes ---------- */
@@ -151,103 +219,20 @@ async function route(req, res, url) {
     });
   }
 
-  if (method === 'GET' && pathname === '/api/stats') {
-    const templateNames = new Map(templates.map((t) => [t.id, t.name]));
-    const sum = ledger.summary();
-    for (const k of Object.keys(sum.byTemplate)) {
-      if (templateNames.has(k)) sum.byTemplate[templateNames.get(k)] = sum.byTemplate[k];
-    }
-    return json(res, 200, {
-      ledger: sum,
-      proxies: pool.stats().counts,
-      identities: identities.stats(),
-      templates: templates.length,
-      running: [...runs.values()].filter((r) => r.state === 'running' || r.state === 'stopping').length,
-      ledgerRows: sum.total,
-    });
+  /* -- curves -- */
+  if (pathname === '/api/curves' && method === 'GET') {
+    return json(res, 200, { rows: curves.list() });
   }
 
-  /* -- identities -- */
-  if (pathname === '/api/identities' && method === 'GET') {
-    const { searchParams } = url;
-    return json(res, 200, identities.list({
-      geo: searchParams.get('geo'),
-      status: searchParams.get('status'),
-      q: searchParams.get('q'),
-      offset: Number(searchParams.get('offset')) || 0,
-      limit: Math.min(Number(searchParams.get('limit')) || 100, 500),
-    }));
-  }
-
-  if (pathname === '/api/identities/generate' && method === 'POST') {
+  if (pathname === '/api/curves' && method === 'POST') {
     const body = await readBody(req);
-    const count = Math.min(Number(body.count) || 10, 5000);
-    if (body.useProxies) {
-      const usable = pool.usable(body.geo || null);
-    if (!usable.length) return bad(res, 400, '没有可用代理，无法以真实出口生成。先导入并体检代理，或关闭「使用代理出口」。');
-      const rows = identities.generate(count, { proxies: usable, os: body.os || undefined, kind: body.kind || undefined });
-      return json(res, 200, { rows });
-    }
-    const rows = identities.generate(count, { cc: body.cc || undefined, os: body.os || undefined, geo: body.geo || undefined, kind: body.kind || undefined });
-    return json(res, 200, { rows, note: rows[0]?.ip_source === 'synthetic' ? '未使用代理，IP 为按国家段合成' : null });
+    const row = curves.save({ id: body.id, name: body.name, points: body.points });
+    return json(res, 200, { row });
   }
 
-  if (pathname === '/api/identities' && method === 'DELETE') {
-    const body = await readBody(req);
-    if (body.all) {
-      if (!body.confirm) return bad(res, 400, '传 confirm:true 才清空');
-      identities.clear(body.consumedOnly);
-      return json(res, 200, { ok: true, stats: identities.stats() });
-    }
-    identities.remove(body.ids || []);
-    return json(res, 200, { ok: true, stats: identities.stats() });
-  }
-
-  /* -- proxies -- */
-  if (pathname === '/api/proxies' && method === 'GET') {
-    return json(res, 200, { rows: pool.rows().slice(0, 3000), stats: pool.stats() });
-  }
-
-  if (pathname === '/api/proxies' && method === 'POST') {
-    const body = await readBody(req);
-    const lines = String(body.text || '').split(/\r?\n/);
-    const out = pool.addMany(lines);
-    return json(res, 200, { ...out, stats: pool.stats() });
-  }
-
-  if (pathname === '/api/proxies' && method === 'DELETE') {
-    const body = await readBody(req);
-    if (body.all) {
-      if (!body.confirm) return bad(res, 400, '传 confirm:true 才清空');
-      for (const k of [...pool.items.keys()]) pool.items.delete(k);
-      pool._save();
-      return json(res, 200, { ok: true, stats: pool.stats() });
-    }
-    for (const k of body.keys || []) pool.items.delete(k);
-    pool._save();
-    return json(res, 200, { ok: true, stats: pool.stats() });
-  }
-
-  if (pathname === '/api/proxies/check' && method === 'POST') {
-    const body = await readBody(req);
-    const keys = (body.keys && body.keys.length ? body.keys : [...pool.items.keys()]).slice(0, 2000);
-    if (!keys.length) return bad(res, 400, '代理池为空');
-    const concurrency = Math.min(Number(body.concurrency) || 12, 40);
-    broadcast({ type: 'check-start', total: keys.length });
-    let cursor = 0;
-    let done = 0;
-    const worker = async () => {
-      for (;;) {
-        const i = cursor++;
-        if (i >= keys.length) return;
-        const item = await pool.verify(keys[i]);
-        done++;
-        broadcast({ type: 'check', row: item, done, total: keys.length });
-        if (done === keys.length) broadcast({ type: 'check-end', stats: pool.stats() });
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(concurrency, keys.length) }, worker));
-    return json(res, 200, { stats: pool.stats() });
+  if (pathname.startsWith('/api/curves/') && method === 'DELETE') {
+    const id = decodeURIComponent(pathname.split('/').pop());
+    return json(res, 200, { ok: curves.remove(id) });
   }
 
   /* -- templates -- */
@@ -282,8 +267,6 @@ async function route(req, res, url) {
   /**
    * Fill the template with a throwaway identity for the chosen country and
    * report, per slot, whether the value is fixed or substituted and by what.
-   * Used by the send screen so the shape of the traffic is visible before a
-   * run, and because identities are no longer kept anywhere.
    */
   if (pathname.endsWith('/fill') && pathname.startsWith('/api/templates/') && method === 'POST') {
     const id = decodeURIComponent(pathname.split('/')[3]);
@@ -324,25 +307,22 @@ async function route(req, res, url) {
     const t = templates.find((x) => x.id === id);
     if (!t) return bad(res, 404, '模板不存在');
     const body = await readBody(req);
-    const geo = body.geo || null;
-    const identity = identities.mint({ geo, kind: t.kind });
-    const proxy = pool.pick(new Governor(1000), geo);
-    // no egress configured: still probe over the direct connection
-    const proxyKey = proxy ? proxy.key : null;
-    const out = await require('./lib/sender').sendSignal({ tpl: t, identity, proxy: proxyKey, timeout: CONFIG.timeout });
+    const identity = identities.mint({ geo: body.geo || null, kind: t.kind });
+    const out = await require('./lib/sender').sendSignal({ tpl: t, identity, timeout: CONFIG.timeout });
     const localHour = schedule.localHourOf(identity.tz);
     ledger.add({
       run: 'probe', template: t.id, templateName: t.name, identity: identity.id, geo: identity.geo,
-      ip: identity.ip, ipSource: identity.ip_source, proxy: proxyKey, status: out.status,
+      ip: identity.ip, ipSource: identity.ip_source, status: out.status,
       httpStatus: out.httpStatus, ms: out.ms, ok: out.ok, problems: out.problems, body: out.body, request: out.request,
       tz: identity.tz || null, localHour,
     });
-    return json(res, 200, { ...out, identity, proxy: proxyKey, localHour });
+    return json(res, 200, { ...out, identity, localHour });
   }
 
-  /* -- runs -- */
+  /* -- runs (tasks) -- */
   if (pathname === '/api/runs' && method === 'GET') {
-    return json(res, 200, { rows: [...runs.values()].map((r) => r.snapshot()).reverse() });
+    const rows = [...runs.values()].map(snapshotOf).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
+    return json(res, 200, { rows });
   }
 
   if (pathname === '/api/runs' && method === 'POST') {
@@ -351,66 +331,95 @@ async function route(req, res, url) {
     if (!def.count || def.count < 1) return bad(res, 400, 'count 必须 ≥ 1');
     const t = templates.find((x) => x.id === def.templateId);
     if (!t) return bad(res, 404, '模板不存在');
-    // recording mode: all | fail | none — unknown values fall back to 'all'
+
+    // curve snapshot: 'local' (built-in local-hours shape) or 'custom' (the
+    // task's own 24-segment points). The snapshot is frozen into the task, so
+    // editing or deleting the saved curve later never changes this task.
+    const rawCurve = def.curve && typeof def.curve === 'object' ? def.curve : {};
+    const points = Array.isArray(rawCurve.points)
+      ? rawCurve.points.slice(0, 24).map((v) => Math.max(0, Number(v) || 0))
+      : [];
+    const custom = rawCurve.mode === 'custom' && points.some((v) => v > 0);
+    if (rawCurve.mode === 'custom' && !custom) return bad(res, 400, '自定义曲线不能全为零');
+    const curve = custom
+      ? { mode: 'custom', shape: 'window', name: String(rawCurve.name || '自定义曲线').slice(0, 60), points }
+      : { mode: 'local', shape: 'local', name: '按当地作息' };
+
+    const windowHours = Math.max(0, Math.min(168, Number(def.windowHours) || 0));
     const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
-    // no proxy is not fatal: with an empty pool the run egresses directly
-    const noProxy = pool.usable(def.geoMode === 'all' ? null : def.geoMode).length === 0;
     const run = new Run({
-      def: { ...def, recordMode, concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency), timeout: CONFIG.timeout },
+      def: {
+        ...def,
+        name: String(def.name || '').slice(0, 60) || null,
+        curve,
+        windowHours,
+        recordMode,
+        concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
+        timeout: CONFIG.timeout,
+      },
       template: t,
       identities,
-      proxies: pool,
       ledger,
       onEvent: broadcast,
     });
     run.prepare();
     runs.set(run.id, run);
-    store.writeJson(CONFIG.runsFile, [...runs.values()].slice(-50).map((r) => r.snapshot()));
+    saveRuns();
     run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
     return json(res, 200, { run: run.snapshot() });
   }
 
-  if (pathname.startsWith('/api/runs/') && method === 'POST' && pathname.endsWith('/stop')) {
-    const id = pathname.split('/')[3];
-    const run = runs.get(id);
-    if (!run) return bad(res, 404, '运行不存在');
-    run.stop();
-    return json(res, 200, { run: run.snapshot() });
+  if (pathname.startsWith('/api/runs/')) {
+    const parts = pathname.split('/').filter(Boolean); // ['api','runs','<id>', ...]
+    const rid = decodeURIComponent(parts[2] || '');
+    const run = runs.get(rid);
+    const sub = parts[3] || '';
+
+    if (!run) return bad(res, 404, '任务不存在');
+
+    if (sub === 'stop' && method === 'POST') {
+      if (typeof run.stop === 'function') run.stop();
+      saveRuns();
+      return json(res, 200, { run: snapshotOf(run) });
+    }
+
+    if (sub === 'ledger' && method === 'DELETE') {
+      const removed = ledger.clearRun(rid);
+      return json(res, 200, { ok: true, removed });
+    }
+
+    if (sub === '' && method === 'GET') {
+      return json(res, 200, taskDetail(run, url.searchParams));
+    }
+
+    if (sub === '' && method === 'DELETE') {
+      if (typeof run.snapshot === 'function' && LIVE_STATES.has(run.state)) {
+        return bad(res, 400, '任务还在运行，先停止再删除');
+      }
+      runs.delete(rid);
+      const removed = ledger.clearRun(rid);
+      saveRuns();
+      return json(res, 200, { ok: true, removed });
+    }
+
+    return bad(res, 404, '未找到接口');
   }
 
-  /* -- ledger -- */
-  if (pathname === '/api/ledger' && method === 'GET') {
-    const { searchParams } = url;
-    return json(res, 200, ledger.list({
-      run: searchParams.get('run'),
-      geo: searchParams.get('geo'),
-      status: searchParams.get('status'),
-      template: searchParams.get('template'),
-      offset: Number(searchParams.get('offset')) || 0,
-      limit: Math.min(Number(searchParams.get('limit')) || 100, 500),
-    }));
-  }
-
-  if (pathname === '/api/ledger' && method === 'DELETE') {
-    ledger.clear();
-    return json(res, 200, { ok: true });
-  }
-
-  /* -- scheduling preview -- */
+  /* -- scheduling preview (built-in local-hours shape) -- */
   if (pathname === '/api/schedule' && method === 'GET') {
     const { searchParams } = url;
     const cc = searchParams.get('geo');
     const count = Math.min(Math.max(Number(searchParams.get('count')) || 240, 1), 20000);
     const concurrency = Math.min(Math.max(Number(searchParams.get('concurrency')) || 24, 1), 400);
-    const windowHours = Number(searchParams.get('window')) || schedule.autoSpreadHours(count, concurrency);
+    const windowHours = Number(searchParams.get('window')) || require('./lib/schedule').autoSpreadHours(count, concurrency);
     const countries = cc && cc !== 'all' ? [String(cc).toUpperCase()] : null;
-    const plan = schedule.planWindow({
+    const plan = require('./lib/schedule').planWindow({
       countries,
       count,
       baseMs: Date.now(),
-      spanMs: Math.max(0.05, windowHours) * schedule.HOUR_MS,
+      spanMs: Math.max(0.05, windowHours) * 3600 * 1000,
     });
-    return json(res, 200, { geo: cc || 'all', hours: windowHours, bins: plan.bins });
+    return json(res, 200, { geo: cc || 'all', hours: windowHours, bins: plan.bins, segs: plan.segs });
   }
 
   return bad(res, 404, '未找到接口');
@@ -436,6 +445,6 @@ function start() {
   });
 }
 
-module.exports = { start, server, pool, identities, ledger };
+module.exports = { start, server, identities, ledger, curves };
 
 if (require.main === module) start();

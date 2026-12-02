@@ -3,27 +3,30 @@
  * Sending ledger — one row per signal attempt, append-only.
  *
  * Rows keep the resolved request (URL/headers/body) as well as the reply, so a
- * "failed" can be re-read weeks later instead of guessed at. Aggregation is
- * done on read; the panel only ever asks for summaries.
+ * "failed" can be re-read weeks later instead of guessed at. Everything is
+ * scoped to a task: the panel only ever asks for one task's rows.
  *
- * Recording mode (`add(row, { persist })`):
- *   - persist true  → row hits disk (the default for probes and 'all' runs);
- *   - persist false → row only tally+ring, `persisted: false` flag. Keeps the
- *     session's live stats and the recent-log view complete without growing
- *     the file — after a restart only persisted rows remain, and `ephemeral`
- *     in the summary says how many session-only rows are in the counters.
+ * Recording (`add(row, { persist })`):
+ *   - persist true  → row hits disk (the default for probes and 'all' tasks);
+ *   - persist false → row stays in the in-memory ring only, `persisted: false`.
+ *     Keeps the live view complete without growing the file; after a restart
+ *     only persisted rows remain.
+ *
+ * Task views:
+ *   - `ringRows` — session rows of one task (its own bucket, last 2000 rows),
+ *     for a task that is still running: nothing blocks on disk while signals
+ *     flow, and a busy task never evicts another task's rows;
+ *   - `runRows` — disk rows of one task (streamed once, cached per run id)
+ *     merged with the session-only rows, for finished or archived tasks.
+ * A global cap (RING_TOTAL) bounds total memory; the least recently active
+ * task's oldest rows are shed first.
  */
 const fs = require('fs');
 const store = require('./store');
 const { CONFIG } = require('./config');
 
-const STATUS = {
-  sent: 'ok',
-  failed: 'fail',
-  error: 'err',
-};
-
-const RING = 2000;
+const RING = 2000; // per task
+const RING_TOTAL = 20000; // across all tasks, bounds session memory
 
 class Ledger {
   constructor(file = CONFIG.ledgerFile) {
@@ -32,13 +35,24 @@ class Ledger {
     this._trimming = false;
     // line count of the live file, so trimming never has to read it back
     this._lines = store.countLines(file);
-    this._stale = false;
-    // rows tallied in memory but never written (recordMode 'fail'/'none');
-    // counts only rows present in the live counters, so it resets whenever
-    // those counters are rebuilt from disk (boot, trim) and on clear
-    this._ephemeral = 0;
-    this.agg = null;
-    this._seed();
+    // newest-first session rows, one bucket per task ('all' and ephemeral
+    // alike); Map order = least recently active task first, for global trim
+    this._rings = new Map();
+    this._ringCount = 0;
+    // per-task count of session rows shed from the bucket, so the panel can
+    // say "detail holds only the newest rows" instead of silently dropping;
+    // the `Eph` map counts only rows that were never persisted (truly gone)
+    this._ringDropped = new Map();
+    this._ringDroppedEph = new Map();
+    // per-run disk scans; dropped when that run gets a new row or is cleared
+    this._runCache = new Map();
+    // per-run session aggregates: complete counters for any task created in
+    // this session, independent of the ring and of disk retention
+    this._runAgg = new Map();
+    // per-run count of persisted rows, so clearing a task that never wrote to
+    // disk can skip the whole-file rewrite (a hint only — trim may leave it
+    // stale, and a stale positive just means the rewrite finds nothing)
+    this._runPersisted = new Map();
   }
 
   add(row, { persist = true } = {}) {
@@ -51,7 +65,6 @@ class Ledger {
       geo: row.geo || null,
       ip: row.ip || null,
       ipSource: row.ipSource || null,
-      proxy: row.proxy || null,
       status: row.status || 'error',
       httpStatus: row.httpStatus ?? null,
       ms: row.ms ?? null,
@@ -71,11 +84,40 @@ class Ledger {
       this._lines++;
     } else {
       rec.persisted = false;
-      this._ephemeral++;
     }
-    this._tally(this.agg, rec);
-    this.agg.recent.unshift(rec);
-    if (this.agg.recent.length > RING) this.agg.recent.pop();
+    // session rows, bucketed by task so a busy task never evicts another
+    // task's detail; Map order = least recently active task first
+    const key = rec.run || '';
+    let bucket = this._rings.get(key);
+    if (!bucket) {
+      bucket = [];
+      this._rings.set(key, bucket);
+    } else {
+      // refresh recency: trim sheds the least recently active bucket first
+      this._rings.delete(key);
+      this._rings.set(key, bucket);
+    }
+    bucket.unshift(rec);
+    this._ringCount++;
+    if (bucket.length > RING) {
+      const shed = bucket.pop();
+      this._ringCount--;
+      this._ringDropped.set(key, (this._ringDropped.get(key) || 0) + 1);
+      if (shed && shed.persisted === false) {
+        this._ringDroppedEph.set(key, (this._ringDroppedEph.get(key) || 0) + 1);
+      }
+    }
+    if (this._ringCount > RING_TOTAL) this._trimRings();
+    if (rec.run) {
+      this._runCache.delete(rec.run);
+      if (persist) this._runPersisted.set(rec.run, (this._runPersisted.get(rec.run) || 0) + 1);
+      let s = this._runAgg.get(rec.run);
+      if (!s) {
+        s = this._blank();
+        this._runAgg.set(rec.run, s);
+      }
+      this._tally(s, rec);
+    }
     // trim well past the cap rather than every 2000 rows: each trim rewrites
     // the whole file, so doing it rarely keeps the amortised cost near zero
     if (this._lines > CONFIG.maxLedgerRows * 1.25 && !this._trimming) this.trim();
@@ -97,12 +139,7 @@ class Ledger {
       store.releaseAppender(this.file);
       fs.renameSync(tmp, this.file);
       this._lines = keep;
-      // counters described the pre-trim file. Rebuilding them costs a full
-      // read, so mark stale and rebuild lazily on the next panel request
-      // rather than stalling the send loop here.
-      this._stale = true;
-      // the ring may still hold rows the trim just dropped
-      if (this.agg.recent.length > RING) this.agg.recent.length = RING;
+      this._runCache.clear();
     } catch {
       /* a failed trim just means the file grows until the next attempt */
     } finally {
@@ -110,22 +147,49 @@ class Ledger {
     }
   }
 
-  /** Newest-first slice, filtered. Served from the in-memory ring. */
-  list({ run, geo, status, template, offset = 0, limit = 100 } = {}) {
-    let rows = this.agg.recent;
-    if (run) rows = rows.filter((r) => r.run === run);
-    if (geo) rows = rows.filter((r) => r.geo === geo);
-    if (status) rows = rows.filter((r) => r.status === status);
-    if (template) rows = rows.filter((r) => r.template === template);
-    return { total: rows.length, rows: rows.slice(offset, offset + limit) };
+  /** Newest-first session rows of one task (ephemeral rows included). */
+  ringRows(runId) {
+    return (this._rings.get(runId) || []).slice();
   }
 
-  /** Totals are kept as running counters so a refresh never rescans the file. */
+  /**
+   * Shed oldest rows of the least recently active tasks until the global
+   * session total fits. Called only when RING_TOTAL is crossed, so the common
+   * path stays a plain unshift/pop.
+   */
+  _trimRings() {
+    for (const [key, bucket] of this._rings) {
+      while (this._ringCount > RING_TOTAL && bucket.length) {
+        const shed = bucket.pop();
+        this._ringCount--;
+        this._ringDropped.set(key, (this._ringDropped.get(key) || 0) + 1);
+        if (shed && shed.persisted === false) {
+          this._ringDroppedEph.set(key, (this._ringDroppedEph.get(key) || 0) + 1);
+        }
+      }
+      if (!bucket.length) this._rings.delete(key);
+      if (this._ringCount <= RING_TOTAL) break;
+    }
+  }
+
+  /** True when this task's session detail had to shed rows (still complete
+   * counters via summaryFor). */
+  ringCapped(runId) {
+    return (this._ringDropped.get(runId) || 0) > 0;
+  }
+
+  /** Session rows of this task that were shed and never persisted — rows that
+   * no longer exist anywhere, so the detail view must say it is partial. */
+  ringLost(runId) {
+    return this._ringDroppedEph.get(runId) || 0;
+  }
+
+  /** Fresh counter shape used by the session-per-run aggregates and scans. */
   _blank() {
     return {
-      total: 0, ok: 0, fail: 0, err: 0, byGeo: {}, byTemplate: {},
-      byHour: Array(24).fill(0), byStatus: {}, latency: { n: 0, sum: 0, max: 0 },
-      rate: 0, recent: [],
+      total: 0, ok: 0, fail: 0, err: 0,
+      byGeo: {}, byHour: Array(24).fill(0), byStatus: {},
+      latency: { n: 0, sum: 0, max: 0 },
     };
   }
 
@@ -138,12 +202,8 @@ class Ledger {
     s.byGeo[g] = s.byGeo[g] || { ok: 0, fail: 0, err: 0, total: 0 };
     s.byGeo[g][key]++;
     s.byGeo[g].total++;
-    const t = r.templateName || r.template || '?';
-    s.byTemplate[t] = s.byTemplate[t] || { ok: 0, fail: 0, err: 0, total: 0 };
-    s.byTemplate[t][key]++;
-    s.byTemplate[t].total++;
     // prefer the household's own clock (recorded at send time); older rows
-    // and rows without a tz fall back to the sender's local hour
+    // fall back to the sender's local hour
     const h = Number.isInteger(r.localHour) ? r.localHour : new Date(r.ts).getHours();
     if (Number.isInteger(h)) s.byHour[h]++;
     if (typeof r.ms === 'number') {
@@ -153,22 +213,44 @@ class Ledger {
     }
   }
 
+  /** Summary shape shared by `summarize` and `runScan`. */
+  _summaryOf(s) {
+    return {
+      total: s.total,
+      ok: s.ok,
+      fail: s.fail,
+      err: s.err,
+      rate: s.total ? +(s.ok / s.total * 100).toFixed(2) : 0,
+      latency: { n: s.latency.n, avg: s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0, max: s.latency.max },
+      byGeo: s.byGeo,
+      byHour: s.byHour,
+      byStatus: s.byStatus,
+    };
+  }
+
   /**
-   * Rebuild counters from the file — once at boot, and after each trim.
-   * Streamed line by line: after a long run the file approaches a gigabyte,
-   * and reading it back as one string (plus a 500k-entry parsed array) would
-   * spike the service straight past its memory cap. Only the newest `RING`
-   * rows are kept for the panel.
-   *
-   * A rebuild only sees persisted rows, so counters lose any session-only
-   * rows they held; `_ephemeral` resets with them so the count always matches
-   * what the live counters actually include.
+   * One streaming pass over the file for a finished/archived task: complete
+   * counters over ALL of its rows, plus the newest `RETENTION` rows kept in
+   * memory for the detail view. Streamed and cached per run id so a long
+   * history (hundreds of thousands of rows) never spikes memory.
    */
-  _seed() {
-    this._stale = false;
-    this._ephemeral = 0;
-    const s = this._blank();
-    let keep = [];
+  runScan(runId) {
+    const hit = this._runCache.get(runId);
+    if (hit) return hit;
+    const RETENTION = 20000;
+    const rows = [];
+    const s = {
+      total: 0, ok: 0, fail: 0, err: 0,
+      byGeo: {}, byHour: Array(24).fill(0), byStatus: {},
+      latency: { n: 0, sum: 0, max: 0 },
+    };
+    let total = 0;
+    const take = (r) => {
+      total++;
+      this._tally(s, r);
+      rows.push(r);
+      if (rows.length > RETENTION) rows.splice(0, rows.length - RETENTION);
+    };
     store.streamLines(this.file, (line) => {
       let r;
       try {
@@ -176,44 +258,113 @@ class Ledger {
       } catch {
         return;
       }
-      if (!r || typeof r !== 'object') return;
-      this._tally(s, r);
-      keep.push(r);
-      if (keep.length > RING * 2) keep.splice(0, keep.length - RING);
+      if (r && typeof r === 'object' && r.run === runId) take(r);
     });
-    s.recent = keep.slice(-RING).reverse();
-    this.agg = s;
-  }
-
-  summary() {
-    if (this._stale) this._seed();
-    const s = this.agg;
-    const out = { ...s, byGeo: { ...s.byGeo }, byTemplate: { ...s.byTemplate } };
-    out.rate = s.total ? +(s.ok / s.total * 100).toFixed(2) : 0;
-    out.latency = {
-      n: s.latency.n, avg: s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0, max: s.latency.max,
-    };
-    out.recent = s.recent.slice(0, 20);
-    out.ephemeral = this._ephemeral;
+    for (const r of this._rings.get(runId) || []) if (r.persisted === false) take(r);
+    // newest first: disk rows stream oldest→newest, ephemeral rows come in
+    // bucket order, so sort explicitly rather than relying on push order
+    rows.sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? 1 : -1));
+    if (rows.length > RETENTION) rows.splice(RETENTION);
+    const out = { rows, total, summary: this._summaryOf(s), truncated: rows.length < total };
+    this._runCache.set(runId, out);
     return out;
   }
 
-  clear() {
-    const tail = [];
-    store.streamLines(this.file, (line) => {
+  _page(rows, { status, offset = 0, limit = 100 } = {}) {
+    let list = rows;
+    if (status) list = list.filter((r) => r.status === status);
+    return { total: list.length, rows: list.slice(offset, offset + limit) };
+  }
+
+  /** Filter + paginate one task's session rows (a running task). */
+  listRing(runId, opts = {}) {
+    return this._page(this.ringRows(runId), opts);
+  }
+
+  /** Filter + paginate a pre-selected row list (see runScan). */
+  listRun(rows, opts = {}) {
+    return this._page(rows, opts);
+  }
+
+  /**
+   * Complete counters for a task created in this session — persisted and
+   * session-only rows alike, independent of the ring size. `null` for tasks
+   * from an earlier session (they are summarized from disk instead).
+   */
+  summaryFor(runId) {
+    const s = this._runAgg.get(runId);
+    return s ? this._summaryOf(s) : null;
+  }
+
+  /** Aggregate an arbitrary row slice (one task's rows) for the stats view. */
+  summarize(rows) {
+    const s = this._blank();
+    for (const r of rows) this._tally(s, r);
+    return this._summaryOf(s);
+  }
+
+  /** Drop every row of one task from the file, its bucket and the cache. */
+  clearRun(runId) {
+    const file = this.file;
+    let removed = 0;
+    let kept = 0;
+    const bucket = this._rings.get(runId) || [];
+    // Skip the whole-file rewrite only when no disk row can exist for this
+    // task: the file is empty, or every row it produced this session was
+    // ephemeral (an aggregate exists, but not one persisted row). An archived
+    // task has no aggregate, so it always takes the scan path.
+    const knownNoDiskRows = !fs.existsSync(file) || this._lines === 0
+      || (this._runAgg.has(runId) && !this._runPersisted.has(runId));
+    if (!knownNoDiskRows) {
+      const tmp = `${file}.${process.pid}.tmp`;
+      let batch = [];
+      const out = fs.openSync(tmp, 'w');
       try {
-        tail.push(JSON.parse(line));
-      } catch {
-        /* skip unreadable line */
+        store.streamLines(file, (line) => {
+          let r = null;
+          try {
+            r = JSON.parse(line);
+          } catch {
+            /* keep unreadable lines */
+          }
+          if (r && r.run === runId) {
+            removed++;
+            return;
+          }
+          batch.push(line);
+          kept++;
+          if (batch.length >= 2000) {
+            fs.writeSync(out, batch.join('\n') + '\n');
+            batch = [];
+          }
+        });
+        if (batch.length) fs.writeSync(out, batch.join('\n') + '\n');
+      } finally {
+        fs.closeSync(out);
       }
-      if (tail.length > 10000) tail.splice(0, tail.length - 5000);
-    });
-    store.writeJson(`${this.file}.bak.json`, tail.slice(-5000));
-    fs.writeFileSync(this.file, '');
-    this._lines = 0;
-    this._ephemeral = 0;
-    this.agg = this._blank();
+      if (removed) {
+        store.releaseAppender(file);
+        fs.renameSync(tmp, file);
+        this._lines = kept;
+      } else {
+        // no rows of this task on disk: drop the copy instead of swapping
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+    removed += bucket.filter((r) => r.persisted === false).length;
+    this._ringCount -= bucket.length;
+    this._rings.delete(runId);
+    this._ringDropped.delete(runId);
+    this._ringDroppedEph.delete(runId);
+    this._runCache.delete(runId);
+    this._runAgg.delete(runId);
+    this._runPersisted.delete(runId);
+    return removed;
   }
 }
 
-module.exports = { Ledger, STATUS };
+module.exports = { Ledger };

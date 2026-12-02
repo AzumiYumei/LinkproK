@@ -1,26 +1,31 @@
 'use strict';
 /**
- * Run director: turns a run definition into a paced signal stream.
+ * Run director: turns a task definition into a paced signal stream.
  *
- * A run has a template, a slot count, and a policy (which countries, which
- * proxies, pace, recording mode). Slots live in flat typed arrays — one
- * timestamp, country index, state byte and retry counter per slot — so a
- * multi-million-slot run costs ~12 bytes per slot instead of a heap object per
- * slot and stays inside the service memory cap. When spreading, the timestamp
- * table is built by `schedule.planWindow` in non-decreasing order and weighted
- * by each country's local viewing curve, so the dispatcher walks it with a
+ * A task has a template, a slot count, a window and a curve policy: which
+ * countries, which shape (a saved window-progress curve or the built-in
+ * local-hours curve), pace, recording mode. Slots live in flat typed arrays —
+ * one timestamp, country index, state byte and retry counter per slot — so a
+ * multi-million-slot task costs ~12 bytes per slot instead of a heap object per
+ * slot and stays inside the service memory cap. The timestamp table is built by
+ * `schedule.planWindow` in non-decreasing order (weighted by the task's curve,
+ * or by each country's local viewing clock), so the dispatcher walks it with a
  * single cursor and never rescans millions of slots. Each signal mints its
  * identity at send time and lets it go when the exchange ends, so memory and
- * disk stay flat no matter how many slots a run holds — and with
+ * disk stay flat no matter how many slots a task holds — and with
  * `recordMode: 'fail'`/`'none'` the disk cost drops further still.
  *
- * Failure of one slot never stops the run: bad proxies are parked by the pool
- * and the slot is retried on another egress, up to `retries`. Retries sit in a
- * small side list keyed by their next attempt time, which keeps the main
- * table sorted.
+ * Several tasks may run at the same time; each Run owns its cursor, timers and
+ * abort controller, and reports its own progress. `planSegs`/`actualSegs` power
+ * the per-task curve view: the shape that was planned versus what actually left
+ * the door, bucketed over the window, so the current position of the emitter is
+ * visible on the curve itself.
+ *
+ * Failure of one slot never stops the task: the slot is retried up to
+ * `retries`. Retries sit in a small side list keyed by their next attempt
+ * time, which keeps the main table sorted.
  */
 const { sendSignal } = require('./sender');
-const { Governor, STATE } = require('./proxy');
 const schedule = require('./schedule');
 
 const PENDING = 0;
@@ -28,16 +33,21 @@ const RUNNING = 1;
 const RETRY = 2;
 const DONE = 3;
 
+/** A task record restored from disk cannot resume; a state that was live when
+ * the service stopped comes back as `interrupted` so its rows stay viewable. */
+const LIVE_STATES = new Set(['pending', 'running', 'stopping']);
+const reviveState = (state) => (LIVE_STATES.has(state) ? 'interrupted' : state);
+
+let seq = 0;
+
 class Run {
-  constructor({ def, template, identities, proxies, ledger, onEvent }) {
-    this.id = `run_${Date.now().toString(36)}`;
+  constructor({ def, template, identities, ledger, onEvent }) {
+    this.id = `run_${Date.now().toString(36)}_${(seq++).toString(36)}`;
     this.def = def;
     this.tpl = template;
     this.identities = identities;
-    this.proxies = proxies;
     this.ledger = ledger;
     this.onEvent = onEvent || (() => {});
-    this.governor = new Governor(def.perProxyRps || 1.5);
     this.abort = new AbortController();
     this.startedAt = new Date().toISOString();
     this.endedAt = null;
@@ -54,32 +64,37 @@ class Run {
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
-    // planned vs actual distribution over local hours [0..23]; planBins is
-    // filled by prepare() when spreading, actualBins by _fire() as signals go
+    // planned vs actual distribution over local hours [0..23], and over the
+    // task window split into 24 segments (the curve view)
     this.planBins = Array(24).fill(0);
     this.actualBins = Array(24).fill(0);
+    this.planSegs = Array(24).fill(0);
+    this.actualSegs = Array(24).fill(0);
+    this._windowStart = 0;
+    this._windowEnd = 0;
+    this._instant = false;
+    this.nextAt = null;
     this.recordMode = ['all', 'fail', 'none'].includes(this.def.recordMode) ? this.def.recordMode : 'all';
   }
 
   /** Build the slot table. Nothing is minted yet — a slot only carries the
    * country it must egress from and the moment it matures. The identity is
-   * made inside `_fire` once the proxy is chosen, so memory and disk stay flat
-   * no matter how many slots a run holds.
+   * made inside `_fire`, so memory and disk stay flat no matter how many slots
+   * a task holds.
    *
-   * When `spread` is on, maturities come from `schedule.planWindow`: slot
-   * density follows the viewing curve of the run's countries at their own
-   * local clock, so a burst looks like households in their evening. With
-   * `spread` off, slots follow the fixed `delayMs` gap (or fire at once). */
+   * The window is shaped from the task's curve:
+   *   - `curve.mode === 'custom'` (a saved/drawn curve): segment densities are
+   *     the curve's 24 values, straight over the window;
+   *   - otherwise the built-in local-hours curve of the task's countries;
+   *   - `windowHours <= 0` means "fire as fast as concurrency allows" (no
+   *     spread), keeping the old burst behaviour without a separate mode. */
   prepare() {
-    const { count, geoMode, spread, delayMs, retries } = this.def;
+    const { count, geoMode, retries, windowHours } = this.def;
     const cc = !geoMode || geoMode === 'all' ? null : String(geoMode).toUpperCase();
-    const reachable = [...new Set(this.proxies.usable(cc).map((p) => p.geo).filter(Boolean))];
-    const countries = cc ? [cc] : reachable.length ? reachable : [null];
+    const countries = cc ? [cc] : [null];
     const n = Math.max(0, Math.floor(Number(count) || 0));
-    const base = Date.now();
-    // shape the window from both size and pace: a batch that can drain in one
-    // concurrency wave gets a short window, a big one stretches across the hour
-    const spreadHours = Math.max(0, Number(this.def.spreadHours) || schedule.autoSpreadHours(n, this.def.concurrency));
+    const base = Date.now() + 1500;
+    const wh = Math.max(0, Number(windowHours) || 0);
     this._countries = countries;
     this._count = n;
     this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
@@ -88,24 +103,29 @@ class Run {
     const state = new Uint8Array(n);
     const tries = new Uint8Array(n);
     let at;
-    if (spread) {
-      // curve-weighted plan: density follows each country's local viewing
-      // clock (see lib/schedule.js), and the table stays non-decreasing so
-      // the dispatcher keeps its single-cursor walk
-      const plan = schedule.planWindow({ countries, count: n, baseMs: base + 1500, spanMs: Math.max(3000, spreadHours * 3600 * 1000 - 1500) });
-      at = plan.at;
-      this.planBins = plan.bins;
-    } else {
+    if (wh <= 0) {
       at = new Float64Array(n);
-      if (Number(delayMs) > 0) {
-        // human jitter inside the requested gap; ±40% of one gap keeps rows
-        // in order (step stays positive) while the spacing still reads as a gap
-        const step = Number(delayMs);
-        for (let i = 0; i < n; i++) at[i] = base + (i + (Math.random() * 0.8 - 0.4)) * step;
-      } else {
-        at.fill(base);
-      }
+      at.fill(base);
+      this._instant = true;
+      this._windowStart = base;
+      this._windowEnd = base;
+      this.planSegs = Array(24).fill(0);
       this.planBins = Array(24).fill(0);
+      this.nextAt = null;
+    } else {
+      const span = Math.max(3000, wh * 3600 * 1000);
+      const curve = this.def.curve || {};
+      const weights = curve.mode === 'custom' && Array.isArray(curve.points) && curve.points.length
+        ? curve.points
+        : undefined;
+      const plan = schedule.planWindow({ countries, count: n, baseMs: base, spanMs: span, weights });
+      at = plan.at;
+      this.planSegs = plan.segs;
+      this.planBins = plan.bins;
+      this._instant = false;
+      this._windowStart = base;
+      this._windowEnd = base + span;
+      this.nextAt = base;
     }
     for (let i = 0; i < n; i++) geoIdx[i] = i % countries.length;
     this._at = at;
@@ -127,10 +147,17 @@ class Run {
       startedAt: this.startedAt,
       endedAt: this.endedAt,
       def: this.def,
+      curve: this.def.curve || { mode: 'local' },
       stats: { ...this.stats },
       pending: this._pending,
       planBins: this.planBins.slice(),
       actualBins: this.actualBins.slice(),
+      planSegs: this.planSegs.slice(),
+      actualSegs: this.actualSegs.slice(),
+      windowStart: this._windowStart ? new Date(this._windowStart).toISOString() : null,
+      windowEnd: this._windowEnd ? new Date(this._windowEnd).toISOString() : null,
+      instant: this._instant,
+      nextAt: this.state === 'running' ? this.nextAt : null,
     };
   }
 
@@ -144,7 +171,7 @@ class Run {
     try {
       this.onEvent({ type, run: this.id, ...payload });
     } catch {
-      /* a broken listener must not kill the run */
+      /* a broken listener must not kill the task */
     }
   }
 
@@ -161,27 +188,9 @@ class Run {
 
   async _fire(i) {
     const geo = this._countries[this._geoIdx[i]];
-    const proxy = this.proxies.pick(this.governor, geo);
-    // an empty pool means "send direct"; af_ip is still declared from a
-    // synthetic identity for the slot's country
-    const proxyKey = proxy ? proxy.key : null;
-    // mint here, not in prepare(): the identity must match whatever exit this
-    // slot actually got. A pinned proxy keeps its real IP and its own country.
+    // mint here, not in prepare(): the identity matches the slot's country.
     // It is not stored on the slot — the signal carries it, then it goes.
-    const identity = this.identities.mint({
-      geo: proxy && proxy.geo ? proxy.geo : geo,
-      ipProxy: proxy && proxy.ip ? proxy.ip : undefined,
-      kind: this.tpl.kind || 'ctv',
-    });
-    if (proxy && proxy.geo && geo && proxy.geo !== geo) {
-      // the identity was minted for the proxy's country; the slot asked for
-      // another. Noted for the panel, the pair itself stays aligned.
-      proxy.proxyMismatch = true;
-    }
-    if (proxy) {
-      this.proxies.inflight(proxyKey, 1);
-      this.proxies.markUsed(proxyKey);
-    }
+    const identity = this.identities.mint({ geo, kind: this.tpl.kind || 'ctv' });
     // household's clock at departure, for the actual-hour histogram
     const localHour = schedule.localHourOf(identity.tz);
     let out;
@@ -189,21 +198,20 @@ class Run {
       out = await sendSignal({
         tpl: this.tpl,
         identity,
-        proxy: proxyKey,
         timeout: this.def.timeout || 25000,
       });
-    } finally {
-      if (proxy) this.proxies.inflight(proxyKey, -1);
-    }
-    // an unreachable proxy is taken out of rotation immediately
-    if (proxy && out.status === 'error' && /proxy|connect|tls|timeout/i.test(out.problems.join(' '))) {
-      this.proxies.setState(proxyKey, STATE.bad);
+    } catch (err) {
+      out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [err.message], request: null };
     }
 
-    // actual local-hour histogram: what the household's clock read when the
-    // signal left, whether a row is kept or not (counted from the departure
-    // hour captured before the request)
+    // actual histogram over the household's clock and over the window segments
     this.actualBins[localHour]++;
+    let seg = null;
+    if (!this._instant && this._windowEnd > this._windowStart) {
+      const frac = (Date.now() - this._windowStart) / (this._windowEnd - this._windowStart);
+      seg = Math.max(0, Math.min(this.actualSegs.length - 1, Math.floor(frac * this.actualSegs.length)));
+      this.actualSegs[seg]++;
+    }
 
     // recording policy:
     //   'all'  → every row to disk;
@@ -213,7 +221,7 @@ class Run {
     // recent list and live feed stay complete; rows below the mode's bar are
     // marked `persisted:false` and vanish on restart.
     const toDisk = this.recordMode === 'all' || (this.recordMode === 'fail' && !out.ok);
-    const row = this.ledger.add({
+    this.ledger.add({
       run: this.id,
       template: this.tpl.id,
       templateName: this.tpl.name,
@@ -221,7 +229,6 @@ class Run {
       geo: identity.geo,
       ip: identity.ip,
       ipSource: identity.ip_source,
-      proxy: proxyKey,
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
@@ -238,6 +245,8 @@ class Run {
     if (toDisk) this.stats.recorded++;
 
     this.stats[out.ok ? 'sent' : out.status === 'failed' ? 'failed' : 'error']++;
+    // the event carries only what the stream view shows; the full row lives in
+    // the ledger (fetched per task), so a slow viewer never receives bodies
     this._event('slot', {
       slot: i,
       status: out.status,
@@ -247,8 +256,8 @@ class Run {
       label: identity.label,
       problems: out.problems,
       localHour,
+      seg,
       persisted: toDisk,
-      row,
     });
 
     if (!out.ok && this._retries[i] < this._maxRetries) {
@@ -329,6 +338,7 @@ class Run {
         if (!this._pending && active.size === 0) return;
         let next = cursor < n ? at[cursor] : Infinity;
         for (const i of retryList) if (at[i] < next) next = at[i];
+        this.nextAt = next === Infinity ? null : next;
         const gap = next === Infinity ? 400 : next - Date.now();
         if (gap > 3000) {
           this._event('idle', { nextAt: new Date(next).toISOString(), pending: this._pending });
@@ -341,8 +351,9 @@ class Run {
     await loop();
     this.state = this.abort.signal.aborted ? 'stopped' : 'finished';
     this.endedAt = new Date().toISOString();
+    this.nextAt = null;
     this._event('end', { stats: { ...this.stats }, state: this.state });
-    // a finished run releases its (multi-megabyte) slot table; a stopped one
+    // a finished task releases its (multi-megabyte) slot table; a stopped one
     // may still have signals in flight, so it keeps the table until settled
     if (!this.abort.signal.aborted) this._releaseSlots();
     return this.snapshot();
@@ -359,4 +370,4 @@ class Run {
   }
 }
 
-module.exports = { Run };
+module.exports = { Run, reviveState, LIVE_STATES };

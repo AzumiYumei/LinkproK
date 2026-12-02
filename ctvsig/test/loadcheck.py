@@ -21,7 +21,7 @@ def post(path, obj):
 
 
 run = post('/api/runs', {'templateId': 'flickreels-ctv', 'count': 4000,
-                         'geoMode': 'all', 'concurrency': 400, 'spread': False})
+                         'geoMode': 'all', 'concurrency': 400, 'windowHours': 0})
 rid = run['run']['id']
 print('run', rid, 'total', run['run']['stats']['total'])
 
@@ -40,5 +40,5 @@ while time.time() - t0 < 60:
 s = json.load(urllib.request.urlopen('%s/api/runs' % B, timeout=20))['rows'][0]
 print('final', s['state'], s['stats'], 'rate/s', round(s['stats']['done'] / max(1, time.time() - t0), 1))
 post('/api/runs/%s/stop' % rid, {})
-st = json.load(urllib.request.urlopen('%s/api/stats' % B, timeout=20))
-print('ring', st['identities']['total'])
+detail = json.load(urllib.request.urlopen('%s/api/runs/%s?limit=5' % (B, rid), timeout=20))
+print('detail rows', detail['ledger']['total'], 'summary', detail['summary'])

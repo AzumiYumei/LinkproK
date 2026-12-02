@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Local fixture: a fake signal endpoint plus a fake connecting-proxy echo.
+ * Local fixture: a fake signal endpoint.
  *
  * The endpoint answers like a tracking pixel: 200 `OK` when the bound fields
  * line up, 400 with a reason when they do not. That lets the whole pipeline be

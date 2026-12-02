@@ -15,7 +15,7 @@ const schedule = require('../lib/schedule');
 const { sendSignal } = require('../lib/sender');
 const { Ledger } = require('../lib/ledger');
 const { IdentityStore } = require('../lib/identities');
-const { ProxyPool } = require('../lib/proxy');
+const { CurveStore } = require('../lib/curves');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -66,8 +66,8 @@ check('合成 IP 落在本国 ISP 段内', () => {
   }
 });
 
-/* --- 3. explicit proxy exit wins and drags the country with it --- */
-check('代理出口决定 IP 与国家', () => {
+/* --- 3. explicit IP wins and drags the country with it --- */
+check('显式出口决定 IP 与国家', () => {
   const r = identity.makeIdentity({ ip: '88.12.34.56', cc: 'DE' });
   assert.strictEqual(r.ip, '88.12.34.56');
   assert.strictEqual(r.ip_source, 'real');
@@ -160,7 +160,7 @@ async function liveSend() {
     successJson: { status: 'OK' },
   });
   const r = identity.makeIdentity({ cc: 'BR', seed: 77 });
-  const out = await sendSignal({ tpl: t, identity: r, proxy: null });
+  const out = await sendSignal({ tpl: t, identity: r });
   results.push([out.ok ? 'PASS' : 'FAIL', '本地端点发送与解析', out.ok ? '' : out.problems.join('; ')]);
 
   // the platform reads the device off the chain: XFF must be this identity's
@@ -175,13 +175,13 @@ async function liveSend() {
     headers: [['User-Agent', '{{ua}}'], ['X-Forwarded-For', '9.9.9.9']],
     successStatus: 200,
   });
-  const out3 = await sendSignal({ tpl: stale, identity: r, proxy: null });
+  const out3 = await sendSignal({ tpl: stale, identity: r });
   const rewritten = xffOf(out3.request);
   results.push([rewritten.length === 1 && rewritten[0] === r.ip ? 'PASS' : 'FAIL', '模板写死 XFF 也会被本条 IP 覆盖', rewritten.join('|')]);
 
   // a country whose lang fails the fixture rule must be judged failed
   const bad = template.normalize({ name: 'f', url: `http://127.0.0.1:${port}/ok`, query: [['cc', 'US'], ['lang', 'xx']] });
-  const out2 = await sendSignal({ tpl: bad, identity: identity.makeIdentity({ cc: 'US' }), proxy: null });
+  const out2 = await sendSignal({ tpl: bad, identity: identity.makeIdentity({ cc: 'US' }) });
   results.push([!out2.ok ? 'PASS' : 'FAIL', '判据拦住坏请求', '']);
 }
 
@@ -212,6 +212,20 @@ check('计划表按作息加权且单调不降', () => {
   assert.ok(plan.at[plan.at.length - 1] < base + 24 * schedule.HOUR_MS + 60000);
 });
 
+/* --- 10d. custom weights shape the plan's segment counts --- */
+check('自定义权重决定分段计划', () => {
+  const base = Date.now();
+  const weights = Array(24).fill(0).map((_, i) => (i < 6 ? 0.01 : i < 12 ? 1 : 0.01));
+  const plan = schedule.planWindow({ countries: ['DE'], count: 2400, baseMs: base, spanMs: 6 * schedule.HOUR_MS, weights });
+  assert.strictEqual(plan.segs.length, 24);
+  const mid = plan.segs.slice(6, 12).reduce((a, b) => a + b, 0);
+  const rest = plan.segs.reduce((a, b) => a + b, 0) - mid;
+  assert.ok(mid > rest * 10, `自定义权重未生效 mid=${mid} rest=${rest}`);
+  const total = plan.segs.reduce((a, b) => a + b, 0);
+  assert.strictEqual(total, 2400);
+  for (let i = 1; i < plan.at.length; i++) assert.ok(plan.at[i] >= plan.at[i - 1], '自定义权重计划乱序');
+});
+
 /* --- 10c. local hour conversion, DST included --- */
 check('当地小时换算正确（含夏令时）', () => {
   const winter = Date.UTC(2026, 0, 15, 12, 0, 0); // 12:00 UTC, January
@@ -234,59 +248,106 @@ check('落点时间总在将来', () => {
   }
 });
 
-/* --- 12. previewed identities are all free and ring-bounded --- */
-check('试生成不占库存且封顶', () => {
-  const s = new IdentityStore(path.join(tmp, 'ids.json'));
-  const rows = s.generate(5, { cc: 'US' });
-  assert.strictEqual(rows.length, 5);
-  assert.ok(rows.every((r) => r.consumed !== true), '试生成被标成已用');
+/* --- 12. minted identities are marked used and ring-bounded --- */
+check('发射身份即时生成且封顶', () => {
+  const s = new IdentityStore();
   const used = s.mint({ cc: 'US' });
   assert.strictEqual(used.consumed, true, '真正生成未标已用');
-  assert.strictEqual(s.records.length, 6);
+  assert.strictEqual(s.records.length, 1);
   for (let i = 0; i < 30; i++) s.mint({ cc: 'US' });
-  assert.strictEqual(s.records.length, 36);
+  assert.strictEqual(s.records.length, 31);
+  assert.ok(s.byId.size === s.records.length);
 });
 
-/* --- 13. ledger aggregation --- */
-check('账本统计正确', () => {
-  const l = new Ledger(path.join(tmp, 'l.jsonl'));
-  l.add({ status: 'sent', ok: true, geo: 'US', ms: 10 });
-  l.add({ status: 'failed', ok: false, geo: 'US', ms: 30 });
-  l.add({ status: 'error', ok: false, geo: 'DE', problems: ['proxy connect failed'] });
-  const s = l.summary();
-  assert.strictEqual(s.total, 3);
-  assert.strictEqual(s.ok, 1);
-  assert.strictEqual(s.byGeo.US.total, 2);
-  assert.strictEqual(s.rate, 33.33);
-  assert.strictEqual(s.latency.avg, 20);
+/* --- 13. ledger: per-task views and aggregation --- */
+check('账本按任务聚合与取行', () => {
+  const file = path.join(tmp, 'l.jsonl');
+  const l = new Ledger(file);
+  l.add({ run: 'r1', status: 'sent', ok: true, geo: 'US', ms: 10, localHour: 21 });
+  l.add({ run: 'r1', status: 'failed', ok: false, geo: 'US', ms: 30, localHour: 21 });
+  l.add({ run: 'r2', status: 'error', ok: false, geo: 'DE', problems: ['connect timeout'] });
+  const s1 = l.summaryFor('r1');
+  assert.strictEqual(s1.total, 2);
+  assert.strictEqual(s1.ok, 1);
+  assert.strictEqual(s1.fail, 1);
+  assert.strictEqual(s1.rate, 50);
+  assert.strictEqual(s1.latency.avg, 20);
+  assert.strictEqual(s1.byHour[21], 2, '有 localHour 的行应按当地小时入桶');
+  assert.strictEqual(l.summaryFor('r2').err, 1);
+  assert.strictEqual(l.ringRows('r1').length, 2);
+  assert.strictEqual(l.ringRows('r2').length, 1);
+  // disk-backed view reads back what was persisted
+  const scan = l.runScan('r1');
+  assert.strictEqual(scan.total, 2);
+  assert.strictEqual(scan.rows.length, 2);
+  assert.strictEqual(scan.rows[0].run, 'r1');
+  assert.strictEqual(scan.summary.total, 2);
+  const page = l.listRun(scan.rows, { status: 'sent' });
+  assert.strictEqual(page.total, 1);
 });
 
-/* --- 13b. ephemeral rows count in memory but never hit the file --- */
-check('未落盘记录只进内存不写文件', () => {
+/* --- 13b. ephemeral rows stay in memory, show in the task view, never hit
+ * the file; clearing one task leaves the others untouched --- */
+check('未落盘行只进内存，任务间互不影响', () => {
   const file = path.join(tmp, 'e.jsonl');
   const l = new Ledger(file);
-  l.add({ status: 'sent', ok: true, geo: 'US', ms: 5 });
-  l.add({ status: 'sent', ok: true, geo: 'US', ms: 5 }, { persist: false });
-  const s = l.summary();
-  assert.strictEqual(s.total, 2, '内存计数必须包含未落盘行');
-  assert.strictEqual(s.ephemeral, 1);
+  l.add({ run: 'a', status: 'sent', ok: true, geo: 'US', ms: 5 });
+  l.add({ run: 'a', status: 'sent', ok: true, geo: 'US', ms: 5 }, { persist: false });
+  l.add({ run: 'b', status: 'sent', ok: true, geo: 'US', ms: 5 });
+  assert.strictEqual(l.summaryFor('a').total, 2, '内存统计必须包含未落盘行');
+  assert.strictEqual(l.runScan('a').rows.length, 2, '任务视图应合并未落盘行');
+  assert.strictEqual(l.runScan('a').rows.filter((r) => r.persisted === false).length, 1);
   const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
-  assert.strictEqual(lines.length, 1, '未落盘行不能写进文件');
-  // local-hour preference: a row with the household clock tallies by it
-  const l2 = new Ledger(path.join(tmp, 'e2.jsonl'));
-  l2.add({ status: 'sent', ok: true, geo: 'US', localHour: 21 });
-  assert.strictEqual(l2.summary().byHour[21], 1, '有 localHour 的行应按当地小时入桶');
+  assert.strictEqual(lines.length, 2, '未落盘行不能写进文件');
+  const removed = l.clearRun('a');
+  assert.strictEqual(removed, 2);
+  assert.strictEqual(l.runScan('a').total, 0, '清空后任务扫描应为空');
+  const after = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
+  assert.strictEqual(after.length, 1, '只应留下另一个任务的行');
+  assert.ok(after[0].includes('"run":"b"'));
 });
 
-/* --- 14. proxy add/parse/state --- */
-check('代理导入与格式', () => {
-  const p = new ProxyPool(path.join(tmp, 'p.json'));
-  const { added, skipped } = p.addMany(['1.2.3.4:8080', 'socks5://u:p@5.6.7.8:1080', 'bogus', '#c', '1.2.3.4:8080']);
-  assert.strictEqual(added, 2);
-  assert.strictEqual(skipped, 2);
-  p.applyCheck('1.2.3.4:8080', { ok: true, ip: '9.9.9.9', geo: 'US', residential: true });
-  assert.strictEqual(p.usable('US').length, 1);
-  assert.strictEqual(p.usable('DE').length, 0);
+/* --- 13c. concurrent tasks keep separate detail buckets: a busy task must
+ * not evict another task's rows (regression for the shared-ring defect) --- */
+check('并发任务明细互不挤占', () => {
+  const file = path.join(tmp, 'c.jsonl');
+  const l = new Ledger(file);
+  for (let i = 0; i < 1500; i++) l.add({ run: 'A', status: 'sent', ok: true, geo: 'US' }, { persist: false });
+  for (let i = 0; i < 1500; i++) l.add({ run: 'B', status: 'sent', ok: true, geo: 'US' }, { persist: false });
+  assert.strictEqual(l.ringRows('A').length, 1500, 'A 的明细不被 B 挤占');
+  assert.strictEqual(l.ringRows('B').length, 1500, 'B 的明细不被 A 挤占');
+  assert.strictEqual(l.summaryFor('A').total, 1500);
+  // per-task cap: over 2000 rows the oldest shed, counters stay complete
+  for (let i = 0; i < 620; i++) l.add({ run: 'A', status: 'sent', ok: true, geo: 'US' }, { persist: false });
+  assert.strictEqual(l.ringRows('A').length, 2000, '单任务明细上限 2000 行');
+  assert.strictEqual(l.ringCapped('A'), true, '被修剪的任务应标记');
+  assert.strictEqual(l.ringCapped('B'), false, '未修剪的任务不标记');
+  assert.strictEqual(l.ringLost('A'), 120, '被修剪的未落盘行应计为丢失');
+  assert.strictEqual(l.summaryFor('A').total, 2120, '统计不受明细修剪影响');
+  // clearing an ephemeral-only task must not rewrite the file holding others
+  const removed = l.clearRun('B');
+  assert.strictEqual(removed, 1500);
+  assert.strictEqual(l.ringRows('B').length, 0);
+  assert.strictEqual(l.ringRows('A').length, 2000, '清空 B 不影响 A');
+});
+
+/* --- 13d. curve store: save, edit in place, remove --- */
+check('曲线保存/覆盖/删除', () => {
+  const file = path.join(tmp, 'curves.json');
+  const cs = new CurveStore(file);
+  const saved = cs.save({ name: '晚间双峰', points: Array.from({ length: 24 }, (_, i) => (i === 5 ? 1 : 0.1)) });
+  assert.strictEqual(cs.list().length, 1);
+  assert.strictEqual(saved.points[5], 1);
+  const again = cs.save({ id: saved.id, name: '改名', points: Array(24).fill(0.25) });
+  assert.strictEqual(cs.list().length, 1, '同 id 应就地覆盖');
+  assert.strictEqual(again.name, '改名');
+  assert.strictEqual(cs.get(saved.id).points[0], 0.25);
+  assert.throws(() => cs.save({ name: 'x', points: Array(24).fill(0) }), /全为零/);
+  assert.strictEqual(cs.remove(saved.id), true);
+  assert.strictEqual(cs.list().length, 0);
+  // a fresh store reads back what was persisted
+  const reread = new CurveStore(file);
+  assert.strictEqual(reread.list().length, 0);
 });
 
 (async () => {

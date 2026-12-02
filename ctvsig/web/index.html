@@ -15,10 +15,9 @@
   </div>
   <nav id="tabs">
     <button data-tab="run" class="on">发射</button>
-    <button data-tab="proxy">代理池</button>
+    <button data-tab="curve">曲线</button>
     <button data-tab="tpl">模板</button>
     <button data-tab="stats">统计</button>
-    <button data-tab="log">明细</button>
   </nav>
 </header>
 
@@ -27,7 +26,8 @@
   <section id="tab-run" class="tab on">
     <div class="grid2">
       <div class="card">
-        <h2>运行配置</h2>
+        <h2>新建任务</h2>
+        <label>任务名（可选）<input id="run-name" placeholder="如 US 晚间补量"></label>
         <label>模板<select id="run-template"></select></label>
         <div id="run-fill" class="fill-box"></div>
         <div class="row">
@@ -44,99 +44,69 @@
             <option value="fail">仅记录失败信号</option>
             <option value="none">不记录（只统计）</option>
           </select></label>
+          <label>窗口（小时）<input id="run-window" type="number" min="0" max="168" step="0.05" value="2" title="0 = 尽快发，不按窗口铺开"></label>
         </div>
-        <label class="chk"><input id="run-spread" type="checkbox" checked> 按当地作息曲线铺开（推荐）</label>
-        <label id="run-window-wrap">铺开窗口（小时，留空自动）<input id="run-window" type="number" min="0.05" max="24" step="0.05" placeholder="自动"></label>
-        <label id="run-delay-wrap" class="hidden">每条间隔（毫秒）<input id="run-delay" type="number" min="0" value="800"></label>
-        <p class="hint" id="run-hint"></p>
+        <label>发射曲线<select id="run-curve"></select></label>
+        <div class="curve-box">
+          <canvas id="run-curve-canvas" height="84"></canvas>
+          <p class="hint" id="run-curve-note"></p>
+        </div>
+        <p class="hint" id="run-hint">任务按曲线在窗口内铺开信号，多条任务可同时进行；窗口填 0 表示尽快发。</p>
         <div class="row">
-          <button id="run-start" class="primary">开始发射</button>
-          <button id="run-stop" disabled>停止</button>
+          <button id="run-start" class="primary">开始任务</button>
         </div>
         <div id="run-current" class="meta"></div>
       </div>
       <div class="card">
-        <h2>实时</h2>
-        <div class="kpis small">
-          <div><b id="live-sent">0</b><span>成功</span></div>
-          <div><b id="live-fail">0</b><span>判失败</span></div>
-          <div><b id="live-err">0</b><span>异常</span></div>
-          <div><b id="live-left">0</b><span>待发</span></div>
-        </div>
-        <div class="bar"><i id="live-bar"></i></div>
-        <div class="row between">
-          <h3>当地小时分布</h3>
-          <span class="hint"><i class="swatch plan"></i>计划 <i class="swatch act"></i>实际已发</span>
-        </div>
-        <canvas id="hour-canvas" height="90"></canvas>
-        <p class="hint" id="hour-note">按所选国家当地作息曲线落点：越接近当地晚间越密。开始发射后，深色叠加实际发出的当地小时。</p>
-        <h3>信号流</h3>
-        <ul id="stream" class="stream"></ul>
+        <div class="row between"><h2>进行中任务 <span class="pill" id="live-count">0</span></h2></div>
+        <div id="live-tasks"></div>
+        <p class="hint" id="live-empty">暂无进行中的任务。发起任务后会在这里实时显示曲线位置与信号流；可以同时开多条。</p>
       </div>
     </div>
     <div class="card">
-      <h2>运行记录</h2>
+      <h2>全部任务</h2>
       <table class="tbl" id="runs-tbl">
-        <thead><tr><th>开始</th><th>模板</th><th>地区</th><th>进度</th><th>成功/失败</th><th>记录</th><th>状态</th></tr></thead>
+        <thead><tr><th>开始</th><th>任务</th><th>模板</th><th>地区</th><th>进度</th><th>成功/失败</th><th>状态</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
+      <p class="hint">点「详情」到统计页查看该任务的统计与明细，明细附着在任务下。</p>
     </div>
   </section>
 
-  <!-- ============ 身份库 ============ -->
-  <section id="tab-ident" class="tab">
-    <div class="card">
-      <h2>试生成身份</h2>
-      <p class="hint">每条是一整户虚构电视：IP、地区、语言、时区、品牌、型号、系统、UA 相互对应，并附映射键（含请求头键）。这里只是试看，不留库存——真正发信号时每条会即时生成一份，用完即弃。</p>
-      <div class="row">
-        <label>数量<input id="gen-count" type="number" min="1" max="5000" value="20"></label>
-        <label>地区<select id="gen-geo"></select></label>
-        <label>系统<select id="gen-os"><option value="">不限</option></select></label>
-      </div>
-      <label class="chk"><input id="gen-proxy" type="checkbox"> 用代理真实出口当 IP（地区跟随出口）</label>
-      <div class="row"><button id="gen-go" class="primary">试生成</button></div>
-      <div id="gen-out" class="meta"></div>
-    </div>
-    <div class="card">
-      <div class="row between">
-        <h2>最近生成 <span id="ident-count" class="pill"></span></h2>
-        <div class="row">
-          <select id="ident-filter">
-            <option value="free">未使用</option><option value="used">已使用</option><option value="">全部</option>
-          </select>
-          <input id="ident-q" placeholder="搜 IP / UA / 编号" class="narrow">
-          <button id="ident-del-used">删除已用</button>
+  <!-- ============ 曲线 ============ -->
+  <section id="tab-curve" class="tab">
+    <div class="grid2 wide-left">
+      <div class="card">
+        <div class="row between">
+          <h2>曲线编辑</h2>
+          <span class="hint">横轴＝任务窗口 0→100%（24 段），纵轴＝相对密度；按住拖动即可画。</span>
         </div>
-      </div>
-      <table class="tbl" id="ident-tbl">
-        <thead><tr><th>地区</th><th>IP</th><th>语言</th><th>平台 / 型号</th><th>UA</th><th>状态</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- ============ 代理池 ============ -->
-  <section id="tab-proxy" class="tab">
-    <div class="card">
-      <h2>导入代理</h2>
-      <p class="hint">一行一条：<code>host:port</code>、<code>http://user:pass@host:port</code>、<code>socks5://host:port</code>。体检会读出真实出口 IP 与国家，只有通了且有出口的才进轮换。</p>
-      <textarea id="proxy-text" rows="6" placeholder="127.0.0.1:8080&#10;socks5://user:pass@host:1080"></textarea>
-      <div class="row"><button id="proxy-add" class="primary">导入</button></div>
-      <div id="proxy-out" class="meta"></div>
-    </div>
-    <div class="card">
-      <div class="row between">
-        <h2>代理 <span id="proxy-sum" class="pill"></span></h2>
+        <canvas id="curve-canvas" height="200"></canvas>
         <div class="row">
-          <button id="proxy-check">体检全部</button>
-          <button id="proxy-check-bad">重测异常</button>
+          <button class="mini" data-preset="flat">均匀</button>
+          <button class="mini" data-preset="front">前段集中</button>
+          <button class="mini" data-preset="back">后段集中</button>
+          <button class="mini" data-preset="twin">双峰</button>
+          <button class="mini" data-preset="rampup">递增</button>
+          <button class="mini" data-preset="zero">清零</button>
         </div>
+        <label>曲线名<input id="curve-name" placeholder="如 晚间双峰"></label>
+        <div class="row">
+          <button id="curve-save" class="primary">保存曲线</button>
+          <button id="curve-new">新建</button>
+          <button id="curve-del" class="danger">删除</button>
+          <button id="curve-use">用此曲线建任务</button>
+        </div>
+        <p class="msg" id="curve-msg"></p>
+        <p class="hint">任务创建时快照所用曲线；之后改曲线、删曲线都不影响已建任务。</p>
       </div>
-      <div class="bar"><i id="check-bar"></i></div>
-      <table class="tbl" id="proxy-tbl">
-        <thead><tr><th></th><th>代理</th><th>出口 IP</th><th>地区</th><th>运营商</th><th>类型</th><th>延迟</th><th>状态</th><th>已发</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="card">
+        <div class="row between"><h2>曲线库 <span class="pill" id="curve-count"></span></h2><button id="curve-refresh" class="mini">刷新</button></div>
+        <table class="tbl" id="curve-tbl">
+          <thead><tr><th>名称</th><th>形状</th><th>更新</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -204,51 +174,68 @@
   <!-- ============ 统计 ============ -->
   <section id="tab-stats" class="tab">
     <div class="card">
-      <h2>总览 <span class="pill" id="st-total"></span></h2>
-      <div class="kpis">
-        <div><b id="st-ok">0</b><span>成功</span></div>
-        <div><b id="st-fail">0</b><span>判失败</span></div>
-        <div><b id="st-err">0</b><span>异常</span></div>
-        <div><b id="st-rate">0%</b><span>成功率</span></div>
-        <div><b id="st-lat">0ms</b><span>平均延迟</span></div>
-      </div>
-      <p class="hint">判失败指到达但不符合成功判据；异常指连接/代理/TLS 层面没打通。返回正文与请求全文都在明细里。</p>
-    </div>
-    <div class="grid2">
-      <div class="card">
-        <h2>按地区</h2>
-        <table class="tbl" id="st-geo"><thead><tr><th>地区</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
-      </div>
-      <div class="card">
-        <h2>按模板</h2>
-        <table class="tbl" id="st-tpl"><thead><tr><th>模板</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
-      </div>
-    </div>
-    <div class="card">
-      <h2>按小时 <span class="pill">信号发出时，该户的当地小时</span></h2>
-      <canvas id="hour-total" height="120"></canvas>
-    </div>
-  </section>
-
-  <!-- ============ 明细 ============ -->
-  <section id="tab-log" class="tab">
-    <div class="card">
       <div class="row between">
-        <h2>信号明细</h2>
-        <div class="row">
-          <select id="log-status">
-            <option value="">全部状态</option><option value="sent">成功</option><option value="failed">判失败</option><option value="error">异常</option>
-          </select>
-          <button id="log-refresh">刷新</button>
-          <button id="log-clear" class="danger">清空</button>
-        </div>
+        <h2>任务统计 <span class="pill" id="st-count"></span></h2>
+        <button id="st-refresh" class="mini">刷新</button>
       </div>
-      <table class="tbl" id="log-tbl">
-        <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>当地</th><th>IP</th><th>模板</th><th>HTTP</th><th>延迟</th><th>返回</th></tr></thead>
+      <table class="tbl" id="st-task-tbl">
+        <thead><tr><th>开始</th><th>任务</th><th>模板</th><th>进度</th><th>成功</th><th>判失败</th><th>异常</th><th>成功率</th><th>状态</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
-      <div class="row"><button id="log-more">更多</button></div>
-      <pre id="log-detail" class="preview hidden"></pre>
+      <p class="hint" id="st-empty">还没有任务。到「发射」页发起任务后，这里按任务列出统计。</p>
+    </div>
+    <div id="task-detail" class="hidden">
+      <div class="card">
+        <div class="row between">
+          <h2 id="dt-title">任务详情</h2>
+          <div class="row">
+            <select id="dt-status" class="narrow">
+              <option value="">全部状态</option><option value="sent">成功</option><option value="failed">判失败</option><option value="error">异常</option>
+            </select>
+            <button id="dt-refresh" class="mini">刷新</button>
+            <button id="dt-stop" class="mini">停止</button>
+            <button id="dt-clear" class="mini danger">清空明细</button>
+            <button id="dt-del" class="mini danger">删除任务</button>
+            <button id="dt-close" class="mini">关闭</button>
+          </div>
+        </div>
+        <div class="kpis">
+          <div><b id="dt-ok">0</b><span>成功</span></div>
+          <div><b id="dt-fail">0</b><span>判失败</span></div>
+          <div><b id="dt-err">0</b><span>异常</span></div>
+          <div><b id="dt-rate">—</b><span>成功率</span></div>
+          <div><b id="dt-lat">0ms</b><span>平均延迟</span></div>
+          <div><b id="dt-progress">0/0</b><span>进度</span></div>
+        </div>
+        <div class="meta" id="dt-meta"></div>
+        <div class="row between">
+          <h3>曲线位置</h3>
+          <span class="hint"><i class="swatch plan"></i>计划 <i class="swatch act"></i>实际 · 竖线＝当前窗口位置</span>
+        </div>
+        <canvas id="dt-curve" height="110"></canvas>
+        <div class="grid2">
+          <div>
+            <h3>当地小时分布</h3>
+            <canvas id="dt-hour" height="110"></canvas>
+          </div>
+          <div>
+            <h3>按地区</h3>
+            <table class="tbl" id="dt-geo"><thead><tr><th>地区</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row between">
+          <h2>任务明细 <span class="pill" id="dt-log-count"></span></h2>
+          <span class="hint" id="dt-scope"></span>
+        </div>
+        <table class="tbl" id="dt-log-tbl">
+          <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>当地</th><th>IP</th><th>HTTP</th><th>延迟</th><th>返回</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="row"><button id="dt-more">更多</button></div>
+        <pre id="dt-log-detail" class="preview hidden"></pre>
+      </div>
     </div>
   </section>
 </main>

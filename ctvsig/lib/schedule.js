@@ -2,20 +2,23 @@
 /**
  * Emission scheduler.
  *
- * `planWindow` is what actually shapes a run: it lays `count` slots over
- * [base, base+span) so their density follows the viewing curve of the
- * countries in play at *their own* local clock —
+ * `planWindow` is what actually shapes a task: it lays `count` slots over
+ * [base, base+span) so their density follows a weight table —
  *
- *   - the window is cut into whole-hour buckets;
- *   - each bucket is weighted by the mixed curve value at that bucket's local
- *     hour (mixed across countries by slot share, and inside a country across
- *     its time zones by city share);
- *   - slots are allotted to buckets in proportion (cumulative rounding) and
- *     spread evenly inside their bucket.
+ *   - without `weights`, the window is cut into 24 segments and each segment is
+ *     weighted by the mixed viewing curve of the countries in play at *their
+ *     own* local clock (same behaviour as before: evening-heavy);
+ *   - with `weights` (a saved or custom curve, one value per segment), the
+ *     segment densities are taken straight from the curve — that is how a
+ *     user-drawn window-progress curve becomes slot times.
  *
- * The resulting table is non-decreasing by construction, so the dispatcher can
- * walk it with a single cursor, and `bins` reports the planned send counts per
- * local hour for the panel.
+ * Slots are allotted to segments in proportion (cumulative rounding) and
+ * spread evenly inside their segment. The resulting table is non-decreasing by
+ * construction, so the dispatcher can walk it with a single cursor. Returned:
+ *
+ *   at    Float64Array — wake times
+ *   bins  number[24]   — planned send counts by local hour (for the panel)
+ *   segs  number[K]    — planned send counts per window segment (the curve)
  *
  * `scheduleFor`/`msUntilHour` are the older absolute-clock helpers (wait for a
  * wall-clock hour); kept for previews and tests.
@@ -23,6 +26,7 @@
 const sdk = require('./sdk');
 
 const HOUR_MS = 3600 * 1000;
+const SEGMENTS = 24;
 
 /** Local hour [0..24) for a fixed-offset zone (getTimezoneOffset sign). */
 function localHourAt(offsetMin, ms) {
@@ -78,9 +82,9 @@ function countryGroup(cc, share) {
 }
 
 /**
- * Planner groups for a country list. `null` means "no pinned country" (direct
- * egress with a synthetic identity): the SDK then picks by density, so the
- * group is expanded over all countries by their own density weight.
+ * Planner groups for a country list. `null` means "no pinned country": the SDK
+ * picks by density, so the group is expanded over all countries by their own
+ * density weight.
  */
 function buildGroups(countries) {
   const list = countries && countries.length ? countries : [null];
@@ -112,44 +116,48 @@ function mixWeight(groups, ms) {
  * Weighted slot plan. Returns:
  *   at   Float64Array — non-decreasing wake times inside [base, base+span)
  *   bins number[24]   — planned send counts by local hour (for the panel)
+ *   segs number[K]    — planned send counts per window segment (K = 24)
  */
-function planWindow({ countries, count, baseMs, spanMs } = {}) {
+function planWindow({ countries, count, baseMs, spanMs, weights } = {}) {
   const n = Math.max(0, Math.floor(Number(count) || 0));
   const at = new Float64Array(n);
   const bins = Array(24).fill(0);
-  if (!n) return { at, bins };
+  const K = weights && weights.length ? Math.max(1, Math.floor(weights.length)) : SEGMENTS;
+  const segs = Array(K).fill(0);
+  if (!n) return { at, bins, segs };
   const groups = buildGroups(countries);
   const span = Math.max(0, Number(spanMs) || 0);
-  const H = Math.max(1, Math.ceil(span / HOUR_MS));
-  const width = span / H;
+  const width = span / K;
   const base = Number(baseMs) || Date.now();
-  const w = new Array(H);
-  let totalW = 0;
-  for (let k = 0; k < H; k++) {
-    w[k] = Math.max(1e-9, mixWeight(groups, base + k * width));
-    totalW += w[k];
+  const w = new Array(K);
+  if (weights && weights.length) {
+    for (let k = 0; k < K; k++) w[k] = Math.max(1e-9, Number(weights[k]) || 0);
+  } else {
+    for (let k = 0; k < K; k++) w[k] = Math.max(1e-9, mixWeight(groups, base + (k + 0.5) * width));
   }
-  // cumulative rounding: targets are monotone, so no bucket receives a
+  let totalW = 0;
+  for (const v of w) totalW += v;
+  // cumulative rounding: targets are monotone, so no segment receives a
   // negative share and the last one lands exactly on n
   let acc = 0;
   let cursor = 0;
   let i = 0;
-  for (let k = 0; k < H; k++) {
+  for (let k = 0; k < K; k++) {
     acc += w[k];
     const target = Math.round((acc / totalW) * n);
     const c = target - cursor;
     cursor = target;
     if (!c) continue;
-    const start = base + (k * span) / H;
+    segs[k] = c;
+    const start = base + (k * span) / K;
     for (let j = 0; j < c; j++) at[i++] = start + ((j + Math.random()) / c) * width;
+    const mid = start + width / 2;
     for (const g of groups) {
-      for (const z of g.zones) {
-        bins[tzHour(z.tz, start + width / 2)] += c * g.share * z.w;
-      }
+      for (const z of g.zones) bins[tzHour(z.tz, mid)] += c * g.share * z.w;
     }
   }
   for (let h = 0; h < 24; h++) bins[h] = Math.round(bins[h]);
-  return { at, bins };
+  return { at, bins, segs };
 }
 
 /** Offset (ms) from `now` until `hour:00` in `tz`, wrapping at 24h. */
@@ -222,7 +230,7 @@ function localHourOf(tz, ms = Date.now()) {
   return tzHour(tz, ms);
 }
 
-/** The window a run stretches over when the operator leaves it blank. */
+/** The window a task stretches over when the operator leaves it blank. */
 function autoSpreadHours(count, concurrency = 16) {
   const waves = (Number(count) || 0) / Math.max(1, Number(concurrency) || 16);
   return Math.max(0.05, Math.min(6, waves * 0.02 + (Number(count) || 0) / 400));
@@ -241,6 +249,6 @@ function sleep(ms, signal) {
 }
 
 module.exports = {
-  planWindow, localHourAt, localHourOf, autoSpreadHours,
+  planWindow, localHourAt, localHourOf, autoSpreadHours, SEGMENTS,
   scheduleFor, msUntilHour, preview, sleep, HOUR_MS,
 };

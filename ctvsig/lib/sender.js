@@ -10,7 +10,7 @@
 const net = require('./net');
 const template = require('./template');
 
-async function sendSignal({ tpl, identity, proxy, timeout = 25000 }) {
+async function sendSignal({ tpl, identity, timeout = 25000 }) {
   const started = Date.now();
   // one-shot handles: a stored identity may be reused, a signal may not be
   const fresh = {
@@ -21,9 +21,9 @@ async function sendSignal({ tpl, identity, proxy, timeout = 25000 }) {
   const req = template.build(tpl, fresh);
 
   const headers = { ...req.headers };
-  // the chain head must be this signal's own IP: if a proxy appends to it, or a
-  // stale literal is left in the template, the platform reads the wrong device.
-  // So the template's slot is a placeholder position, not a source of truth.
+  // the chain head must be this signal's own IP: if a stale literal is left in
+  // the template, the platform reads the wrong device. So the template's slot
+  // is a placeholder position, not a source of truth.
   const xffKey = Object.keys(headers).find((k) => k.toLowerCase() === 'x-forwarded-for');
   if (identity.ip) {
     if (xffKey) headers[xffKey] = identity.ip;
@@ -37,7 +37,6 @@ async function sendSignal({ tpl, identity, proxy, timeout = 25000 }) {
       method: req.method,
       headers,
       body: req.body,
-      proxy: proxy ? net.parseProxy(proxy) : null,
       timeout,
       follow: false,
     });
