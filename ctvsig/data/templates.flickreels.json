@@ -273,5 +273,98 @@
     "notes": "Facebook 渠道的 9hSQ 实拍复刻：pid/c/deep_link_value 走 Facebook 链路（linkpro-fb · 2267338），比 TikTok CTV 版多 af_xplatform_vt_lookback=72h。实拍 af_sub1=signalhub-gcd-fb-20261117-01-prep04、af_ip=172.105.24.30 为固定批标签，本模板按库内惯例改绑 {{sub1}}/{{ip}} 每条新生成（要复现固定值把该槽改回字面即可）；af_ua/af_source_platform 同样绑定身份字段，声明与连接一致。实拍无 clickid，本模板亦不带。200 + 正文精确 OK 判定。",
     "createdAt": "2026-12-02T00:00:00.000Z",
     "updatedAt": "2026-12-02T00:00:00.000Z"
+  },
+  {
+    "id": "flickreels-ctv-yt",
+    "name": "FlickReels · CTV 曝光（YouTube）",
+    "enabled": true,
+    "kind": "ctv",
+    "method": "GET",
+    "url": "https://impressions.onelink.me/9hSQ",
+    "query": [
+      [
+        "af_xp",
+        "social"
+      ],
+      [
+        "pid",
+        "Social_youtube_linkpro_10448"
+      ],
+      [
+        "c",
+        "linkpro-yt{zshi_2268959}"
+      ],
+      [
+        "deep_link_value",
+        "home_2268959_0_0_"
+      ],
+      [
+        "af_dp",
+        "playletszyhw://"
+      ],
+      [
+        "af_sub1",
+        "{{sub1}}"
+      ],
+      [
+        "af_viewthrough_lookback",
+        "24h"
+      ],
+      [
+        "af_ip",
+        "{{ip}}"
+      ],
+      [
+        "af_ua",
+        "{{ua}}"
+      ],
+      [
+        "af_xplatform",
+        "true"
+      ],
+      [
+        "af_xplatform_vt_lookback",
+        "72h"
+      ],
+      [
+        "af_source_platform",
+        "{{platform}}"
+      ],
+      [
+        "af_source_device_category",
+        "tv"
+      ]
+    ],
+    "headers": [
+      [
+        "User-Agent",
+        "{{ua}}"
+      ],
+      [
+        "Accept",
+        "*/*"
+      ],
+      [
+        "Host",
+        "impressions.onelink.me"
+      ],
+      [
+        "Accept-Encoding",
+        "identity"
+      ],
+      [
+        "X-Forwarded-For",
+        "{{ip}}"
+      ]
+    ],
+    "bodyType": "none",
+    "body": "",
+    "successStatus": 200,
+    "successBody": "OK",
+    "successJson": {},
+    "successJsonMode": "any",
+    "notes": "YouTube 渠道的 9hSQ 实拍复刻：pid/c/deep_link_value 走 YouTube 链路（linkpro-yt · 2268959），跨平台曝光字段与 Facebook CTV 版同形（af_xplatform=true + af_xplatform_vt_lookback=72h + af_source_platform/af_source_device_category）。实拍 af_sub1=signalhub-gcd-yt-20261117-01、af_ip=172.105.24.30 为固定批标签，本模板按库内惯例改绑 {{sub1}}/{{ip}} 每条新生成（要复现固定值把该槽改回字面即可）；af_ua/af_source_platform 同样绑定身份字段，声明与连接一致。实拍无 clickid，本模板亦不带。200 + 正文精确 OK 判定。",
+    "createdAt": "2026-12-02T00:00:00.000Z",
+    "updatedAt": "2026-12-02T00:00:00.000Z"
   }
 ]
