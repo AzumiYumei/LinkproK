@@ -55,6 +55,7 @@ const api = (base, p, method = 'GET', body) =>
   cfg.CONFIG.identitiesFile = path.join(tmp, 'identities.json');
   cfg.CONFIG.templatesFile = path.join(tmp, 'templates.json');
   cfg.CONFIG.ledgerFile = path.join(tmp, 'ledger.jsonl');
+  cfg.CONFIG.runsFile = path.join(tmp, 'runs.json');
   cfg.CONFIG.port = 0;
   cfg.CONFIG.geoEcho = `http://127.0.0.1:${exitPort}/geo/{ip}`;
 

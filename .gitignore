@@ -17,3 +17,7 @@ _probe/*.png
 _probe2/*.apk
 _probe2/*.png
 _probe2/lc*.txt
+
+# Local deployment tools, host profiles, release bundles, and verification records
+/deploy/
+/AGENTS.md

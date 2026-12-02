@@ -30,8 +30,10 @@ const toast = (msg, bad) => {
   t._x = setTimeout(() => (t.className = ''), 2600);
 };
 
+const appUrl = (path) => new URL(path.replace(/^\//, ''), document.baseURI).href;
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(appUrl(path), {
     headers: { 'content-type': 'application/json' },
     ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
@@ -583,7 +585,7 @@ $('#log-clear').addEventListener('click', async () => {
 
 /* ---------------- SSE ---------------- */
 
-const es = new EventSource('/api/events');
+const es = new EventSource(appUrl('/api/events'));
 es.onmessage = (ev) => {
   const e = JSON.parse(ev.data);
   if (e.type === 'start' || e.type === 'progress') {
