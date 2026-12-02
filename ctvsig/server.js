@@ -84,6 +84,10 @@ function broadcast(event) {
   const frame = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of clients) {
     try {
+      // a stalled viewer must never back up the send loop: progress events are
+      // full snapshots and slot events are cosmetic, so a slow client skips
+      // frames instead of queueing megabytes inside the service
+      if (res.writableLength > 1 << 20) continue;
       res.write(frame);
     } catch {
       clients.delete(res);

@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { StringDecoder } = require('string_decoder');
 
 function ensureDir(file) {
   const dir = path.dirname(file);
@@ -45,6 +46,38 @@ function trimLog(file, maxRows) {
 }
 
 const nowIso = () => new Date().toISOString();
+
+/**
+ * Feed every line of `file` to `onLine` without ever holding the whole file in
+ * memory. Needed for large ledgers: reading a gigabyte-plus append log back as
+ * one string is exactly the kind of spike the service memory cap cannot take.
+ */
+function streamLines(file, onLine) {
+  if (!fs.existsSync(file)) return;
+  const dec = new StringDecoder('utf8');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    let carry = '';
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (!n) break;
+      const text = carry + dec.write(buf.subarray(0, n));
+      let start = 0;
+      for (;;) {
+        const idx = text.indexOf('\n', start);
+        if (idx < 0) break;
+        const line = text.slice(start, idx);
+        if (line) onLine(line);
+        start = idx + 1;
+      }
+      carry = text.slice(start);
+    }
+    if (carry) onLine(carry);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 /**
  * Append stream for hot logs. `fs.appendFileSync` opens and closes the file on
@@ -160,5 +193,5 @@ function copyTail(src, dest, keep) {
 
 module.exports = {
   ensureDir, readJson, writeJson, appendLine, releaseAppender, trimLog, readLines, nowIso,
-  countLines, copyTail,
+  countLines, copyTail, streamLines,
 };

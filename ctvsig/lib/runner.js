@@ -3,16 +3,27 @@
  * Run director: turns a run definition into a paced signal stream.
  *
  * A run has a template, a slot count, and a policy (which countries, which
- * proxies, pace). Slots are prepared up front — each gets its own identity (or a
- * caller-supplied one) and its own local-hour instant — then dispatched on a
- * live clock so the stream follows the curve instead of a metronome.
+ * proxies, pace). Slots live in flat typed arrays — one timestamp, country
+ * index, state byte and retry counter per slot — so a multi-million-slot run
+ * costs ~12 bytes per slot instead of a heap object per slot and stays inside
+ * the service memory cap. The timestamp table is built in non-decreasing order
+ * (stratified sampling over the spread window), so the dispatcher walks it
+ * with a single cursor and never rescans millions of slots. Each signal mints
+ * its identity at send time and lets it go when the exchange ends, so memory
+ * and disk stay flat no matter how many slots a run holds.
  *
  * Failure of one slot never stops the run: bad proxies are parked by the pool
- * and the slot is retried on another egress, up to `retries`.
+ * and the slot is retried on another egress, up to `retries`. Retries sit in a
+ * small side list keyed by their next attempt time, which keeps the main
+ * table sorted.
  */
 const { sendSignal } = require('./sender');
 const { Governor, STATE } = require('./proxy');
-const schedule = require('./schedule');
+
+const PENDING = 0;
+const RUNNING = 1;
+const RETRY = 2;
+const DONE = 3;
 
 class Run {
   constructor({ def, template, identities, proxies, ledger, onEvent }) {
@@ -27,7 +38,15 @@ class Run {
     this.abort = new AbortController();
     this.startedAt = new Date().toISOString();
     this.endedAt = null;
-    this.slots = [];
+    // slot table: parallel typed arrays, built by prepare()
+    this._at = null;
+    this._geoIdx = null;
+    this._state = null;
+    this._retries = null;
+    this._countries = [];
+    this._count = 0;
+    this._maxRetries = 1;
+    this._retryList = [];
     this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0 };
     this.state = 'pending';
     this._sleeping = [];
@@ -40,31 +59,50 @@ class Run {
    * no matter how many slots a run holds. */
   prepare() {
     const { count, geoMode, spread, delayMs, retries } = this.def;
-    const cc = !geoMode || geoMode === 'all' ? null : geoMode;
+    const cc = !geoMode || geoMode === 'all' ? null : String(geoMode).toUpperCase();
     const reachable = [...new Set(this.proxies.usable(cc).map((p) => p.geo).filter(Boolean))];
     const countries = cc ? [cc] : reachable.length ? reachable : [null];
-    const now = new Date();
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    const base = Date.now();
     // shape the window from both size and pace: a batch that can drain in one
     // concurrency wave gets a short window, a big one stretches across the hour
-    const waves = count / Math.max(1, this.def.concurrency || 16);
-    const spreadHours = this.def.spreadHours || Math.max(0.05, Math.min(6, waves * 0.02 + count / 400));
-    for (let i = 0; i < count; i++) {
-      const geo = countries[i % countries.length];
-      const s = { index: i, geo, identity: null, at: now.getTime(), retries: 0, maxRetries: retries ?? 1 };
-      if (spread) {
-        // shape from the reserved country so the hour lands right; the actual
-        // identity is minted later against whatever proxy serves this slot
-        const plan = schedule.scheduleFor(geo, { windowHours: spreadHours, now });
-        s.at = now.getTime() + plan.delayMs;
-        s.localHour = plan.hour;
-      } else if (delayMs) {
-        // human jitter inside the requested gap
-        s.at = now.getTime() + i * delayMs * (0.6 + Math.random() * 0.8);
+    const waves = n / Math.max(1, this.def.concurrency || 16);
+    const spreadHours = Math.max(0, Number(this.def.spreadHours) || Math.max(0.05, Math.min(6, waves * 0.02 + n / 400)));
+    this._countries = countries;
+    this._count = n;
+    this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
+    this._retryList = [];
+    const at = new Float64Array(n);
+    const geoIdx = new Uint16Array(n);
+    const state = new Uint8Array(n);
+    const tries = new Uint8Array(n);
+    if (spread) {
+      // stratified over the window: each slot samples its own sub-interval, so
+      // the table comes out non-decreasing with a jitter of one stratum width
+      // (a few ms at million-slot scale) and the cursor never looks back
+      const span = Math.max(0, spreadHours * 3600 * 1000 - 1500);
+      for (let i = 0; i < n; i++) {
+        at[i] = base + 1500 + ((i + Math.random()) / n) * span;
+        geoIdx[i] = i % countries.length;
       }
-      this.slots.push(s);
+    } else if (Number(delayMs) > 0) {
+      // human jitter inside the requested gap; ±40% of one gap keeps rows in
+      // order (step stays positive) while the spacing still reads as a gap
+      const step = Number(delayMs);
+      for (let i = 0; i < n; i++) {
+        at[i] = base + (i + (Math.random() * 0.8 - 0.4)) * step;
+        geoIdx[i] = i % countries.length;
+      }
+    } else {
+      at.fill(base);
+      for (let i = 0; i < n; i++) geoIdx[i] = i % countries.length;
     }
-    this.stats.total = count;
-    this._pending = this.slots.length;
+    this._at = at;
+    this._geoIdx = geoIdx;
+    this._state = state;
+    this._retries = tries;
+    this.stats.total = n;
+    this._pending = n;
     return this;
   }
 
@@ -108,20 +146,21 @@ class Run {
     });
   }
 
-  async _fire(slot) {
-    const proxy = this.proxies.pick(this.governor, slot.geo);
+  async _fire(i) {
+    const geo = this._countries[this._geoIdx[i]];
+    const proxy = this.proxies.pick(this.governor, geo);
     // an empty pool means "send direct"; af_ip is still declared from a
     // synthetic identity for the slot's country
     const proxyKey = proxy ? proxy.key : null;
     // mint here, not in prepare(): the identity must match whatever exit this
     // slot actually got. A pinned proxy keeps its real IP and its own country.
+    // It is not stored on the slot — the signal carries it, then it goes.
     const identity = this.identities.mint({
-      geo: proxy && proxy.geo ? proxy.geo : slot.geo,
+      geo: proxy && proxy.geo ? proxy.geo : geo,
       ipProxy: proxy && proxy.ip ? proxy.ip : undefined,
       kind: this.tpl.kind || 'ctv',
     });
-    slot.identity = identity;
-    if (proxy && proxy.geo && slot.geo && proxy.geo !== slot.geo) {
+    if (proxy && proxy.geo && geo && proxy.geo !== geo) {
       // the identity was minted for the proxy's country; the slot asked for
       // another. Noted for the panel, the pair itself stays aligned.
       proxy.proxyMismatch = true;
@@ -168,7 +207,7 @@ class Run {
 
     this.stats[out.ok ? 'sent' : out.status === 'failed' ? 'failed' : 'error']++;
     this._event('slot', {
-      slot: slot.index,
+      slot: i,
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
@@ -178,13 +217,12 @@ class Run {
       row,
     });
 
-    if (!out.ok && slot.retries < slot.maxRetries) {
-      slot.retries++;
-      slot.at = Date.now() + 400;
-      return false;
+    if (!out.ok && this._retries[i] < this._maxRetries) {
+      this._retries[i]++;
+      this._at[i] = Date.now() + 400;
+      return 'retry';
     }
-    slot.done = true;
-    return true;
+    return 'done';
   }
 
   /** Main loop: one dispatcher, parked on a timer until the next slot matures. */
@@ -193,67 +231,75 @@ class Run {
     this._event('start', { total: this.stats.total });
     const limit = Math.max(1, Math.min(this.def.concurrency || 16, 400));
     const active = new Set();
-    // slots are launched in order, so a cursor beats rescanning from zero on
-    // every tick: 50M slots would otherwise cost 50M visits per 120ms
+    const at = this._at;
+    const st = this._state;
+    const n = this._count;
+    const retryList = this._retryList;
+    // the table is non-decreasing, so one cursor drives dispatch: every slot
+    // at or before `cursor` is out of the main path (running, done or parked
+    // in the retry list), everything after it is still pending in order
     let cursor = 0;
 
-    const nearestAt = () => {
-      let best = Infinity;
-      for (let i = cursor; i < this.slots.length; i++) {
-        const s = this.slots[i];
-        if (s.done || s.skipped || s.running) continue;
-        if (s.at < best) best = s.at;
-        // slots are mostly monotonic; a sorted scan can stop at the first hit,
-        // but jitter defeats that, so check one more page and then stop
-        if (best <= Date.now() + 400) break;
-      }
-      return best;
+    const launch = (i, fromRetry) => {
+      active.add(i);
+      this._fire(i)
+        .then((outcome) => {
+          if (outcome === 'retry') {
+            st[i] = RETRY;
+            if (!fromRetry) retryList.push(i);
+          } else {
+            st[i] = DONE;
+            this.stats.done++;
+            this._pending--;
+          }
+        })
+        .catch(() => {
+          st[i] = DONE;
+          this.stats.done++;
+          this.stats.error++;
+          this._pending--;
+        })
+        .finally(() => {
+          active.delete(i);
+          this._event('progress', { stats: { ...this.stats } });
+        });
     };
 
     const loop = async () => {
       for (;;) {
         if (this.abort.signal.aborted) return;
         const now = Date.now();
-        for (let i = cursor; i < this.slots.length; i++) {
-          const slot = this.slots[i];
-          if (slot.done || slot.skipped || slot.running) continue;
-          if (slot.at > now) {
-            // a later slot may still be ripe (jitter), so only skip ahead
-            // once the whole tail is known to be in the future
-            if (active.size === 0 && i === cursor) break;
-            continue;
-          }
+        // parked slots first — they are few and their time has usually passed
+        for (let k = 0; k < retryList.length; k++) {
+          const i = retryList[k];
+          if (st[i] !== RETRY || at[i] > now) continue;
           if (active.size >= limit) break;
-          slot.running = true;
-          active.add(slot);
-          this._fire(slot)
-            .then((finished) => {
-              if (!finished) return; // retry scheduled: slot stays pending
-              this.stats.done++;
-              this._pending--;
-            })
-            .catch(() => {
-              slot.done = true;
-              this.stats.done++;
-              this.stats.error++;
-              this._pending--;
-            })
-            .finally(() => {
-              active.delete(slot);
-              slot.running = false;
-              this._event('progress', { stats: { ...this.stats } });
-            });
+          st[i] = RUNNING;
+          launch(i, true);
         }
-        // advance past the leading run of finished slots
-        while (cursor < this.slots.length && (this.slots[cursor].done || this.slots[cursor].skipped)) cursor++;
+        // then the ordered table; the first future slot ends the pass
+        while (cursor < n && active.size < limit && at[cursor] <= now) {
+          if (st[cursor] === PENDING) {
+            st[cursor] = RUNNING;
+            launch(cursor, false);
+          }
+          cursor++;
+        }
+        // drop finished retries so the parked list stays small
+        let w = 0;
+        for (let k = 0; k < retryList.length; k++) {
+          const i = retryList[k];
+          if (st[i] !== DONE) retryList[w++] = i;
+        }
+        retryList.length = w;
         if (!this._pending && active.size === 0) return;
-        // poll: cheap enough at a few hundred ms and immune to a lost wakeup
-        const next = nearestAt();
+        let next = cursor < n ? at[cursor] : Infinity;
+        for (const i of retryList) if (at[i] < next) next = at[i];
         const gap = next === Infinity ? 400 : next - Date.now();
         if (gap > 3000) {
           this._event('idle', { nextAt: new Date(next).toISOString(), pending: this._pending });
         }
-        const cap = active.size >= limit ? 250 : 800;
+        const cap = active.size >= limit ? 250 : active.size ? 800 : 15000;
         await this._wait(Math.min(Math.max(120, gap), cap));
       }
     };
@@ -262,7 +308,20 @@ class Run {
     this.state = this.abort.signal.aborted ? 'stopped' : 'finished';
     this.endedAt = new Date().toISOString();
     this._event('end', { stats: { ...this.stats }, state: this.state });
+    // a finished run releases its (multi-megabyte) slot table; a stopped one
+    // may still have signals in flight, so it keeps the table until settled
+    if (!this.abort.signal.aborted) this._releaseSlots();
     return this.snapshot();
+  }
+
+  _releaseSlots() {
+    this._at = null;
+    this._geoIdx = null;
+    this._state = null;
+    this._retries = null;
+    this._countries = [];
+    this._retryList = [];
+    this._count = 0;
   }
 }
 

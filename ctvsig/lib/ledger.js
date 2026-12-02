@@ -102,16 +102,6 @@ class Ledger {
     return { total: rows.length, rows: rows.slice(offset, offset + limit) };
   }
 
-  _all() {
-    return store.readLines(this.file).map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return null;
-      }
-    }).filter(Boolean);
-  }
-
   /** Totals are kept as running counters so a refresh never rescans the file. */
   _blank() {
     return {
@@ -143,16 +133,30 @@ class Ledger {
     }
   }
 
-  /** Rebuild counters from the file — once at boot, and after each trim. */
+  /**
+   * Rebuild counters from the file — once at boot, and after each trim.
+   * Streamed line by line: after a long run the file approaches a gigabyte,
+   * and reading it back as one string (plus a 500k-entry parsed array) would
+   * spike the service straight past its memory cap. Only the newest `RING`
+   * rows are kept for the panel.
+   */
   _seed() {
     this._stale = false;
     const s = this._blank();
-    for (const r of this._all()) {
+    let keep = [];
+    store.streamLines(this.file, (line) => {
+      let r;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!r || typeof r !== 'object') return;
       this._tally(s, r);
-      s.recent.push(r);
-    }
-    if (s.recent.length > RING) s.recent = s.recent.slice(-RING);
-    s.recent.reverse();
+      keep.push(r);
+      if (keep.length > RING * 2) keep.splice(0, keep.length - RING);
+    });
+    s.recent = keep.slice(-RING).reverse();
     this.agg = s;
   }
 
@@ -169,7 +173,16 @@ class Ledger {
   }
 
   clear() {
-    store.writeJson(`${this.file}.bak.json`, this._all().slice(-5000));
+    const tail = [];
+    store.streamLines(this.file, (line) => {
+      try {
+        tail.push(JSON.parse(line));
+      } catch {
+        /* skip unreadable line */
+      }
+      if (tail.length > 10000) tail.splice(0, tail.length - 5000);
+    });
+    store.writeJson(`${this.file}.bak.json`, tail.slice(-5000));
     fs.writeFileSync(this.file, '');
     this._lines = 0;
     this.agg = this._blank();
