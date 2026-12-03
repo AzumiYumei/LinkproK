@@ -1,33 +1,64 @@
 'use strict';
 /**
- * Saved emission curves — the shape of a task's send window.
+ * Saved emission curves — clock curves over a civil day.
  *
- * A curve is 24 density values over the run window (0→100%), drawn and saved
- * in the panel. A task snapshots the curve it was created with, so editing or
- * deleting a curve never changes a past or running task.
+ * A curve is SignalHub's node model: `[hour, weight, bend]` control points
+ * over hours 0..24 with a cubic-Bezier vertical, plus an IANA timezone the
+ * shape is anchored to (that is the zone whose clock the curve is read
+ * against when the task runs). `lib/curve.js` holds the math.
+ *
+ * Legacy rows written before the civil-clock model carry 24 flat
+ * "window-progress" values with no nodes/tz; `normalize()` folds them into
+ * the node form (the numbers stay the same density shape) so the library
+ * keeps working across the upgrade. A task still snapshots the curve it was
+ * created with, so later edits here never change a past task.
  */
 const store = require('./store');
 const { CONFIG } = require('./config');
+const { normalizeNodes, migrateFlatPoints, hourlyShares, HOURS } = require('./curve');
 
-const SEGMENTS = 24;
+const MINUTES = 24 * 60;
 
 const id = () => `cur_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36).slice(-4)}`;
 
-/** Clamp to 24 segments of 0..1, rounding for a stable saved form. */
-function normalizePoints(points) {
-  const out = [];
-  for (let i = 0; i < SEGMENTS; i++) {
-    const v = Number(Array.isArray(points) ? points[i] : 0);
-    out.push(Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
+/**
+ * Fold a stored row into the canonical shape:
+ *   { id, name, tz, nodes: [[hour,weight,bend],...], updatedAt, createdAt }
+ * Flat legacy points (24 numbers) migrate into nodes. A row with neither
+ * valid field returns null so a corrupt entry is skipped rather than thrown.
+ */
+function normalize(row) {
+  if (!row || typeof row !== 'object') return null;
+  let nodes;
+  if (Array.isArray(row.nodes) && row.nodes.length >= 2) {
+    try {
+      nodes = normalizeNodes(row.nodes);
+    } catch {
+      return null;
+    }
+  } else if (Array.isArray(row.points) && row.points.some((v) => Number(v) > 0)) {
+    nodes = migrateFlatPoints(row.points);
+  } else {
+    return null;
   }
-  return out.map((v) => +v.toFixed(4));
+  if (!nodes.some(([, w]) => w > 0)) return null;
+  return {
+    id: String(row.id || id()),
+    name: String(row.name || '未命名曲线').slice(0, 60),
+    tz: typeof row.tz === 'string' && row.tz ? row.tz : null,
+    nodes,
+    updatedAt: row.updatedAt || store.nowIso(),
+    createdAt: row.createdAt || row.updatedAt || store.nowIso(),
+  };
 }
 
 class CurveStore {
   constructor(file = CONFIG.curvesFile) {
     this.file = file;
-    this.rows = store.readJson(file, []);
-    if (!Array.isArray(this.rows)) this.rows = [];
+    const raw = store.readJson(file, []);
+    this.rows = (Array.isArray(raw) ? raw : []).map(normalize).filter(Boolean);
+    // rewrite once when legacy rows were folded, so the file is canonical
+    if (this.rows.length && raw.some((r) => r && !('nodes' in r))) this._save();
   }
 
   _save() {
@@ -35,34 +66,32 @@ class CurveStore {
   }
 
   list() {
-    return this.rows.map((r) => ({ ...r, points: [...r.points] }));
+    return this.rows.map((r) => ({ ...r, nodes: r.nodes.map((n) => [...n]) }));
   }
 
   get(cid) {
     const row = this.rows.find((r) => r.id === cid);
-    return row ? { ...row, points: [...row.points] } : null;
+    return row ? { ...row, nodes: row.nodes.map((n) => [...n]) } : null;
   }
 
-  save({ id: cid, name, points }) {
-    const pts = normalizePoints(points);
-    if (!pts.some((v) => v > 0)) throw new Error('曲线不能全为零：至少一段要有密度');
-    const row = {
-      id: cid || id(),
-      name: String(name || '未命名曲线').slice(0, 60),
-      points: pts,
-      updatedAt: store.nowIso(),
-      createdAt: null,
-    };
-    const i = this.rows.findIndex((r) => r.id === row.id);
+  /**
+   * Save or overwrite. `nodes` may also be the legacy flat `points` array;
+   * `tz` may be null (interpreted at each country's own clock by the tasks
+   * that use it). Throws on a structurally invalid curve or an all-zero one.
+   */
+  save({ id: cid, name, tz, nodes, points }) {
+    const folded = normalize({ id: cid, name, tz, nodes: nodes || points });
+    if (!folded) throw new Error('曲线不能全为零：至少一段要有密度');
+    if (tz !== undefined && tz !== null && tz !== '' && typeof tz === 'string') folded.tz = tz;
+    const i = this.rows.findIndex((r) => r.id === folded.id);
     if (i >= 0) {
-      row.createdAt = this.rows[i].createdAt || row.updatedAt;
-      this.rows[i] = row;
+      folded.createdAt = this.rows[i].createdAt || folded.createdAt;
+      this.rows[i] = folded;
     } else {
-      row.createdAt = row.updatedAt;
-      this.rows.push(row);
+      this.rows.push(folded);
     }
     this._save();
-    return { ...row, points: [...row.points] };
+    return { ...folded, nodes: folded.nodes.map((n) => [...n]) };
   }
 
   remove(cid) {
@@ -73,4 +102,9 @@ class CurveStore {
   }
 }
 
-module.exports = { CurveStore, SEGMENTS, normalizePoints };
+/** Panel helper: per-hour share table for a curve (from lib/curve.js). */
+function sharesOf(row) {
+  return row && row.nodes ? hourlyShares(row.nodes) : Array(24).fill(0);
+}
+
+module.exports = { CurveStore, normalize, sharesOf, HOURS, MINUTES };

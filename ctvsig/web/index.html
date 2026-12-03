@@ -32,11 +32,19 @@
         <div id="run-fill" class="fill-box"></div>
         <div class="row">
           <label>地区<select id="run-geo"></select></label>
-          <label>数量<input id="run-count" type="number" min="1" max="200000" value="200"></label>
+          <label>数量<input id="run-count" type="number" min="1" max="200000" value="240"></label>
         </div>
         <div class="row">
           <label>并发<input id="run-conc" type="number" min="1" max="400" value="24"></label>
           <label>失败重试<input id="run-retry" type="number" min="0" max="5" value="1"></label>
+        </div>
+        <div class="row">
+          <label>铺开天数<input id="run-days" type="number" min="0" max="30" step="1" value="1" title="按地区当地民用日铺开：从创建时刻起算的整整 N 天，N=0 表示尽快发（不铺开）"></label>
+          <label>噪声（±%）<input id="run-noise" type="number" min="0" max="100" step="5" value="0" title="0 = 不打散；按比例把≤60秒的时间戳微调，受相邻间隔约束，顺序与总量不变"></label>
+        </div>
+        <div class="row">
+          <label>发射曲线<select id="run-curve"></select></label>
+          <label>明细上限（行）<input id="run-rows" type="number" min="0" max="200000" step="1000" value="5000" title="本任务最多写入多少条明细到磁盘；0 = 不写盘。到上限后继续计数，仅保留会话明细"></label>
         </div>
         <div class="row">
           <label>记录明细<select id="run-record">
@@ -44,17 +52,12 @@
             <option value="fail">仅记录失败信号</option>
             <option value="none">不记录（只统计）</option>
           </select></label>
-          <label>窗口（小时）<input id="run-window" type="number" min="0" max="168" step="0.05" value="2" title="0 = 尽快发，不按窗口铺开"></label>
-        </div>
-        <div class="row">
-          <label>发射曲线<select id="run-curve"></select></label>
-          <label class="w130">噪声（±%）<input id="run-noise" type="number" min="0" max="100" step="5" value="0" title="0 = 不打散；计划在每个分段密度上叠加 ±该比例的随机扰动，同一条曲线每次任务不重样"></label>
         </div>
         <div class="curve-box">
-          <canvas id="run-curve-canvas" height="84"></canvas>
+          <canvas id="run-curve-canvas" height="110"></canvas>
           <p class="hint" id="run-curve-note"></p>
         </div>
-        <p class="hint" id="run-hint">任务按曲线在窗口内铺开信号，多条任务可同时进行；窗口填 0 表示尽快发。内置的美国策略曲线来自 BLS ATUS 分时观看数据；噪声给计划加入逐段随机扰动，避免同曲线任务轨迹完全一致。</p>
+        <p class="hint" id="run-hint">任务按所选曲线在地区当地时钟上铺开信号：曲线横轴是当地 0–24 点，创建时快照冻结，之后改曲线不影响已建任务。铺开天数从创建时刻起算；填 0 表示尽快发。多条任务可同时进行。</p>
         <div class="row">
           <button id="run-start" class="primary">开始任务</button>
         </div>
@@ -82,16 +85,30 @@
       <div class="card">
         <div class="row between">
           <h2>曲线编辑</h2>
-          <span class="hint">横轴＝任务窗口 0→100%（24 段），纵轴＝相对密度；按住拖动即可画。</span>
+          <span class="hint" id="curve-axis-hint">横轴＝当地 0–24 点，纵轴＝相对密度</span>
         </div>
-        <canvas id="curve-canvas" height="200"></canvas>
+        <div class="curve-editor">
+          <canvas id="curve-canvas" height="230"></canvas>
+          <div class="curve-points" id="curve-points"></div>
+        </div>
+        <p class="hint" id="curve-hint">拖动节点调整；双击空白处添加节点；在中间节点上右键删除；首尾节点保留。选中节点可精确调整权重与下一段弧度。</p>
+        <div class="row curve-fields">
+          <label>节点
+            <select id="curve-node"></select>
+          </label>
+          <label>相对权重
+            <input id="curve-weight" type="number" min="0" max="1" step="0.05">
+          </label>
+          <label>下一段弧度
+            <input id="curve-bend" type="range" min="0" max="1" step="0.01">
+          </label>
+          <label>锚定时区
+            <select id="curve-tz"></select>
+          </label>
+        </div>
         <div class="row">
-          <button class="mini" data-preset="flat">均匀</button>
-          <button class="mini" data-preset="front">前段集中</button>
-          <button class="mini" data-preset="back">后段集中</button>
-          <button class="mini" data-preset="twin">双峰</button>
-          <button class="mini" data-preset="rampup">递增</button>
-          <button class="mini" data-preset="zero">清零</button>
+          <button class="mini danger" id="curve-delnode">删除选中节点</button>
+          <span class="hint" style="margin:0">首尾节点保留；幅度 0.5 为自然过渡，越大越陡。</span>
         </div>
         <label>曲线名<input id="curve-name" placeholder="如 晚间双峰"></label>
         <div class="row">
@@ -101,11 +118,16 @@
           <button id="curve-use">用此曲线建任务</button>
         </div>
         <p class="msg" id="curve-msg"></p>
-        <p class="hint">任务创建时快照所用曲线；之后改曲线、删曲线都不影响已建任务。</p>
+        <p class="hint">任务创建时快照所用曲线（含时区）；之后改曲线、删曲线都不影响已建任务。</p>
+        <details id="curve-shares-wrap">
+          <summary>查看各时段发送比例</summary>
+          <div class="quota-grid" id="curve-shares"></div>
+          <p class="hint">按锚定时区显示整天分布的大致占比（该时段占全天信号的百分比）。</p>
+        </details>
       </div>
       <div class="card">
         <div class="row between">
-          <h2>内置策略曲线 <span class="pill">美国</span></h2>
+          <h2>内置策略曲线 <span class="pill">SignalHub 调研</span></h2>
         </div>
         <p class="hint" id="preset-src"></p>
         <table class="tbl" id="preset-tbl">
@@ -120,7 +142,7 @@
         <button id="curve-refresh" class="mini">刷新</button>
       </div>
       <table class="tbl" id="curve-tbl">
-        <thead><tr><th>名称</th><th>形状</th><th>更新</th><th></th></tr></thead>
+        <thead><tr><th>名称</th><th>时区</th><th>形状</th><th>更新</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -225,15 +247,12 @@
         </div>
         <div class="meta" id="dt-meta"></div>
         <div class="row between">
-          <h3>曲线位置</h3>
-          <span class="hint"><i class="swatch plan"></i>计划 <i class="swatch act"></i>实际 · 竖线＝当前窗口位置</span>
+          <h3>计划 vs 实际（按当地小时）</h3>
+          <span class="hint"><i class="swatch plan"></i>计划 <i class="swatch act"></i>实际 · 横轴＝涉入地区的当地 0–23 时</span>
         </div>
-        <canvas id="dt-curve" height="110"></canvas>
+        <canvas id="dt-curve" height="130"></canvas>
+        <div class="meta" id="dt-plan-meta"></div>
         <div class="grid2">
-          <div>
-            <h3>当地小时分布</h3>
-            <canvas id="dt-hour" height="110"></canvas>
-          </div>
           <div>
             <h3>按地区</h3>
             <table class="tbl" id="dt-geo"><thead><tr><th>地区</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>

@@ -47,14 +47,20 @@ const api = (base, p, method = 'GET', body) =>
     step.push([cond ? 'PASS' : 'FAIL', name, cond ? '' : detail]);
   };
 
-  // 1 curve library: save + edit in place
-  const curve = await api(base, '/api/curves', 'POST', { name: 'e2e 晚间', points: Array.from({ length: 24 }, (_, i) => (i < 6 ? 1 : 0.05)) });
-  ok('保存曲线', curve.code === 200 && curve.data.row?.id && curve.data.row.points[0] === 1, JSON.stringify(curve.data));
+  // 1 curve library: save + edit in place (node model with timezone)
+  const curve = await api(base, '/api/curves', 'POST', {
+    name: 'e2e 晚间',
+    tz: 'America/New_York',
+    nodes: [[0, 0.05, 0.5], [6, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
+  });
+  ok('保存曲线', curve.code === 200 && curve.data.row?.id && curve.data.row.tz === 'America/New_York' && curve.data.row.nodes.length === 5, JSON.stringify(curve.data).slice(0, 200));
   const cid = curve.data.row?.id;
   const curvesList = await api(base, '/api/curves');
   ok('曲线库读回', curvesList.data.rows.length === 1 && curvesList.data.rows[0].name === 'e2e 晚间', JSON.stringify(curvesList.data).slice(0, 120));
-  const curveEdit = await api(base, '/api/curves', 'POST', { id: cid, name: 'e2e 改名', points: Array(24).fill(0.2) });
-  ok('曲线同 id 覆盖', curveEdit.data.row?.id === cid && curvesList.data.rows.length === 1, JSON.stringify(curveEdit.data).slice(0, 160));
+  const curveEdit = await api(base, '/api/curves', 'POST', {
+    id: cid, name: 'e2e 改名', tz: null, nodes: [[0, 0.2, 0.5], [12, 0.6, 0.5], [24, 0.2, 0.5]],
+  });
+  ok('曲线同 id 覆盖', curveEdit.data.row?.id === cid && curvesList.data.rows.length === 1 && curveEdit.data.row.tz === null, JSON.stringify(curveEdit.data).slice(0, 160));
 
   // 2 template with bindings
   const tpl = await api(base, '/api/templates', 'POST', {
@@ -74,13 +80,16 @@ const api = (base, p, method = 'GET', body) =>
   // 4 two tasks at once: a fast volumetric one and a spread one, both running
   // concurrently; the fast one must finish while the spread one is still alive
   const fast = await api(base, '/api/runs', 'POST', {
-    name: '快速任务', templateId: tid, geoMode: 'all', count: 20, concurrency: 8, retries: 1, windowHours: 0,
+    name: '快速任务', templateId: tid, geoMode: 'all', count: 20, concurrency: 8, retries: 1, days: 0,
   });
   ok('启动任务 A（不铺开）', fast.code === 200 && fast.data.run?.stats.total === 20, JSON.stringify(fast.data));
   const fastId = fast.data.run?.id;
   const slow = await api(base, '/api/runs', 'POST', {
-    name: '铺开任务', templateId: tid, geoMode: 'DE', count: 40, concurrency: 6, retries: 0, windowHours: 0.2,
-    curve: { mode: 'custom', name: 'e2e 晚间', points: Array.from({ length: 24 }, (_, i) => (i < 6 ? 1 : 0.05)) },
+    name: '铺开任务', templateId: tid, geoMode: 'DE', count: 40, concurrency: 6, retries: 0, days: 2,
+    curve: {
+      mode: 'custom', name: 'e2e 晚间', tz: 'Europe/Berlin',
+      nodes: [[0, 0.05, 0.5], [6, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
+    },
   });
   ok('启动任务 B（自定义曲线铺开）', slow.code === 200 && slow.data.run?.stats.total === 40, JSON.stringify(slow.data).slice(0, 200));
   const slowId = slow.data.run?.id;
@@ -99,19 +108,22 @@ const api = (base, p, method = 'GET', body) =>
   const fastFinal = await waitState(fastId, ['finished', 'stopped']);
   ok('任务 A 跑完且全部成功', fastFinal && fastFinal.state === 'finished' && fastFinal.stats.sent === 20 && fastFinal.stats.done === 20, JSON.stringify(fastFinal?.stats));
 
-  // the spread task is still alive while the fast one is done; its curve plan
-  // must total to its count and the actual bars must grow
+  // the spread task is still alive while the fast one is done; its plan must
+  // total its count and it must NOT have fired its batch up front
   const slowMid = (await api(base, '/api/runs')).data.rows.find((r) => r.id === slowId);
   ok('任务 B 仍在进行（多任务并存）', slowMid && ['running', 'pending', 'stopping'].includes(slowMid.state), JSON.stringify(slowMid?.state));
-  const planTotal = (slowMid.planSegs || []).reduce((a, b) => a + b, 0);
-  ok('任务 B 计划分段总量守恒', planTotal === 40, `planTotal=${planTotal} segs=${JSON.stringify(slowMid.planSegs?.slice(0, 8))}`);
+  const planTotal = (slowMid.perDay || []).reduce((a, d) => a + d.count, 0);
+  ok('任务 B 计划按天守恒', planTotal === 40 && (slowMid.perDay || []).length >= 1, `planTotal=${planTotal} days=${(slowMid.perDay || []).length}`);
+  ok('任务 B 锚定 Berlin 且跨日', slowMid?.tz === 'Europe/Berlin' && slowMid?.days >= 1, `tz=${slowMid?.tz} days=${slowMid?.days}`);
   let fired = 0;
-  for (let i = 0; i < 80 && fired < 2; i++) {
+  for (let i = 0; i < 40 && fired < 2; i++) {
     await new Promise((r) => setTimeout(r, 300));
     const me = (await api(base, '/api/runs')).data.rows.find((r) => r.id === slowId);
     fired = (me.actualBins || []).reduce((a, b) => a + b, 0);
   }
-  ok('铺开任务确有条目按时刻发出', fired >= 2, `fired=${fired}`);
+  // 40 signals over two full days: in the first ~12 s at most a couple can
+  // legally land; the old window model would have flushed all of them
+  ok('铺开任务不抢跑（头几秒最多零星几条）', fired <= 6, `fired=${fired}`);
   const stopped = await api(base, `/api/runs/${slowId}/stop`, 'POST', {});
   ok('停止任务 B', stopped.code === 200, JSON.stringify(stopped.data).slice(0, 120));
   const slowFinal = await waitState(slowId, ['stopped']);
@@ -129,7 +141,14 @@ const api = (base, p, method = 'GET', body) =>
     const total = detail.data.ledger.total;
     if (expect != null) ok(`任务 ${label} 明细行数`, total === expect, `total=${total}`);
     const sent = detail.data.summary.ok;
-    ok(`任务 ${label} 成功计数一致`, sent >= 1, `ok=${sent}`);
+    // Task A must have sent everything; Task B was stopped before its
+    // first due slots (that is the point of the fix), so it may have sent
+    // nothing at all — but any row it does have must be accounted for.
+    if (expect != null) {
+      ok(`任务 ${label} 成功计数一致`, sent >= 1, `ok=${sent}`);
+    } else {
+      ok(`任务 ${label} 计数自洽`, sent <= 40 && total <= sent, `ok=${sent} rows=${total}`);
+    }
     if (detail.data.ledger.rows[0]) {
       ok(`任务 ${label} 明细含请求全文`, Boolean(detail.data.ledger.rows[0].request?.url?.includes('/ok')), JSON.stringify(detail.data.ledger.rows[0]).slice(0, 160));
     }
@@ -145,7 +164,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 6 recordMode 'none': counters complete, rows stay session-only
   const quiet = await api(base, '/api/runs', 'POST', {
-    name: '静默', templateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, windowHours: 0, recordMode: 'none',
+    name: '静默', templateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, days: 0, recordMode: 'none',
   });
   const qid = quiet.data.run?.id;
   await waitState(qid, ['finished', 'stopped']);
@@ -163,7 +182,7 @@ const api = (base, p, method = 'GET', body) =>
   });
   const btid = badTpl.data.row?.id;
   const badRun = await api(base, '/api/runs', 'POST', {
-    name: '判失败', templateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, windowHours: 0, recordMode: 'fail',
+    name: '判失败', templateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, days: 0, recordMode: 'fail',
   });
   const brid = badRun.data.run?.id;
   await waitState(brid, ['finished', 'stopped']);
@@ -188,7 +207,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 9 deleting a live task is rejected
   const slowAgain = await api(base, '/api/runs', 'POST', {
-    name: '再铺开', templateId: tid, geoMode: 'DE', count: 30, concurrency: 4, retries: 0, windowHours: 0.4, curve: { mode: 'local' },
+    name: '再铺开', templateId: tid, geoMode: 'DE', count: 30, concurrency: 4, retries: 0, days: 1, curve: { mode: 'local' },
   });
   const s2 = slowAgain.data.run?.id;
   const delLive = await api(base, `/api/runs/${s2}`, 'DELETE');
@@ -196,47 +215,70 @@ const api = (base, p, method = 'GET', body) =>
   await api(base, `/api/runs/${s2}/stop`, 'POST', {});
 
   // 10 built-in schedule preview mirrors the planner and totals to count
-  const sched = await api(base, '/api/schedule?geo=DE&count=240&window=3');
-  ok('作息预览接口', sched.code === 200 && sched.data.bins.length === 24 && sched.data.segs.length === 24 && sched.data.segs.reduce((a, b) => a + b, 0) === 240, JSON.stringify(sched.data).slice(0, 200));
+  const sched = await api(base, '/api/schedule?geo=DE&count=240&days=3');
+  ok('作息预览接口', sched.code === 200 && sched.data.bins.length === 24 && sched.data.days === 3
+    && sched.data.perDay.reduce((a, d) => a + d.count, 0) === 240, JSON.stringify(sched.data).slice(0, 260));
+  ok('预览含时区与区间', typeof sched.data.tz === 'string' && sched.data.rangeStart && sched.data.rangeEnd, JSON.stringify(sched.data).slice(0, 200));
 
-  // 10a. built-in strategy catalog from real ATUS data
+  // 10a. built-in strategy catalog: SignalHub's researched presets
   const presetsRes = await api(base, '/api/presets');
   const presetRows = presetsRes.data.rows || [];
-  ok('内置策略目录', presetsRes.code === 200 && presetRows.length === 4 && presetRows.every((p) => p.id && p.name && p.hours?.length === 24) && typeof presetsRes.data.source === 'string', JSON.stringify(presetsRes.data).slice(0, 200));
-  const realPreset = presetRows.find((p) => p.id === 'us-atus');
-  ok('内置目录含真实作息且峰值在晚间', Boolean(realPreset) && realPreset.hours[20] === Math.max(...realPreset.hours), JSON.stringify(realPreset?.hours));
+  ok('内置策略目录', presetsRes.code === 200 && presetRows.length === 7 && presetRows.every((p) => p.id && p.name && p.curve?.length === 25) && typeof presetsRes.data.source === 'string', JSON.stringify(presetsRes.data).slice(0, 200));
+  const realPreset = presetRows.find((p) => p.id === 'us-tv-v1');
+  ok('内置目录含美国电视曲线且峰值在 20 点', Boolean(realPreset) && realPreset.curve[20][1] === Math.max(...realPreset.curve.map((n) => n[1])), JSON.stringify(realPreset?.curve?.slice(18, 22)));
 
   // 10b. preset preview goes through the same planner
-  const presetSched = await api(base, '/api/schedule?geo=US&count=480&window=24&preset=us-prime&noise=0');
-  ok('内置曲线预览按当地时钟落点', presetSched.code === 200 && presetSched.data.preset === 'us-prime' && presetSched.data.segs.reduce((a, b) => a + b, 0) === 480, JSON.stringify(presetSched.data).slice(0, 200));
+  const presetSched = await api(base, '/api/schedule?geo=US&count=480&days=2&preset=us-tv-v1&noise=0');
+  ok('内置曲线预览按当地时钟落点', presetSched.code === 200 && presetSched.data.preset === 'us-tv-v1'
+    && presetSched.data.perDay.reduce((a, d) => a + d.count, 0) === 480, JSON.stringify(presetSched.data).slice(0, 260));
+  const eve = presetSched.data.bins[18] + presetSched.data.bins[19] + presetSched.data.bins[20] + presetSched.data.bins[21];
+  const nite = presetSched.data.bins[2] + presetSched.data.bins[3] + presetSched.data.bins[4];
+  ok('内置曲线预览晚间远高于凌晨', eve > nite * 15, `eve=${eve} nite=${nite}`);
 
-  // 10c. a task created on a preset freezes the resolved table into its snapshot
+  // 10c. a task created on a preset freezes the resolved nodes into its snapshot
   const presetRun = await api(base, '/api/runs', 'POST', {
-    name: '内置曲线任务', templateId: tid, geoMode: 'US', count: 24, concurrency: 24, retries: 0, windowHours: 0.001,
-    curve: { mode: 'preset', id: 'us-atus' }, noise: 0.3,
+    name: '内置曲线任务', templateId: tid, geoMode: 'US', count: 24, concurrency: 24, retries: 0, days: 1,
+    curve: { mode: 'preset', id: 'us-tv-v1' }, noise: 0.3,
   });
   const pr = presetRun.data.run;
-  ok('内置曲线任务可创建且快照冻结', presetRun.code === 200 && pr?.curve?.mode === 'preset' && pr.curve.id === 'us-atus' && Array.isArray(pr.curve.hours) && pr.curve.hours.length === 24, JSON.stringify(pr?.curve).slice(0, 200));
+  ok('内置曲线任务可创建且快照冻结', presetRun.code === 200 && pr?.curve?.mode === 'preset' && pr.curve.id === 'us-tv-v1' && Array.isArray(pr.curve.nodes) && pr.curve.nodes.length === 25, JSON.stringify(pr?.curve).slice(0, 200));
   ok('任务记录噪声参数', pr?.def?.noise === 0.3, JSON.stringify(pr?.def?.noise));
-  await waitState(pr.id, ['finished', 'stopped']);
+  ok('任务快照含时区与天数', pr?.curve?.tz === 'America/New_York' && pr?.def?.days === 1, JSON.stringify({ tz: pr?.curve?.tz, days: pr?.def?.days }));
+  await api(base, `/api/runs/${pr.id}/stop`, 'POST', {});
 
   // 10d. unknown preset is rejected, not silently downgraded
   const badPreset = await api(base, '/api/runs', 'POST', {
-    name: '坏内置曲线', templateId: tid, geoMode: 'US', count: 2, windowHours: 1, curve: { mode: 'preset', id: 'nope' },
+    name: '坏内置曲线', templateId: tid, geoMode: 'US', count: 2, days: 1, curve: { mode: 'preset', id: 'nope' },
   });
   ok('未知内置曲线被拒绝', badPreset.code === 400, JSON.stringify(badPreset.data));
 
-  // 10e. noise on the same custom curve: the plan stays valid and conserved
+  // 10e. noise on the same custom curve: the plan stays valid and conserved,
+  // and the per-task persist cap keeps a runaway task off the disk
   const noisyA = await api(base, '/api/runs', 'POST', {
-    name: '噪声任务', templateId: tid, geoMode: 'US', count: 30, concurrency: 30, retries: 0, windowHours: 0.002,
-    curve: { mode: 'custom', name: '噪声曲线', points: Array.from({ length: 24 }, (_, i) => (i < 6 ? 0.2 : 1)) }, noise: 1,
+    name: '噪声任务', templateId: tid, geoMode: 'US', count: 30, concurrency: 30, retries: 0, days: 0,
+    curve: { mode: 'custom', name: '噪声曲线', nodes: [[0, 0.2, 0.5], [8, 1, 0.5], [20, 1, 0.5], [24, 0.2, 0.5]] }, noise: 1,
   });
   ok('噪声任务可创建', noisyA.code === 200 && noisyA.data.run?.def?.noise === 1, JSON.stringify(noisyA.data).slice(0, 160));
   await waitState(noisyA.data.run.id, ['finished', 'stopped']);
-  const noisySnap = (await api(base, `/api/runs/${noisyA.data.run.id}`)).data.run;
-  ok('噪声任务计划守恒且单调', noisySnap.planSegs.reduce((a, b) => a + b, 0) === 30, `planTotal=${noisySnap.planSegs.reduce((a, b) => a + b, 0)}`);
+  const noisyDetail = await api(base, `/api/runs/${noisyA.data.run.id}`);
+  ok('噪声任务记录落盘上限', noisyDetail.data.taskRows === 5000, JSON.stringify({ taskRows: noisyDetail.data.taskRows }));
 
-  // 11 restart persistence: task records survive, live tasks come back as
+  // 10f. custom curve with zero density over the whole span is rejected
+  const zeroRun = await api(base, '/api/runs', 'POST', {
+    name: '零密度', templateId: tid, geoMode: 'US', count: 10, days: 1,
+    curve: { mode: 'custom', name: '零曲线', nodes: [[0, 0, 0.5], [24, 0, 0.5]] },
+  });
+  ok('全零曲线任务被拒绝', zeroRun.code === 400, JSON.stringify(zeroRun.data));
+
+  // 10g. a flat custom curve anchored to UTC still plans over the civil day
+  const flatRun = await api(base, '/api/runs', 'POST', {
+    name: '平台曲线', templateId: tid, geoMode: 'US', count: 10, days: 1,
+    curve: { mode: 'custom', tz: 'UTC', name: '平线', nodes: [[0, 1, 0.5], [24, 1, 0.5]] },
+  });
+  ok('UTC 平线任务可创建', flatRun.code === 200, JSON.stringify(flatRun.data).slice(0, 160));
+  await api(base, `/api/runs/${flatRun.data.run?.id}/stop`, 'POST', {});
+
+  // 12. restart persistence: task records survive, live tasks come back as
   // interrupted, ledger rows of finished tasks remain readable
   app.server.close();
   const app2 = require('../server');

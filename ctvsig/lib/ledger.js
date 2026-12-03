@@ -6,20 +6,27 @@
  * "failed" can be re-read weeks later instead of guessed at. Everything is
  * scoped to a task: the panel only ever asks for one task's rows.
  *
- * Recording (`add(row, { persist })`):
- *   - persist true  → row hits disk (the default for probes and 'all' tasks);
+ * Recording (`add(row, { persist, taskRows })`):
+ *   - persist true  → row may hit disk (probes and 'all' tasks);
  *   - persist false → row stays in the in-memory ring only, `persisted: false`.
- *     Keeps the live view complete without growing the file; after a restart
- *     only persisted rows remain.
+ *     Keeps the live view complete without growing the file.
+ * Rows only reach disk while the guards below allow it, so one runaway task
+ * cannot fill the volume:
+ *   - per-task cap (`taskRows`): after that many persisted rows the task
+ *     keeps counting in memory and the detail ring, disk stops growing;
+ *   - disk water level (`CONFIG.minFreeBytes`): below it nothing persists
+ *     (checked on a 30 s cache, so the send path pays almost nothing);
+ *   - global cap (`CONFIG.maxLedgerRows`): the file is rewritten down to the
+ *     newest cap rows once it exceeds cap * slack.
+ * A skipped row is marked `persisted:false` with a `note`, so the panel can
+ * say why.
  *
  * Task views:
- *   - `ringRows` — session rows of one task (its own bucket, last 2000 rows),
+ *   - `ringRows` — session rows of one task (its own bucket, last RING rows),
  *     for a task that is still running: nothing blocks on disk while signals
  *     flow, and a busy task never evicts another task's rows;
- *   - `runRows` — disk rows of one task (streamed once, cached per run id)
+ *   - `runScan` — disk rows of one task (streamed once, cached per run id)
  *     merged with the session-only rows, for finished or archived tasks.
- * A global cap (RING_TOTAL) bounds total memory; the least recently active
- * task's oldest rows are shed first.
  */
 const fs = require('fs');
 const store = require('./store');
@@ -27,6 +34,7 @@ const { CONFIG } = require('./config');
 
 const RING = 2000; // per task
 const RING_TOTAL = 20000; // across all tasks, bounds session memory
+const TRIM_SLACK = 1.25; // rewrite once at cap*slack, so trims are rare
 
 class Ledger {
   constructor(file = CONFIG.ledgerFile) {
@@ -49,16 +57,54 @@ class Ledger {
     // per-run session aggregates: complete counters for any task created in
     // this session, independent of the ring and of disk retention
     this._runAgg = new Map();
-    // per-run count of persisted rows, so clearing a task that never wrote to
-    // disk can skip the whole-file rewrite (a hint only — trim may leave it
-    // stale, and a stale positive just means the rewrite finds nothing)
+    // per-run count of persisted rows, for the per-task cap and so clearing a
+    // task that never wrote to disk can skip the whole-file rewrite
     this._runPersisted = new Map();
+    // disk water level, checked on a short cache
+    this._volAt = 0;
+    this._volOk = true;
   }
 
-  add(row, { persist = true } = {}) {
+  /** Free space on the data volume, cached ~30 s. */
+  volumeOk() {
+    const now = Date.now();
+    if (now - this._volAt < 30000) return this._volOk;
+    this._volAt = now;
+    try {
+      store.ensureDir(this.file);
+      const st = fs.statfsSync ? fs.statfsSync(require('path').dirname(this.file)) : null;
+      this._volOk = !st || st.bavail * st.bsize >= CONFIG.minFreeBytes;
+    } catch {
+      this._volOk = true;
+    }
+    return this._volOk;
+  }
+
+  /** How many rows of `runId` reached disk this session. */
+  persistedFor(runId) {
+    return this._runPersisted.get(runId) || 0;
+  }
+
+  /**
+   * Append one row. `persist` asks for disk; the guards may refuse, in which
+   * case the row still lands in the session ring and counters with
+   * `persisted:false` and a reason note.
+   */
+  add(row, { persist = true, taskRows = 0 } = {}) {
+    const runId = row.run || null;
+    let onDisk = Boolean(persist);
+    let note = row.note || null;
+    if (onDisk && !this.volumeOk()) {
+      onDisk = false;
+      note = note || '磁盘余量不足，未落盘';
+    }
+    if (onDisk && taskRows > 0 && runId && (this._runPersisted.get(runId) || 0) >= taskRows) {
+      onDisk = false;
+      note = note || `已到本任务落盘上限（${taskRows} 条），之后仅保留会话明细`;
+    }
     const rec = {
       ts: store.nowIso(),
-      run: row.run || null,
+      run: runId,
       template: row.template || null,
       templateName: row.templateName || null,
       identity: row.identity || null,
@@ -74,20 +120,21 @@ class Ledger {
       request: row.request || null,
       label: row.label || null,
       error: row.error || null,
-      note: row.note || null,
+      note,
       tz: row.tz || null,
       localHour: Number.isInteger(row.localHour) ? row.localHour : null,
     };
-    if (persist) {
+    if (onDisk) {
       store.appendLine(this.file, rec);
       this.count++;
       this._lines++;
     } else {
       rec.persisted = false;
+      rec.note = note || '未落盘（仅本会话内存）';
     }
     // session rows, bucketed by task so a busy task never evicts another
     // task's detail; Map order = least recently active task first
-    const key = rec.run || '';
+    const key = runId || '';
     let bucket = this._rings.get(key);
     if (!bucket) {
       bucket = [];
@@ -108,19 +155,20 @@ class Ledger {
       }
     }
     if (this._ringCount > RING_TOTAL) this._trimRings();
-    if (rec.run) {
-      this._runCache.delete(rec.run);
-      if (persist) this._runPersisted.set(rec.run, (this._runPersisted.get(rec.run) || 0) + 1);
-      let s = this._runAgg.get(rec.run);
+    if (runId) {
+      this._runCache.delete(runId);
+      if (onDisk) this._runPersisted.set(runId, (this._runPersisted.get(runId) || 0) + 1);
+      let s = this._runAgg.get(runId);
       if (!s) {
         s = this._blank();
-        this._runAgg.set(rec.run, s);
+        this._runAgg.set(runId, s);
       }
       this._tally(s, rec);
     }
-    // trim well past the cap rather than every 2000 rows: each trim rewrites
-    // the whole file, so doing it rarely keeps the amortised cost near zero
-    if (this._lines > CONFIG.maxLedgerRows * 1.25 && !this._trimming) this.trim();
+    // trim well past the cap rather than every few hundred rows: each trim
+    // rewrites the whole file, so doing it rarely keeps the amortised cost
+    // near zero while the file stays within cap * TRIM_SLACK rows
+    if (this._lines > CONFIG.maxLedgerRows * TRIM_SLACK && !this._trimming) this.trim();
     return rec;
   }
 
@@ -367,4 +415,4 @@ class Ledger {
   }
 }
 
-module.exports = { Ledger };
+module.exports = { Ledger, RING };

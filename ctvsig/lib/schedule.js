@@ -1,74 +1,168 @@
 'use strict';
 /**
- * Emission scheduler.
+ * Emission planner — civil-day, timezone anchored (ported from SignalHub).
  *
- * `planWindow` is what actually shapes a task: it lays `count` slots over
- * [base, base+span) so their density follows a weight table —
+ * The old model laid slot times over "now + windowHours" and let the curve
+ * reshape density *inside that window*. That is why a task fired its whole
+ * batch within hours of creation, at whatever clock time the server happened
+ * to be in — the curve never had a clock, just a window fraction.
  *
- *   - without `weights`, the window is cut into 24 segments and each segment is
- *     weighted by the mixed viewing curve of the countries in play at *their
- *     own* local clock (same behaviour as before: evening-heavy); `hours`
- *     replaces the country tables with a caller-supplied 24-hour clock table
- *     (a built-in strategy preset), still sampled at each zone's local time;
- *   - with `weights` (a saved or custom curve, one value per segment), the
- *     segment densities are taken straight from the curve — that is how a
- *     user-drawn window-progress curve becomes slot times.
+ * This planner keeps SignalHub's calendar model instead:
  *
- * `noise` (0..1, default 0) roughens the per-segment weights by a random
- * factor in [1-noise, 1+noise] before allotment: two tasks built from the same
- * curve stop sharing one plan, so repeated runs don't look identical. It is
- * drawn once per plan with `random` (injectable for tests); noise 0 keeps the
- * old deterministic behaviour.
+ *   - a curve is a clock curve anchored to an IANA timezone (`lib/curve.js`
+ *     node list, interpolated with a vertical cubic Bezier);
+ *   - the count is spread over the civil days of the anchor zone counting
+ *     from the creation instant (`[now, midnight(now) + days)`), never into
+ *     the past, and never squeezed below MIN_SPAN (a creation at 23:50 does
+ *     not compress a night's batch into ten minutes);
+ *   - every target zone is allotted its own quota (max-remainder over zone
+ *     weights, SignalHub's `allocate`) and sampled over *actual elapsed time*
+ *     in 5-minute steps (`weighted_spans` in calendar_plan.py), each span
+ *     weighted by density at that zone's own wall clock — so DST days (23/25 h)
+ *     and the partial first day normalize themselves, and a US task hits
+ *     New York 8pm and Los Angeles 8pm at their own local instants;
+ *   - slots are placed by cumulative rounding (the same conservation rule as
+ *     SignalHub's `hourly_amounts`) and the merged table is sorted once;
+ *   - optional `noise` is a post-pass, not a density perturbation: a fixed
+ *     share of timestamps moves by <= 60 s, bounded by a quarter of the gap to
+ *     each neighbour (schedule_jitter.bounded_times). Order and total are
+ *     preserved, and a zero-density hour stays empty — two tasks on one curve
+ *     differ in trajectory without either firing inside a trough.
  *
- * Slots are allotted to segments in proportion (cumulative rounding) and
- * spread evenly inside their segment. The resulting table is non-decreasing by
- * construction, so the dispatcher can walk it with a single cursor. Returned:
- *
- *   at    Float64Array — wake times
- *   bins  number[24]   — planned send counts by local hour (for the panel)
- *   segs  number[K]    — planned send counts per window segment (the curve)
- *
- * `scheduleFor`/`msUntilHour` are the older absolute-clock helpers (wait for a
- * wall-clock hour); kept for previews and tests.
+ * `days <= 0` stays a burst: every slot at `baseMs` (the old "window 0 = fire
+ * as fast as concurrency allows" behaviour, kept for probes and tests).
  */
+
 const sdk = require('./sdk');
+const curve = require('./curve');
 
 const HOUR_MS = 3600 * 1000;
-const SEGMENTS = 24;
+const DAY_MS = 24 * HOUR_MS;
+const STEP_MS = 300 * 1000; // 5-minute integration step
+const CLOCK_CACHE_MS = 50 * 1000; // micro-cache: same zone, nearby instants
+const MIN_SHIFT_MS = 1; // schedule_jitter.MIN_SHIFT (semantics: any visible move)
+const MAX_SHIFT_MS = 60 * 1000; // schedule_jitter.MAX_SHIFT
+const MIN_SPAN_MS = 6 * HOUR_MS; // never squeeze a plan below half a day
 
-/** Local hour [0..24) for a fixed-offset zone (getTimezoneOffset sign). */
-function localHourAt(offsetMin, ms) {
-  const min = Math.floor(ms / 60000) - (Number(offsetMin) || 0);
-  return Math.floor((((min % 1440) + 1440) % 1440) / 60);
+/* ---------------- timezone helpers ---------------- */
+
+const _fmt = new Map();
+function tzFormatter(tz) {
+  if (_fmt.has(tz)) return _fmt.get(tz);
+  let f = null;
+  try {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    f.format(0); // probe: throws for an unknown zone
+  } catch {
+    f = null;
+  }
+  _fmt.set(tz, f);
+  return f;
+}
+
+/** True for an IANA zone (or 'UTC') this runtime can actually resolve. */
+function isValidTz(tz) {
+  if (!tz || typeof tz !== 'string') return false;
+  return tz === 'UTC' || Boolean(tzFormatter(tz));
+}
+
+/** The SDK's fixed-offset fallback for zones without Intl data. */
+function fixedOffsetParts(tz, ms) {
+  const off = sdk.util && sdk.util.TZ_OFFSET_MIN ? sdk.util.TZ_OFFSET_MIN[tz] : null;
+  if (off == null) return null;
+  const local = new Date(ms - off * 60000);
+  return {
+    y: local.getUTCFullYear(),
+    mo: local.getUTCMonth() + 1,
+    d: local.getUTCDate(),
+    h: local.getUTCHours(),
+    mi: local.getUTCMinutes(),
+    s: local.getUTCSeconds(),
+  };
+}
+
+/** Wall-clock parts of `ms` in `tz` (DST correct; fixed offset then UTC fallback). */
+function tzParts(tz, ms) {
+  const f = tz ? tzFormatter(tz) : null;
+  if (f) {
+    const o = {};
+    for (const p of f.formatToParts(ms)) if (p.type !== 'literal') o[p.type] = p.value;
+    return { y: +o.year, mo: +o.month, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second };
+  }
+  const fixed = fixedOffsetParts(tz, ms);
+  if (fixed) return fixed;
+  const d = new Date(ms);
+  return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds() };
+}
+
+/** Local hour [0..24) of `ms` in `tz` — DST aware. */
+function localHourOf(tz, ms = Date.now()) {
+  return tzParts(tz, ms).h;
+}
+
+// micro-cache: planners ask the same zone repeatedly for nearby instants
+const _clock = new Map();
+function clockOf(tz, ms) {
+  let c = _clock.get(tz);
+  if (!c || ms < c.at || ms - c.at > CLOCK_CACHE_MS) {
+    const p = tzParts(tz, ms);
+    c = { at: ms, h: p.h % 24, hf: (p.h % 24) + p.mi / 60 + p.s / 3600 };
+    _clock.set(tz, c);
+  }
+  return c;
+}
+
+/** UTC-offset (ms) of `tz` at `ms`. */
+function offsetMs(tz, ms) {
+  const p = tzParts(tz, ms);
+  return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000;
 }
 
 /**
- * True local hour [0..24) in `tz` at `ms`, DST included (cached formatter per
- * zone). Falls back to the SDK's fixed-offset table, then UTC. This is the
- * basis for both planning and actual-hour bins, so plan and actual stay
- * comparable year-round.
+ * UTC instant of local midnight for the civil day containing `ms`.
+ * Two offset-correction passes, then a forward scan for days whose midnight
+ * is skipped by a DST/date-line jump (the day begins at its first instant).
  */
-const _hourFmt = new Map();
-function tzHour(tz, ms) {
-  if (!tz) return new Date(ms).getUTCHours();
-  let fmt = _hourFmt.get(tz);
-  if (fmt === undefined) {
-    try {
-      fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hour12: false });
-      fmt.format(ms); // probe: throws for an unknown zone
-    } catch {
-      fmt = null;
-    }
-    _hourFmt.set(tz, fmt);
+function civilMidnight(tz, ms) {
+  const p = tzParts(tz, ms);
+  const guess = Date.UTC(p.y, p.mo - 1, p.d, 0, 0, 0);
+  let t = guess - offsetMs(tz, guess);
+  t = guess - offsetMs(tz, t);
+  let q = tzParts(tz, t);
+  if (q.y === p.y && q.mo === p.mo && q.d === p.d) return t;
+  for (let k = 1; k <= 240; k++) {
+    const cand = t + k * 60000;
+    q = tzParts(tz, cand);
+    if (q.y === p.y && q.mo === p.mo && q.d === p.d) return cand;
   }
-  if (fmt) {
-    const h = Number(fmt.format(ms)) % 24;
-    if (Number.isInteger(h) && !Number.isNaN(h)) return h;
-  }
-  const off = sdk.util.TZ_OFFSET_MIN[tz];
-  if (off != null) return localHourAt(off, ms);
-  return new Date(ms).getUTCHours();
+  return t;
 }
+
+/** [start, end) of the civil day containing `ms` — 23/24/25 h around DST. */
+function dayBounds(tz, ms) {
+  const start = civilMidnight(tz, ms);
+  let end = civilMidnight(tz, start + DAY_MS + HOUR_MS - 1000);
+  if (end <= start) end = civilMidnight(tz, start + 2 * DAY_MS);
+  return [start, end];
+}
+
+/** Advance `days` civil days from the midnight `mid`. */
+function addCivilDays(tz, mid, days) {
+  let t = mid;
+  for (let i = 0; i < days; i++) t = civilMidnight(tz, t + DAY_MS + HOUR_MS - 1000);
+  return t;
+}
+
+/* ---------------- country zones ---------------- */
 
 /** One country as a planner group: its slot share and time-zone mix. */
 function countryGroup(cc, share) {
@@ -81,12 +175,25 @@ function countryGroup(cc, share) {
   return {
     cc,
     share,
-    zones: [...counts.entries()].map(([tz, w]) => ({
-      tz,
-      w: w / total,
-      hours: pack.hours,
-    })),
+    zones: [...counts.entries()].map(([tz, w]) => ({ tz, w: w / total, hours: pack.hours })),
   };
+}
+
+/** The most common IANA zone of a country pack (the anchor for day bounds). */
+function primaryZone(cc) {
+  const pack = cc ? sdk.geo.pack(cc) : null;
+  if (!pack || !Array.isArray(pack.cities) || !pack.cities.length) return null;
+  const counts = new Map();
+  for (const [, tz] of pack.cities) counts.set(tz, (counts.get(tz) || 0) + 1);
+  let best = null;
+  let bw = -1;
+  for (const [tz, w] of counts) {
+    if (w > bw) {
+      bw = w;
+      best = tz;
+    }
+  }
+  return best;
 }
 
 /**
@@ -111,173 +218,213 @@ function buildGroups(countries) {
   return groups;
 }
 
-/** Mixed curve weight of the instant `ms` under `groups`. */
-function mixWeight(groups, ms, hours) {
-  let w = 0;
-  for (const g of groups) {
-    for (const z of g.zones) w += g.share * z.w * (hours || z.hours)[tzHour(z.tz, ms)];
+/**
+ * Anchor zone for civil-day bounds: the pinned country's primary zone; else
+ * the curve's own zone when it has one; else UTC.
+ */
+function anchorTzFor(countries, cv) {
+  const cc = countries && countries.length === 1 ? countries[0] : null;
+  const tz = primaryZone(cc);
+  if (tz && isValidTz(tz)) return tz;
+  if (cv && isValidTz(cv.tz)) return cv.tz;
+  return 'UTC';
+}
+
+/* ---------------- planning ---------------- */
+
+/** Max-remainder: floor each weight, hand the rest to the largest fractions. */
+function maxRemainder(weights, n) {
+  const out = weights.map((v) => Math.floor(v + 1e-9));
+  let sum = 0;
+  for (const v of out) sum += v;
+  let rest = n - sum;
+  if (rest > 0) {
+    const order = weights.map((v, i) => [v - Math.floor(v + 1e-9), i]).sort((a, b) => b[0] - a[0]);
+    for (let k = 0; k < rest; k++) out[order[k % order.length][1]] += 1;
+  } else if (rest < 0) {
+    const order = weights.map((v, i) => [v, i]).sort((a, b) => a[0] - b[0]);
+    for (let k = 0; k < order.length && rest < 0; k++) {
+      const i = order[k][1];
+      const cut = Math.min(out[i], -rest);
+      out[i] -= cut;
+      rest += cut;
+    }
   }
-  return w;
+  return out;
 }
 
 /**
- * Weighted slot plan. Returns:
- *   at   Float64Array — non-decreasing wake times inside [base, base+span)
- *   bins number[24]   — planned send counts by local hour (for the panel)
- *   segs number[K]    — planned send counts per window segment (K = 24)
- *
- * `hours` (24 values, optional): replace the per-country tables of the
- * no-weights path with a caller-supplied local-clock table (strategy preset).
- * `noise` (0..1, optional): multiply each segment weight by
- * 1 + (random*2-1)*noise before allotment.
+ * SignalHub `bounded_times`, in place on a sorted Float64Array:
+ * `strength` share of the instants move <= 60 s earlier/later, each bounded by
+ * a quarter of the distance to its neighbours (bounds read from the originals,
+ * so a moved value can never cross a neighbour and order is preserved).
  */
-function planWindow({ countries, count, baseMs, spanMs, weights, hours, noise = 0, random = Math.random } = {}) {
+function boundedJitter(at, strength, lower, end, rng) {
+  const n = at.length;
+  if (!n || !(strength > 0)) return;
+  const src = Float64Array.from(at);
+  const last = end - 0.001;
+  const bounds = (i) => {
+    const s = src[i];
+    let left = Math.max(lower, s - MAX_SHIFT_MS);
+    let right = Math.min(last, s + MAX_SHIFT_MS);
+    if (i > 0) left = Math.max(left, s - (s - src[i - 1]) / 4);
+    if (i < n - 1) right = Math.min(right, s + (src[i + 1] - s) / 4);
+    return [left, right];
+  };
+  let eligible = 0;
+  for (let i = 0; i < n; i++) {
+    const [l, r] = bounds(i);
+    const s = src[i];
+    if (s - l >= MIN_SHIFT_MS || r - s >= MIN_SHIFT_MS) eligible++;
+  }
+  let quota = Math.round(eligible * strength);
+  if (strength && eligible) quota = Math.max(1, quota);
+  if (!quota) return;
+  let remain = eligible;
+  for (let i = 0; i < n; i++) {
+    const s = src[i];
+    const [l, r] = bounds(i);
+    const earlier = s - l >= MIN_SHIFT_MS;
+    const later = r - s >= MIN_SHIFT_MS;
+    if (earlier || later) {
+      const selected = remain > 0 && (remain === quota || rng() * remain < quota);
+      remain--;
+      if (selected) {
+        quota--;
+        if (earlier && (!later || rng() < 0.5)) {
+          at[i] = Math.max(l, s - (MIN_SHIFT_MS + rng() * (s - l - MIN_SHIFT_MS)));
+        } else {
+          at[i] = Math.min(r, s + (MIN_SHIFT_MS + rng() * (r - s - MIN_SHIFT_MS)));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Build the slot plan for a task.
+ *
+ * Inputs:
+ *   countries  ['US'] | [null] (all) — target list
+ *   count      total signals
+ *   days       civil days to spread over; <= 0 = burst at `baseMs`
+ *   baseMs     creation instant (no slot is placed before it)
+ *   curve      { mode:'local' } | { mode:'preset'|'custom', tz, nodes }
+ *   noise      0..1 — share of timestamps moved (bounded jitter)
+ *   random     injectable RNG for tests
+ *
+ * Returns:
+ *   at      Float64Array — slot times, sorted
+ *   bins    number[24]   — planned counts by each zone's own clock (the
+ *                          households' local hours, same basis as the ledger)
+ *   instant burst mode?
+ *   startMs/endMs        — the civil range
+ *   tz      anchor zone (null in burst mode)
+ *   days    effective civil-day count
+ *   perDay  [{start, end, count}]
+ */
+function planTask({ countries, count, days, baseMs, curve: cv, noise = 0, random = Math.random } = {}) {
   const n = Math.max(0, Math.floor(Number(count) || 0));
-  const at = new Float64Array(n);
+  const at = new Float64Array(Math.max(0, n));
   const bins = Array(24).fill(0);
-  const K = weights && weights.length ? Math.max(1, Math.floor(weights.length)) : SEGMENTS;
-  const segs = Array(K).fill(0);
-  if (!n) return { at, bins, segs };
-  const groups = buildGroups(countries);
-  const span = Math.max(0, Number(spanMs) || 0);
-  const width = span / K;
   const base = Number(baseMs) || Date.now();
-  const raw = new Array(K);
-  if (weights && weights.length) {
-    for (let k = 0; k < K; k++) raw[k] = Math.max(1e-9, Number(weights[k]) || 0);
-  } else if (hours && hours.length) {
-    for (let k = 0; k < K; k++) {
-      const mid = base + (k + 0.5) * width;
-      let w = 0;
-      for (const g of groups) {
-        for (const z of g.zones) w += g.share * z.w * Math.max(0, Number(hours[tzHour(z.tz, mid)]) || 0);
-      }
-      raw[k] = Math.max(1e-9, w);
-    }
-  } else {
-    for (let k = 0; k < K; k++) raw[k] = Math.max(1e-9, mixWeight(groups, base + (k + 0.5) * width));
+  const d = Math.max(0, Math.floor(Number(days) || 0));
+  if (!n) return { at, bins, instant: false, startMs: base, endMs: base, tz: null, days: d, perDay: [] };
+  if (d <= 0) {
+    at.fill(base);
+    return { at, bins, instant: true, startMs: base, endMs: base, tz: null, days: 0, perDay: [] };
   }
-  // optional roughening: same curve, different draw — keeps repeated tasks
-  // from sharing one identical layout (density stays, exact placement drifts)
-  const nz = Math.max(0, Math.min(1, Number(noise) || 0));
-  const w = new Array(K);
-  for (let k = 0; k < K; k++) {
-    w[k] = nz > 0 ? Math.max(1e-9, raw[k] * (1 + (random() * 2 - 1) * nz)) : raw[k];
-  }
-  let totalW = 0;
-  for (const v of w) totalW += v;
-  // cumulative rounding: targets are monotone, so no segment receives a
-  // negative share and the last one lands exactly on n
-  let acc = 0;
-  let cursor = 0;
-  let i = 0;
-  for (let k = 0; k < K; k++) {
-    acc += w[k];
-    const target = Math.round((acc / totalW) * n);
-    const c = target - cursor;
-    cursor = target;
-    if (!c) continue;
-    segs[k] = c;
-    const start = base + (k * span) / K;
-    for (let j = 0; j < c; j++) at[i++] = start + ((j + Math.random()) / c) * width;
-    const mid = start + width / 2;
-    for (const g of groups) {
-      for (const z of g.zones) bins[tzHour(z.tz, mid)] += c * g.share * z.w;
-    }
-  }
-  for (let h = 0; h < 24; h++) bins[h] = Math.round(bins[h]);
-  return { at, bins, segs };
-}
 
-/** Offset (ms) from `now` until `hour:00` in `tz`, wrapping at 24h. */
-function msUntilHour(tz, hour, now = new Date()) {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz, hour12: false, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  });
-  const parts = {};
-  for (const p of fmt.formatToParts(now)) parts[p.type] = p.value;
-  const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
-  const offset = asUtc - now.getTime();
-  let targetLocal = Date.UTC(+parts.year, +parts.month - 1, +parts.day, hour, 0, 0);
-  if (targetLocal <= asUtc) targetLocal += 24 * HOUR_MS;
-  return targetLocal - offset - now.getTime();
-}
+  const anchored = cv && (cv.mode === 'preset' || cv.mode === 'custom') && Array.isArray(cv.nodes) && cv.nodes.length >= 2;
+  const tzAnchor = anchorTzFor(countries, anchored ? cv : null);
 
-/**
- * Local hour for a country, weighted by its viewing curve, plus the wait until
- * that hour's slot inside `windowHours`.
- *
- * Two modes:
- *  - clock: absolute — every slot waits for its wall-clock hour (hours away for
- *    a small batch on an off-peak hour);
- *  - window: relative — the curve only shapes *density*, slots fall in
- *    [now, now+window], which is what a live burst wants.
- */
-function scheduleFor(cc, { random = Math.random, now = new Date(), windowHours = 0 } = {}) {
-  const pack = cc ? sdk.geo.pack(cc) : null;
-  const tz = pack ? sdk.geo.timezone(pack, random) : 'UTC';
-  const weights = pack ? pack.hours : Array(24).fill(1);
-  let hour = 0;
-  let delayMs = 0;
-  for (let attempt = 0; attempt < 12; attempt++) {
-    let total = 0;
-    const w = weights.map((v, h) => {
-      const jitter = 0.8 + random() * 0.4;
-      total += v * jitter;
-      return [h, v * jitter];
-    });
-    let x = random() * total;
-    for (const [h, ww] of w) {
-      x -= ww;
-      if (x <= 0) {
-        hour = h;
-        break;
+  // [start, end): civil days from the creation instant, extended so a late
+  // creation still gets a workable span instead of a ten-minute sliver
+  const start = base;
+  const mid0 = civilMidnight(tzAnchor, start);
+  let dayCount = d;
+  let end = addCivilDays(tzAnchor, mid0, dayCount);
+  while (end - start < MIN_SPAN_MS && dayCount < d + 14) {
+    dayCount++;
+    end = addCivilDays(tzAnchor, mid0, dayCount);
+  }
+
+  // zones with weights; anchored modes use the curve for every zone clock,
+  // local mode uses each country pack's own viewing table
+  const groups = buildGroups(countries);
+  const zones = [];
+  for (const g of groups) for (const z of g.zones) zones.push({ tz: z.tz, w: g.share * z.w, hours: anchored ? null : z.hours });
+  const zoneW = zones.map((z) => z.w);
+  const zoneQ = maxRemainder(zoneW.map((w) => w * n), n);
+
+  const nodes = anchored ? cv.nodes : null;
+  const densityOf = anchored
+    ? (ms, z) => Math.max(0, curve.curveAt(nodes, clockOf(z.tz, ms).hf))
+    : (ms, z) => (z.hours[clockOf(z.tz, ms).h] || 0);
+
+  // per-zone placement into its own quota segment of the final table
+  let offset = 0;
+  for (let zi = 0; zi < zones.length; zi++) {
+    const z = zones[zi];
+    const q = zoneQ[zi];
+    if (q <= 0) continue;
+    // weighted spans over actual elapsed time (calendar_plan.weighted_spans)
+    let totalW = 0;
+    const spans = [];
+    for (let lo = start; lo < end; lo += STEP_MS) {
+      const hi = Math.min(end, lo + STEP_MS);
+      const w = densityOf((lo + hi) / 2, z) * (hi - lo);
+      if (w > 0) {
+        spans.push([lo, hi, w]);
+        totalW += w;
       }
     }
-    if (windowHours) {
-      delayMs = random() * windowHours * HOUR_MS;
-      if (delayMs > 1500) break;
-      continue;
+    if (!(totalW > 0)) {
+      throw new Error(`所选地区在计划时段内曲线权重为零（${z.tz}）：请换曲线或时区`);
     }
-    delayMs = msUntilHour(tz, hour, now);
-    if (delayMs > 2500) break;
+    // cumulative rounding + uniform placement inside each span; per-span sort
+    // keeps the segment sorted without a full pass later
+    let acc = 0;
+    let cursor = 0;
+    let i = offset;
+    for (const [lo, hi, w] of spans) {
+      acc += w;
+      const target = Math.round((acc / totalW) * q);
+      const c = target - cursor;
+      cursor = target;
+      if (c <= 0) continue;
+      for (let j = 0; j < c; j++) at[i++] = lo + random() * (hi - lo);
+      at.subarray(i - c, i).sort();
+      const mid = (lo + hi) / 2;
+      const h = clockOf(z.tz, mid).h;
+      bins[h] += c;
+    }
+    offset += q;
   }
-  if (delayMs < 1500) delayMs += 1500;
-  return { hour, tz, delayMs };
-}
 
-/** Plan preview: distribution of local hours for N slots in a country. */
-function preview(cc, n = 120, windowHours = 3) {
-  const bins = Array(24).fill(0);
-  for (let i = 0; i < n; i++) bins[scheduleFor(cc, { windowHours }).hour]++;
-  return bins;
-}
+  const strength = Math.max(0, Math.min(1, Number(noise) || 0));
+  at.sort();
+  if (strength > 0) boundedJitter(at, strength, start, end, random);
 
-/** Local hour of `ms` in `tz`, DST-aware (see tzHour). */
-function localHourOf(tz, ms = Date.now()) {
-  return tzHour(tz, ms);
-}
+  // per-civil-day buckets
+  const bounds = [mid0];
+  while (bounds[bounds.length - 1] < end) bounds.push(addCivilDays(tzAnchor, bounds[bounds.length - 1], 1));
+  const perDay = [];
+  let p = 0;
+  for (let j = 0; j < bounds.length - 1; j++) {
+    let c = 0;
+    while (p < n && at[p] < bounds[j + 1]) {
+      p++;
+      c++;
+    }
+    perDay.push({ start: bounds[j], end: bounds[j + 1], count: c });
+  }
 
-/** The window a task stretches over when the operator leaves it blank. */
-function autoSpreadHours(count, concurrency = 16) {
-  const waves = (Number(count) || 0) / Math.max(1, Number(concurrency) || 16);
-  return Math.max(0.05, Math.min(6, waves * 0.02 + (Number(count) || 0) / 400));
-}
-
-/** Wait `ms` but stay responsive to an abort signal. */
-function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(new Error('aborted'));
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
-      clearTimeout(t);
-      reject(new Error('aborted'));
-    }, { once: true });
-  });
+  return { at, bins, instant: false, startMs: start, endMs: end, tz: tzAnchor, days: bounds.length - 1, perDay };
 }
 
 module.exports = {
-  planWindow, localHourAt, localHourOf, autoSpreadHours, SEGMENTS,
-  scheduleFor, msUntilHour, preview, sleep, HOUR_MS,
+  planTask, localHourOf, isValidTz, civilMidnight, dayBounds, addCivilDays,
+  anchorTzFor, boundedJitter, buildGroups, primaryZone, maxRemainder, HOUR_MS,
 };

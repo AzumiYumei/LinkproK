@@ -11,7 +11,7 @@ const el = (tag, cls, text) => {
 };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-let meta = { fields: [], platforms: [], geos: [] };
+let meta = { fields: [], platforms: [], geos: [], limits: {} };
 let templates = [];
 let curves = [];
 let presets = [];
@@ -49,6 +49,37 @@ async function api(path, opts = {}) {
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleTimeString('zh-CN', { hour12: false }) : '');
 const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString('zh-CN', { hour12: false }) : '');
 const pct = (a, b) => (b ? `${((a / b) * 100).toFixed(1)}%` : '—');
+const hhmm = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+
+/* curve math (mirrors ctvsig/lib/curve.js) */
+function curveAt(nodes, x) {
+  const pts = Array.isArray(nodes) ? nodes : [];
+  if (!pts.length) return 0;
+  if (x <= pts[0][0]) return pts[0][1];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (x <= b[0]) {
+      const span = b[0] - a[0];
+      if (span <= 0) return b[1];
+      const t = (x - a[0]) / span;
+      const bend = a.length > 2 ? a[2] : 0.5;
+      const y1 = a[1] + (b[1] - a[1]) * bend;
+      const y2 = b[1] - (b[1] - a[1]) * bend;
+      return (1 - t) ** 3 * a[1] + 3 * (1 - t) ** 2 * t * y1 + 3 * (1 - t) * t * t * y2 + t ** 3 * b[1];
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+function hourlyShares(nodes) {
+  const vals = Array.from({ length: 24 }, (_, h) => Math.max(0, curveAt(nodes, h)));
+  const total = vals.reduce((a, b) => a + b, 0);
+  return vals.map((v) => (total > 0 ? +((v / total) * 100).toFixed(1) : 0));
+}
 
 /* ---------------- tabs ---------------- */
 
@@ -56,6 +87,7 @@ $$('#tabs button').forEach((b) => b.addEventListener('click', () => {
   $$('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
   $$('.tab').forEach((t) => t.classList.toggle('on', t.id === `tab-${b.dataset.tab}`));
   if (b.dataset.tab === 'curve') {
+    if (!curveNodes.length) newCurve();
     loadCurves();
     drawEditor();
   }
@@ -69,6 +101,7 @@ async function boot() {
   meta = await api('/api/meta');
   fillGeos($('#run-geo'), true);
   drawer.renderFields('');
+  fillTzOptions();
   await loadTemplates();
   await loadPresets();
   await loadCurves();
@@ -81,6 +114,18 @@ function fillGeos(sel, withAll) {
   sel.innerHTML = '';
   if (withAll) sel.append(Object.assign(el('option', '', '全部地区'), { value: 'all' }));
   for (const g of meta.geos) sel.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+}
+
+const TZ_CHOICES = ['UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+  'Europe/London', 'Europe/Berlin', 'Asia/Kolkata', 'Asia/Tokyo', 'Australia/Sydney', 'Asia/Shanghai'];
+
+function fillTzOptions() {
+  const sel = $('#curve-tz');
+  sel.innerHTML = '';
+  sel.append(Object.assign(el('option', '', '跟随任务地区（不锚定）'), { value: '' }));
+  const zones = new Set(TZ_CHOICES);
+  for (const g of meta.geos) for (const tz of g.tz || []) zones.add(tz);
+  for (const tz of [...zones].sort()) sel.append(Object.assign(el('option', '', tz), { value: tz }));
 }
 
 /* ---------------- templates ---------------- */
@@ -105,9 +150,6 @@ async function loadTemplates() {
   loadFill();
 }
 
-/* Fill preview for the send screen: which slots are fixed, which get
- * substituted, and by what. Identities are minted per signal, so this is the
- * only place the request shape is shown before a task. */
 async function loadFill() {
   const box = $('#run-fill');
   const id = $('#run-template').value;
@@ -340,12 +382,10 @@ function insert(text) {
 
 $('#field-search').addEventListener('input', (e) => drawer.renderFields(e.target.value));
 
-/* ================= curves ================= */
+/* ================= curves (SignalHub-style editor) ================= */
 
-const SEG = 24;
-let curvePoints = Array(SEG).fill(0.5);
+let curveNodes = []; // current editing buffer: [[h,w,b],...]
 let currentCurve = null; // the saved curve being edited, null = unsaved
-let curveDrawing = false;
 
 async function loadCurves() {
   curves = (await api('/api/curves')).rows;
@@ -354,12 +394,12 @@ async function loadCurves() {
   body.innerHTML = '';
   for (const c of curves) {
     const tr = el('tr');
+    const nameTd = el('td');
+    nameTd.append(el('span', '', c.name), ' ');
     const spark = el('canvas', 'spark');
     spark.width = 110;
     spark.height = 26;
-    drawSpark(spark, c.points);
-    const nameTd = el('td');
-    nameTd.append(el('span', '', c.name), ' ');
+    drawSpark(spark, c.nodes);
     nameTd.append(spark);
     nameTd.style.cursor = 'pointer';
     nameTd.addEventListener('click', () => editCurve(c));
@@ -376,31 +416,27 @@ async function loadCurves() {
     });
     const td = el('td');
     td.append(edit, ' ', use, ' ', del);
-    tr.append(nameTd, el('td', '', shapeText(c.points)), el('td', '', fmtDate(c.updatedAt)), td);
+    tr.append(nameTd, el('td', '', c.tz || '跟随地区'), el('td', '', shapeText(c.nodes)), el('td', '', fmtDate(c.updatedAt)), td);
     body.append(tr);
   }
   refreshRunOptions();
 }
 
-function shapeText(pts) {
-  const max = Math.max(...pts, 0.0001);
-  const parts = [];
-  const buckets = [[0, 6, '前段'], [6, 12, '中前'], [12, 18, '中后'], [18, 24, '尾段']];
-  for (const [a, b, label] of buckets) {
-    const avg = pts.slice(a, b).reduce((x, y) => x + y, 0) / (b - a);
-    parts.push(`${label} ${(avg / max * 100).toFixed(0)}%`);
-  }
-  return parts.join(' · ');
+function shapeText(nodes) {
+  const shares = hourlyShares(nodes);
+  const buckets = [[0, 6, '深夜'], [6, 12, '上午'], [12, 18, '下午'], [18, 24, '晚间']];
+  return buckets.map(([a, b, label]) => `${label} ${shares.slice(a, b).reduce((x, y) => x + y, 0).toFixed(0)}%`).join(' · ');
 }
 
-function drawSpark(canvas, pts) {
+function drawSpark(canvas, nodes) {
   const ctx = canvas.getContext('2d');
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
-  const max = Math.max(...pts, 0.0001);
-  const bw = w / pts.length;
-  pts.forEach((v, i) => {
+  const vals = Array.from({ length: 24 }, (_, x) => Math.max(0, curveAt(nodes, x)));
+  const max = Math.max(...vals, 0.0001);
+  const bw = w / 24;
+  vals.forEach((v, i) => {
     const bh = (v / max) * (h - 2);
     ctx.fillStyle = '#4ea1ff';
     ctx.fillRect(i * bw + 0.5, h - bh, bw - 1, bh);
@@ -409,19 +445,23 @@ function drawSpark(canvas, pts) {
 
 function editCurve(c) {
   currentCurve = c;
-  curvePoints = c.points.slice(0, SEG);
-  while (curvePoints.length < SEG) curvePoints.push(0);
+  curveNodes = c.nodes.map((n) => [...n]);
   $('#curve-name').value = c.name;
+  $('#curve-tz').value = c.tz || '';
   $('#curve-msg').textContent = '';
+  curveSelected = 0;
   drawEditor();
 }
 
 function newCurve() {
   currentCurve = null;
-  curvePoints = Array(SEG).fill(0.5);
+  // a plain flat day — the user reworks it in the editor
+  curveNodes = [[0, 0.5, 0.5], [24, 0.5, 0.5]];
   $('#curve-name').value = '';
-  $('#curve-msg').textContent = '新曲线：拖动绘制后保存';
+  $('#curve-tz').value = '';
+  $('#curve-msg').textContent = '新曲线：拖动节点绘制后保存';
   $('#curve-msg').className = 'msg';
+  curveSelected = 0;
   drawEditor();
 }
 
@@ -436,103 +476,211 @@ function useCurveForTask(c) {
   toast(`已选择曲线「${c.name}」`);
 }
 
-const PRESETS = {
-  flat: () => Array(SEG).fill(0.5),
-  front: () => Array.from({ length: SEG }, (_, i) => Math.max(0.05, 1 - i / (SEG - 1))),
-  back: () => Array.from({ length: SEG }, (_, i) => Math.max(0.05, i / (SEG - 1))),
-  twin: () => {
-    const g = (x, mu, s) => Math.exp(-((x - mu) ** 2) / (2 * s * s));
-    const pts = [];
-    for (let i = 0; i < SEG; i++) {
-      const x = i / (SEG - 1);
-      pts.push(Math.min(1, Math.max(0.05, (g(x, 0.25, 0.12) + g(x, 0.75, 0.12)) * 1.1)));
-    }
-    return pts;
-  },
-  rampup: () => Array.from({ length: SEG }, (_, i) => 0.05 + 0.95 * ((i + 1) / SEG)),
-  zero: () => Array(SEG).fill(0),
-};
+/* edit geometry: canvas maps 0..24 h horizontally and 0..1 vertically */
+const EDIT = { pad: { l: 34, r: 12, t: 14, b: 22 }, h: 230 };
+let curveSelected = 0;
+let dragIndex = null;
 
-$$('#tab-curve [data-preset]').forEach((b) => b.addEventListener('click', () => {
-  const p = PRESETS[b.dataset.preset];
-  if (!p) return;
-  curvePoints = p();
-  drawEditor();
-}));
-
-function drawEditor() {
+/** Metrics only — never touches canvas size (resizing clears the bitmap). */
+function editorMetrics() {
   const canvas = $('#curve-canvas');
-  const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 600;
-  const h = 200;
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-  drawCurveShape(ctx, w, h, curvePoints);
+  const plotW = w - EDIT.pad.l - EDIT.pad.r;
+  const plotH = EDIT.h - EDIT.pad.t - EDIT.pad.b;
+  return { w, plotW, plotH, x: (hh) => EDIT.pad.l + (hh / 24) * plotW, y: (v) => EDIT.pad.t + (1 - v) * plotH };
 }
 
-// shared shape renderer (both the editor and the run preview)
-function drawCurveShape(ctx, w, h, pts, opts = {}) {
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = opts.bg || '#1b2430';
-  ctx.fillRect(0, 0, w, h);
-  const pad = 14;
-  const plotH = h - pad - 8;
-  const bw = w / pts.length;
+function drawEditor() {
+  if (!curveNodes.length) return;
+  const canvas = $('#curve-canvas');
+  const { w, plotW, plotH, x, y } = editorMetrics();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = w * dpr;
+  canvas.height = EDIT.h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, EDIT.h);
+  // grid
   ctx.strokeStyle = '#253040';
   ctx.fillStyle = '#8496a8';
   ctx.font = '9px sans-serif';
-  for (let k = 0; k <= 4; k++) {
-    const y = pad + plotH * (k / 4);
+  for (let q = 0; q <= 4; q++) {
+    const gy = EDIT.pad.t + (q / 4) * plotH;
     ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(w, y);
+    ctx.moveTo(EDIT.pad.l, gy);
+    ctx.lineTo(EDIT.pad.l + plotW, gy);
     ctx.stroke();
-    ctx.fillText(`${100 - k * 25}%`, 2, y - 1);
+    ctx.fillText(`${100 - q * 25}%`, 2, gy + 3);
   }
-  const max = Math.max(...pts, 0.0001);
-  pts.forEach((v, i) => {
-    const bh = (v / max) * plotH;
-    ctx.fillStyle = '#4ea1ff';
-    ctx.fillRect(i * bw + 0.5, pad + plotH - bh, Math.max(1, bw - 1.5), bh);
+  for (let hh = 0; hh <= 24; hh += 3) {
+    const gx = x(hh);
+    ctx.beginPath();
+    ctx.moveTo(gx, EDIT.pad.t);
+    ctx.lineTo(gx, EDIT.pad.t + plotH);
+    ctx.stroke();
+    ctx.fillText(`${hh}:00`, gx - 8, EDIT.h - 6);
+  }
+  // the curve (sharp, sampled every 5 minutes)
+  ctx.strokeStyle = '#4ea1ff';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  for (let i = 0; i <= 288; i++) {
+    const hh = (i / 288) * 24;
+    const px = x(hh);
+    const py = y(Math.max(0, Math.min(1, curveAt(curveNodes, hh))));
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+  // filled area
+  ctx.fillStyle = 'rgba(78,161,255,0.10)';
+  ctx.beginPath();
+  ctx.moveTo(x(0), y(0));
+  for (let i = 0; i <= 288; i++) {
+    const hh = (i / 288) * 24;
+    ctx.lineTo(x(hh), y(Math.max(0, Math.min(1, curveAt(curveNodes, hh)))));
+  }
+  ctx.lineTo(x(24), y(0));
+  ctx.closePath();
+  ctx.fill();
+  // handles
+  curveNodes.forEach((n, i) => {
+    const px = x(n[0]);
+    const py = y(Math.max(0, Math.min(1, n[1])));
+    ctx.beginPath();
+    ctx.arc(px, py, i === curveSelected ? 6 : 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = i === curveSelected ? '#4ea1ff' : '#d7e0ea';
+    ctx.strokeStyle = '#4ea1ff';
+    ctx.lineWidth = 2;
+    ctx.fill();
+    ctx.stroke();
   });
-  // window progress ticks
-  ctx.fillStyle = '#8496a8';
-  for (let i = 0; i < pts.length; i += 4) ctx.fillText(`${Math.round((i / pts.length) * 100)}%`, i * bw + 1, h - 1);
+  syncEditorFields();
+}
+
+function syncEditorFields() {
+  const sel = $('#curve-node');
+  sel.innerHTML = '';
+  curveNodes.forEach((n, i) => {
+    sel.append(Object.assign(el('option', '', `${n[0].toFixed(2)} 时`), { value: String(i) }));
+  });
+  sel.value = String(Math.min(curveSelected, curveNodes.length - 1));
+  const i = Math.min(Math.max(0, curveSelected), curveNodes.length - 1);
+  const n = curveNodes[i];
+  if (!n) return;
+  $('#curve-weight').value = n[1].toFixed(2);
+  $('#curve-bend').value = String(n[2]);
+  $('#curve-bend').disabled = i === curveNodes.length - 1;
+  // pointer overlay: same CSS-pixel space as the drawing
+  const host = $('#curve-points');
+  host.innerHTML = '';
+  host.style.height = `${EDIT.h}px`;
+  const { x, y } = editorMetrics();
+  curveNodes.forEach((nn, idx) => {
+    const btn = el('button', 'curve-point');
+    btn.type = 'button';
+    btn.style.left = `${x(nn[0])}px`;
+    btn.style.top = `${y(Math.max(0, Math.min(1, nn[1])))}px`;
+    btn.title = `${nn[0].toFixed(2)} 时 · 权重 ${nn[1].toFixed(2)}`;
+    if (idx === curveSelected) btn.classList.add('sel');
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      curveSelected = idx;
+      dragIndex = idx;
+      btn.setPointerCapture(ev.pointerId);
+      drawEditor();
+    });
+    btn.addEventListener('pointermove', (ev) => {
+      if (dragIndex !== idx) return;
+      const g = editorMetrics();
+      const rect = $('#curve-canvas').getBoundingClientRect();
+      const px = ev.clientX - rect.left;
+      const py = ev.clientY - rect.top;
+      const hh = Math.max(0, Math.min(24, ((px - EDIT.pad.l) / g.plotW) * 24));
+      const v = Math.max(0, Math.min(1, 1 - (py - EDIT.pad.t) / g.plotH));
+      const nn2 = curveNodes[idx];
+      nn2[1] = +v.toFixed(3);
+      if (idx > 0 && idx < curveNodes.length - 1) {
+        nn2[0] = +Math.max(curveNodes[idx - 1][0] + 0.01, Math.min(curveNodes[idx + 1][0] - 0.01, hh)).toFixed(2);
+      }
+      drawEditor();
+    });
+    const stop = () => {
+      if (dragIndex === idx) dragIndex = null;
+    };
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      removeNode(idx);
+    });
+    host.append(btn);
+  });
+  const shares = hourlyShares(curveNodes);
+  const grid = $('#curve-shares');
+  grid.innerHTML = '';
+  shares.forEach((s, h) => {
+    const cell = el('span');
+    cell.innerHTML = `${h}:00 <b>${s.toFixed(1)}%</b>`;
+    grid.append(cell);
+  });
+}
+
+function removeNode(i) {
+  if (i <= 0 || i >= curveNodes.length - 1) return;
+  curveNodes.splice(i, 1);
+  curveSelected = Math.min(curveSelected, curveNodes.length - 1);
+  drawEditor();
 }
 
 (function bindEditor() {
   const canvas = $('#curve-canvas');
-  const valueAt = (ev) => {
+  canvas.addEventListener('dblclick', (ev) => {
+    if (curveNodes.length >= 100) return;
+    const g = editorMetrics();
     const rect = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(rect.width - 1, ev.clientX - rect.left));
-    const y = Math.max(0, Math.min(rect.height - 1, ev.clientY - rect.top));
-    return { i: Math.min(SEG - 1, Math.floor((x / rect.width) * SEG)), v: Math.max(0, Math.min(1, 1 - y / rect.height)) };
-  };
-  const paint = (ev) => {
-    const { i, v } = valueAt(ev);
-    curvePoints[i] = +v.toFixed(3);
+    const px = ev.clientX - rect.left;
+    const py = ev.clientY - rect.top;
+    const hh = ((px - EDIT.pad.l) / g.plotW) * 24;
+    const v = Math.max(0, Math.min(1, 1 - (py - EDIT.pad.t) / g.plotH));
+    if (hh <= 0.05 || hh >= 23.95) return;
+    if (curveNodes.some((n) => Math.abs(n[0] - hh) < 0.05)) return;
+    curveNodes.push([+hh.toFixed(2), +v.toFixed(3), 0.5]);
+    curveNodes.sort((a, b) => a[0] - b[0]);
+    curveSelected = curveNodes.findIndex((n) => n[0] === +hh.toFixed(2));
     drawEditor();
-  };
-  canvas.addEventListener('pointerdown', (ev) => {
-    curveDrawing = true;
-    canvas.setPointerCapture(ev.pointerId);
-    paint(ev);
   });
-  canvas.addEventListener('pointermove', (ev) => {
-    if (curveDrawing) paint(ev);
-  });
-  canvas.addEventListener('pointerup', () => (curveDrawing = false));
-  canvas.addEventListener('pointercancel', () => (curveDrawing = false));
 })();
+
+$('#curve-node').addEventListener('change', (e) => {
+  curveSelected = Number(e.target.value) || 0;
+  drawEditor();
+});
+$('#curve-weight').addEventListener('change', (e) => {
+  const n = curveNodes[curveSelected];
+  if (!n) return;
+  n[1] = +Math.max(0, Math.min(1, Number(e.target.value) || 0)).toFixed(3);
+  drawEditor();
+});
+$('#curve-bend').addEventListener('input', (e) => {
+  const n = curveNodes[curveSelected];
+  if (!n || curveSelected === curveNodes.length - 1) return;
+  n[2] = +Number(e.target.value).toFixed(2);
+  drawEditor();
+});
+$('#curve-delnode').addEventListener('click', () => removeNode(curveSelected));
 
 $('#curve-save').addEventListener('click', async () => {
   const msg = $('#curve-msg');
   try {
     const out = await api('/api/curves', {
       method: 'POST',
-      body: { id: currentCurve ? currentCurve.id : undefined, name: $('#curve-name').value || '未命名曲线', points: curvePoints },
+      body: {
+        id: currentCurve ? currentCurve.id : undefined,
+        name: $('#curve-name').value || '未命名曲线',
+        tz: $('#curve-tz').value || null,
+        nodes: curveNodes,
+      },
     });
     currentCurve = out.row;
     msg.textContent = '已保存';
@@ -575,13 +723,13 @@ async function loadPresets() {
     const spark = el('canvas', 'spark');
     spark.width = 110;
     spark.height = 26;
-    drawSpark(spark, p.hours.map((v) => Math.max(0, v)));
+    drawSpark(spark, p.curve);
     nameTd.append(spark);
     const use = el('button', 'mini', '用于任务');
     use.addEventListener('click', () => usePresetForTask(p));
     const td = el('td');
     td.append(use);
-    trAppend(body, nameTd, el('td', '', p.desc), td);
+    trAppend(body, nameTd, el('td', '', `${p.tz} · ${p.desc}`), td);
   }
   // keep the run select in step with the fetched catalog
   if ($('#run-curve')) refreshRunOptions();
@@ -614,7 +762,7 @@ function refreshRunOptions() {
   sel.append(Object.assign(el('option', '', '内置 · 按当地作息曲线'), { value: 'local' }));
   if (presets.length) {
     const group = el('optgroup');
-    group.label = '内置策略 · 美国（ATUS）';
+    group.label = '内置策略 · SignalHub 调研';
     for (const p of presets) group.append(Object.assign(el('option', '', p.name), { value: p.id }));
     sel.append(group);
   }
@@ -628,120 +776,67 @@ async function refreshCurvePreview() {
   const sel = $('#run-curve').value;
   const canvas = $('#run-curve-canvas');
   const note = $('#run-curve-note');
-  const windowHours = Number($('#run-window').value) || 0;
+  const days = Number($('#run-days').value) || 0;
   const noisePct = Number($('#run-noise').value) || 0;
-  if (windowHours <= 0) {
-    note.textContent = '窗口为 0：尽快发，不按曲线铺开。';
+  if (days <= 0) {
+    note.textContent = '铺开 0 天：尽快发，曲线只用于对照（不铺开）。';
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || 600;
     canvas.width = w * dpr;
-    canvas.height = 84 * dpr;
+    canvas.height = 110 * dpr;
     const ctx = canvas.getContext('2d');
     ctx.scale(dpr, dpr);
-    drawCurveShape(ctx, w, 84, Array(SEG).fill(0.1));
+    drawHourBins(ctx, w, 110, Array(24).fill(0), Array(24).fill(0));
     return;
   }
-  const noiseNote = noisePct > 0 ? `；噪声 ±${noisePct}%（每次任务重掷）` : '';
-  if (sel === 'local' || presets.some((p) => p.id === sel)) {
-    const seq = ++previewSeq;
-    const geo = $('#run-geo').value;
-    const count = Number($('#run-count').value) || 240;
-    const presetQ = sel === 'local' ? '' : `&preset=${encodeURIComponent(sel)}`;
-    const noise = Math.min(1, noisePct / 100);
-    try {
-      const data = await api(`/api/schedule?geo=${encodeURIComponent(geo)}&count=${count}&window=${windowHours}${presetQ}&noise=${noise}`);
-      if (seq !== previewSeq) return;
-      const segs = data.segs && data.segs.length ? data.segs : Array(SEG).fill(1);
-      drawSegsOnCanvas(canvas, segs, 84);
-      if (sel === 'local') {
-        note.textContent = `按涉入国家的当地观看曲线落点（${geo === 'all' ? '全部地区' : geo}，窗口 ${windowHours} 小时）${noiseNote}。`;
-      } else {
-        const p = presets.find((x) => x.id === sel);
-        note.textContent = `内置策略「${p ? p.name : sel}」：按当地时钟 ${windowHours} 小时窗口落点${noiseNote}。`;
-      }
-    } catch {
-      /* preview is best-effort */
-    }
-    return;
+  const noiseNote = noisePct > 0 ? `；噪声 ±${noisePct}%` : '';
+  const seq = ++previewSeq;
+  const geo = $('#run-geo').value;
+  const count = Math.min(Number($('#run-count').value) || 240, 20000);
+  const q = new URLSearchParams({ geo, count: String(count), days: String(days), noise: String(Math.min(1, noisePct / 100)) });
+  if (sel !== 'local' && presets.some((p) => p.id === sel)) q.set('preset', sel);
+  else if (sel !== 'local') q.set('curve', sel);
+  try {
+    const data = await api(`/api/schedule?${q.toString()}`);
+    if (seq !== previewSeq) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 600;
+    canvas.width = w * dpr;
+    canvas.height = 110 * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    drawHourBins(ctx, w, 110, data.bins, Array(24).fill(0));
+    let label;
+    if (sel === 'local') label = `按涉入国家当地作息`;
+    else if (presets.some((p) => p.id === sel)) label = `内置「${presets.find((p) => p.id === sel).name}」`;
+    else label = `自定义「${(curves.find((x) => x.id === sel) || {}).name || sel}」`;
+    const perDay = (data.perDay || []).map((d) => d.count);
+    note.textContent = `${label} · ${data.tz} · 铺开 ${data.days} 天 · 每天约 ${perDay.join(' / ') || count} 条${noiseNote}。`;
+  } catch (err) {
+    if (seq === previewSeq) note.textContent = `预览失败：${err.message}`;
   }
-  const c = curves.find((x) => x.id === sel);
-  if (!c) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth || 600;
-  canvas.width = w * dpr;
-  canvas.height = 84 * dpr;
-  const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-  // saved curves are window-progress shapes: show them as-is (noise reshapes
-  // density, not the drawn layout; the run-time snapshot applies it)
-  drawCurveShape(ctx, w, 84, c.points);
-  note.textContent = `自定义曲线「${c.name}」：窗口 ${windowHours} 小时，按段密度落点${noiseNote}。`;
 }
 
-function drawSegsOnCanvas(canvas, segs, height) {
-  const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth || 600;
-  canvas.width = w * dpr;
-  canvas.height = height * dpr;
-  const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-  const max = Math.max(...segs, 1);
-  drawCurveShape(ctx, w, height, segs.map((v) => v / max));
-}
-
-/* planned vs actual curve with the window position line; shared by the live
- * card and the task detail */
-function drawTaskCurve(canvas, run, height = 90) {
-  const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth || 600;
-  canvas.width = w * dpr;
-  canvas.height = height * dpr;
-  const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, w, height);
-  const plan = run.planSegs && run.planSegs.length ? run.planSegs : Array(SEG).fill(0);
-  const actual = run.actualSegs && run.actualSegs.length ? run.actualSegs : Array(SEG).fill(0);
-  if (run.instant || (!plan.some((v) => v > 0) && !actual.some((v) => v > 0))) {
-    ctx.fillStyle = '#8496a8';
-    ctx.font = '11px sans-serif';
-    ctx.fillText(run.instant ? '尽快发模式（未铺开曲线）' : '等待开始…', 8, height / 2);
-    return;
-  }
-  const max = Math.max(1, ...plan, ...actual);
-  const bw = w / plan.length;
+function drawHourBins(ctx, w, h, bins, extra) {
+  ctx.clearRect(0, 0, w, h);
+  const max = Math.max(1, ...bins, ...(extra || []));
+  const plotH = h - 18;
+  const bw = w / 24;
   const draw = (arr, color, inset) => {
     arr.forEach((v, i) => {
-      const bh = (v / max) * (height - 14);
+      const bh = (v / max) * plotH;
       ctx.fillStyle = color;
-      ctx.fillRect(i * bw + inset, height - 4 - bh, Math.max(1, bw - inset * 2), bh);
+      ctx.fillRect(i * bw + inset, 2 + plotH - bh, Math.max(1, bw - inset * 2), bh);
     });
   };
-  draw(plan, '#3a5677', 1);
-  draw(actual, '#4ea1ff', 1);
-  // window position line: where the emitter is right now
-  let pos = null;
-  if (run.windowStart && run.windowEnd && run.windowEnd > run.windowStart) {
-    pos = (Date.now() - new Date(run.windowStart).getTime()) / (new Date(run.windowEnd).getTime() - new Date(run.windowStart).getTime());
-  }
-  if (pos != null) {
-    const x = Math.max(0, Math.min(1, pos)) * w;
-    ctx.strokeStyle = '#f0a33a';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height - 8);
-    ctx.stroke();
-    ctx.fillStyle = '#f0a33a';
-    ctx.font = '10px sans-serif';
-    const label = `当前位置 ${(Math.max(0, Math.min(1, pos)) * 100).toFixed(0)}%`;
-    ctx.fillText(label, Math.min(w - 90, Math.max(2, x + 4)), 11);
-  }
+  draw(bins, '#3a5677', 1);
+  if (extra && extra.some((v) => v > 0)) draw(extra, '#4ea1ff', 1);
   ctx.fillStyle = '#8496a8';
   ctx.font = '9px sans-serif';
-  for (let i = 0; i < plan.length; i += 6) ctx.fillText(`${Math.round((i / plan.length) * 100)}%`, i * bw + 1, height - 1);
+  for (let i = 0; i < 24; i += 3) ctx.fillText(`${i}:00`, i * bw + 1, h - 4);
 }
 
-/* live tasks: several may run at once, each with its own curve canvas and
+/* live tasks: several may run at once, each with its own hour canvas and
  * signal stream */
 const liveRuns = new Map(); // id -> { run, stream: [], nextAt }
 let renderQueued = false;
@@ -757,7 +852,7 @@ const queueRender = () => {
     } catch {
       /* a render slip must not kill the SSE feed */
     }
-  }, 120);
+  }, 150);
 };
 
 function upsertLive(run) {
@@ -824,10 +919,11 @@ function buildLiveCard(id) {
   const barInner = el('i');
   bar.append(barInner);
   const canvas = el('canvas');
-  canvas.height = 90;
+  canvas.height = 120;
+  const nextLine = el('div', 'meta');
   const stream = el('ul', 'stream');
-  card.append(head, kpis, bar, canvas, stream);
-  card._ui = { title, cells, barInner, canvas, stream, meta: null };
+  card.append(head, kpis, bar, canvas, nextLine, stream);
+  card._ui = { title, cells, barInner, canvas, nextLine, stream, meta: null };
   return card;
 }
 
@@ -836,14 +932,27 @@ function updateLiveCard(card, entry) {
   const ui = card._ui;
   const s = run.stats || {};
   const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
-  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${run.templateName || ''} · ${run.def?.geoMode || '—'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
+  const days = run.def?.days ?? 0;
+  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${run.def?.geoMode || '—'} · ${days > 0 ? `铺开 ${run.days || days} 天` : '尽快发'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
   const left = Math.max(0, (s.total || 0) - (s.done || 0) - (s.skipped || 0));
   ui.cells[0].b.textContent = s.sent ?? 0;
   ui.cells[1].b.textContent = s.failed ?? 0;
   ui.cells[2].b.textContent = s.error ?? 0;
   ui.cells[3].b.textContent = left;
   ui.barInner.style.width = `${(((s.done || 0) + (s.skipped || 0)) / Math.max(1, s.total || 1) * 100).toFixed(1)}%`;
-  drawTaskCurve(ui.canvas, run, 90);
+  {
+    const dpr = window.devicePixelRatio || 1;
+    const w = ui.canvas.clientWidth || 600;
+    ui.canvas.width = w * dpr;
+    ui.canvas.height = 120 * dpr;
+    const ctx = ui.canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawHourBins(ctx, w, 120, run.planBins || [], run.actualBins || []);
+  }
+  const next = entry.nextAt || run.nextAt;
+  ui.nextLine.textContent = next
+    ? `下一条信号 ${hhmm(next)}（按当地曲线等待）`
+    : (isLive(run.state) ? '等待排程…' : '');
   // stream: newest first, cheap diff via first element identity
   const want = entry.stream;
   if (ui.stream._n !== want.length || ui.stream._first !== want[0]) {
@@ -851,8 +960,7 @@ function updateLiveCard(card, entry) {
     for (const item of want) {
       const li = el('li');
       const cls = item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'fail' : 'err';
-      li.append(el('span', 't', item.at), el('span', cls, STATUS_TEXT[item.status] || item.status), el('span', '', `#${item.slot}`), el('span', '', item.geo || ''));
-      if (item.seg != null) li.append(el('span', '', `第 ${item.seg + 1}/24 段`));
+      li.append(el('span', 't', item.at || ''), el('span', cls, STATUS_TEXT[item.status] || item.status), el('span', '', `#${item.slot}`), el('span', '', item.geo || ''));
       if (item.localHour != null) li.append(el('span', '', `当地 ${String(item.localHour).padStart(2, '0')}:00`));
       if (item.persisted === false) li.append(el('span', 'dimtag', '未落盘'));
       if (item.problems && item.problems.length) li.append(el('span', 'err', item.problems[0]));
@@ -919,7 +1027,7 @@ $('#run-start').addEventListener('click', async () => {
   } else {
     const c = curves.find((x) => x.id === curveSel);
     if (!c) return toast('所选曲线不存在', true);
-    curve = { mode: 'custom', name: c.name, points: c.points };
+    curve = { mode: 'custom', name: c.name, tz: c.tz, nodes: c.nodes };
   }
   try {
     const body = {
@@ -930,13 +1038,14 @@ $('#run-start').addEventListener('click', async () => {
       concurrency: Number($('#run-conc').value),
       retries: Number($('#run-retry').value),
       recordMode: $('#run-record').value,
-      windowHours: Number($('#run-window').value) || 0,
+      taskRows: Number($('#run-rows').value) || 0,
+      days: Number($('#run-days').value) || 0,
       noise: Math.min(1, Math.max(0, (Number($('#run-noise').value) || 0) / 100)),
       curve,
     };
     const out = await api('/api/runs', { method: 'POST', body });
     upsertLive(out.run);
-    $('#run-current').textContent = `已创建任务 ${out.run.id} · ${out.run.templateName} · 共 ${out.run.stats.total}`;
+    $('#run-current').textContent = `已创建任务 ${out.run.id} · ${out.run.templateName} · 共 ${out.run.stats.total} 条`;
     toast('任务已开始');
     loadRuns();
   } catch (err) {
@@ -949,7 +1058,7 @@ $('#run-geo').addEventListener('change', () => {
   loadFill();
   refreshCurvePreview();
 });
-['#run-count', '#run-window', '#run-noise'].forEach((sel) => $(sel).addEventListener('change', refreshCurvePreview));
+['#run-count', '#run-days', '#run-noise'].forEach((sel) => $(sel).addEventListener('change', refreshCurvePreview));
 $('#run-curve').addEventListener('change', refreshCurvePreview);
 
 /* ================= stats: per-task ================= */
@@ -1061,26 +1170,33 @@ async function refreshDetail(reset, more = false) {
   const done = (run.stats?.done || 0) + (run.stats?.skipped || 0);
   $('#dt-progress').textContent = `${done}/${run.stats?.total ?? '—'}`;
   const curveName = run.curve?.mode === 'custom'
-    ? `自定义「${run.curve.name}」`
+    ? `自定义「${run.curve.name}」${run.curve.tz ? ` @${run.curve.tz}` : ''}`
     : run.curve?.mode === 'preset'
-      ? `内置「${run.curve.preset || run.curve.name}」`
+      ? `内置「${run.curve.name}」`
       : '按当地作息';
   const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
+  const days = run.def?.days ?? 0;
+  const cap = data.taskRows > 0 ? `${data.taskRows} 行` : '不限';
   $('#dt-meta').textContent = [
     `任务 ${run.id}`,
     `模板 ${run.templateName || run.templateId}`,
     `地区 ${run.def?.geoMode || '—'}`,
     `曲线 ${curveName}`,
     noisePct > 0 ? `噪声 ±${noisePct}%` : '',
-    `窗口 ${run.def?.windowHours ? `${run.def.windowHours} 小时` : '尽快发'}`,
+    days > 0 ? `铺开 ${run.days || days} 天（${run.tz || 'UTC'}）` : '尽快发',
+    `明细落盘 ${data.persisted}/${cap}${data.diskOk ? '' : '（磁盘余量不足，已暂停落盘）'}`,
     `开始 ${fmtDate(run.startedAt)}`,
     run.endedAt ? `结束 ${fmtDate(run.endedAt)}` : '',
     `明细范围 ${data.ledger.scope === 'session' ? '本会话（运行中）' : '磁盘全量'}`,
   ].filter(Boolean).join(' · ');
-  $('#dt-stop').disabled = !isLive(run.state);
-  $('#dt-del').disabled = isLive(run.state);
-  drawTaskCurve($('#dt-curve'), run, 110);
-  drawBars($('#dt-hour'), sum.byHour);
+  const rangeNote = days > 0 && run.rangeStart && run.rangeEnd
+    ? `计划区间 ${fmtDate(run.rangeStart)} → ${fmtDate(run.rangeEnd)}`
+    : '';
+  $('#dt-plan-meta').textContent = [
+    rangeNote,
+    run.perDay && run.perDay.length ? `每天 ${run.perDay.map((d) => d.count).join(' / ')} 条` : '',
+  ].filter(Boolean).join(' · ');
+  drawTaskCurve($('#dt-curve'), run, 130);
   fillGeoTable('#dt-geo', sum.byGeo);
 
   tbody.innerHTML = more ? tbody.innerHTML : '';
@@ -1100,7 +1216,7 @@ async function refreshDetail(reset, more = false) {
       const box = $('#dt-log-detail');
       box.classList.remove('hidden');
       box.textContent = [
-        `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? '（未落盘，仅本会话）' : ''}`,
+        `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? `（${r.note || '未落盘'}）` : ''}`,
         `身份 ${r.identity}  地区 ${r.geo}  IP ${r.ip} (${r.ipSource})`,
         `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms${r.localHour != null ? `  当地 ${String(r.localHour).padStart(2, '0')}:00（${r.tz || '?'}）` : ''}`,
         r.problems.length ? `问题 ${r.problems.join('; ')}` : '',
@@ -1135,29 +1251,39 @@ function fillGeoTable(sel, by) {
   }
 }
 
-/* ---------------- charts ---------------- */
-
-function drawBars(canvas, bins) {
-  if (!canvas) return;
+/* planned vs actual on the 24-hour chart (plan = what the curve scheduled,
+ * actual = what the households' own clocks reported) */
+function drawTaskCurve(canvas, run, height = 120) {
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight || 110;
+  const w = canvas.clientWidth || 600;
   canvas.width = w * dpr;
-  canvas.height = h * dpr;
+  canvas.height = height * dpr;
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, w, h);
-  const list = bins && bins.length ? bins : Array(24).fill(0);
-  const max = Math.max(1, ...list);
+  ctx.clearRect(0, 0, w, height);
+  const plan = run.planBins && run.planBins.length ? run.planBins : Array(24).fill(0);
+  const actual = run.actualBins && run.actualBins.length ? run.actualBins : Array(24).fill(0);
+  if (run.instant || (!plan.some((v) => v > 0) && !actual.some((v) => v > 0))) {
+    ctx.fillStyle = '#8496a8';
+    ctx.font = '11px sans-serif';
+    ctx.fillText(run.instant ? '尽快发模式（未按曲线铺开）' : '等待开始…', 8, height / 2);
+    return;
+  }
+  const max = Math.max(1, ...plan, ...actual);
+  const plotH = height - 18;
   const bw = w / 24;
-  list.forEach((v, i) => {
-    const bh = (v / max) * (h - 14);
-    ctx.fillStyle = i >= 18 || i <= 1 ? '#4ea1ff' : '#3a5677';
-    ctx.fillRect(i * bw + 1, h - 12 - bh, bw - 2, bh);
-  });
+  const draw = (arr, color, inset) => {
+    arr.forEach((v, i) => {
+      const bh = (v / max) * plotH;
+      ctx.fillStyle = color;
+      ctx.fillRect(i * bw + inset, 2 + plotH - bh, Math.max(1, bw - inset * 2), bh);
+    });
+  };
+  draw(plan, '#3a5677', 1);
+  draw(actual, '#4ea1ff', 1);
   ctx.fillStyle = '#8496a8';
   ctx.font = '9px sans-serif';
-  for (let i = 0; i < 24; i += 4) ctx.fillText(String(i), i * bw + 1, h - 2);
+  for (let i = 0; i < 24; i += 3) ctx.fillText(`${i}:00`, i * bw + 1, height - 4);
 }
 
 /* ---------------- SSE ---------------- */
@@ -1168,7 +1294,8 @@ es.onmessage = (ev) => {
   if (e.type === 'start') {
     // a task started elsewhere (another tab, or the API): pull its record so
     // it shows up as a live card here too
-    if (e.run && !liveRuns.has(e.run)) {
+    if (e.snapshot) upsertLive(e.snapshot);
+    else if (e.run && !liveRuns.has(e.run)) {
       api('/api/runs').then((d) => {
         const r = d.rows.find((x) => x.id === e.run);
         if (r) upsertLive(r);
@@ -1179,30 +1306,26 @@ es.onmessage = (ev) => {
     const en = liveRuns.get(e.run);
     if (en && en.run) {
       en.run.stats = e.stats || en.run.stats;
+      if (e.pending != null) en.run.pending = e.pending;
       queueRender();
     }
   }
-  if (e.type === 'slot') {
+  if (e.type === 'slots') {
     const en = liveRuns.get(e.run);
     if (en) {
-      en.stream.unshift({
-        at: fmtTime(new Date().toISOString()),
-        slot: e.slot,
-        status: e.status,
-        geo: e.geo,
-        seg: e.seg,
-        localHour: e.localHour,
-        persisted: e.persisted,
-        problems: e.problems,
-        label: e.label,
-      });
+      for (const item of e.items || []) {
+        en.stream.unshift({ ...item, at: hhmm(new Date(item.at || Date.now()).toISOString()) });
+      }
       if (en.stream.length > 60) en.stream.length = 60;
       queueRender();
     }
   }
   if (e.type === 'idle') {
     const en = liveRuns.get(e.run);
-    if (en) en.nextAt = e.nextAt;
+    if (en) {
+      en.nextAt = e.nextAt;
+      queueRender();
+    }
   }
   if (e.type === 'end' || e.type === 'run-error') {
     if (e.type === 'run-error') toast(`任务出错：${e.error}`, true);

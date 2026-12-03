@@ -19,6 +19,7 @@ const store = require('./lib/store');
 const { IdentityStore } = require('./lib/identities');
 const { Ledger } = require('./lib/ledger');
 const { CurveStore } = require('./lib/curves');
+const curveLib = require('./lib/curve');
 const presets = require('./lib/presets');
 const template = require('./lib/template');
 const sdk = require('./lib/sdk');
@@ -182,6 +183,11 @@ function taskDetail(run, query) {
     // ephemeral rows shed from the session and never persisted: gone for good,
     // so the detail list is genuinely partial (counters are not)
     lost: ledger.ringLost(run.id),
+    // rows this task actually sent to disk this session, and its configured
+    // cap — the panel says so instead of leaving the user guessing
+    persisted: ledger.persistedFor(run.id),
+    taskRows: Number(run.def?.taskRows) || 0,
+    diskOk: ledger.volumeOk(),
     runtime: snap.stats || null,
   };
 }
@@ -216,7 +222,7 @@ async function route(req, res, url) {
         tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
         brands: Object.keys(geos[cc].model),
       })),
-      limits: { maxConcurrency: CONFIG.maxConcurrency },
+      limits: { maxConcurrency: CONFIG.maxConcurrency, maxDays: CONFIG.maxDays, defaultTaskRows: CONFIG.defaultTaskRows, maxTaskRows: CONFIG.maxTaskRows },
     });
   }
 
@@ -227,7 +233,12 @@ async function route(req, res, url) {
 
   if (pathname === '/api/curves' && method === 'POST') {
     const body = await readBody(req);
-    const row = curves.save({ id: body.id, name: body.name, points: body.points });
+    const row = curves.save({
+      id: body.id,
+      name: body.name,
+      tz: typeof body.tz === 'string' && body.tz ? body.tz : undefined,
+      nodes: body.nodes || body.points,
+    });
     return json(res, 200, { row });
   }
 
@@ -338,36 +349,45 @@ async function route(req, res, url) {
     const t = templates.find((x) => x.id === def.templateId);
     if (!t) return bad(res, 404, '模板不存在');
 
-    // curve snapshot: 'local' (built-in local-hours shape), 'preset' (built-in
-    // US strategy from real ATUS data, resolved by id and frozen into the task)
-    // or 'custom' (the task's own 24-segment points). The snapshot is frozen
-    // into the task, so editing or deleting a saved curve later never changes
-    // this task.
+    // curve snapshot: 'local' (built-in local-hours shape), 'preset' (a
+    // built-in SignalHub strategy, resolved by id and frozen), or 'custom'
+    // (the task's own node list). Mode + nodes + tz are frozen into the task,
+    // so editing or deleting the saved curve later never changes this task.
     const rawCurve = def.curve && typeof def.curve === 'object' ? def.curve : {};
-    const points = Array.isArray(rawCurve.points)
-      ? rawCurve.points.slice(0, 24).map((v) => Math.max(0, Number(v) || 0))
-      : [];
-    const custom = rawCurve.mode === 'custom' && points.some((v) => v > 0);
-    if (rawCurve.mode === 'custom' && !custom) return bad(res, 400, '自定义曲线不能全为零');
     const preset = rawCurve.mode === 'preset' ? presets.get(rawCurve.id) : null;
     if (rawCurve.mode === 'preset' && !preset) return bad(res, 400, '内置曲线不存在');
-    const curve = preset
-      ? { mode: 'preset', shape: 'clock', id: preset.id, preset: preset.name, name: preset.name, hours: preset.hours }
-      : custom
-        ? { mode: 'custom', shape: 'window', name: String(rawCurve.name || '自定义曲线').slice(0, 60), points }
-        : { mode: 'local', shape: 'local', name: '按当地作息' };
+    let curve;
+    if (preset) {
+      curve = { mode: 'preset', id: preset.id, name: preset.name, tz: preset.tz, nodes: preset.curve };
+    } else if (rawCurve.mode === 'custom') {
+      let nodes;
+      try {
+        nodes = curveLib.normalizeNodes(rawCurve.nodes || rawCurve.points || []);
+      } catch (err) {
+        return bad(res, 400, err.message);
+      }
+      if (!nodes.some(([, w]) => w > 0)) return bad(res, 400, '自定义曲线不能全为零');
+      const tz = typeof rawCurve.tz === 'string' && rawCurve.tz ? rawCurve.tz : null;
+      if (tz && !schedule.isValidTz(tz)) return bad(res, 400, '曲线时区不是有效的 IANA 名称');
+      curve = { mode: 'custom', name: String(rawCurve.name || '自定义曲线').slice(0, 60), tz, nodes };
+    } else {
+      curve = { mode: 'local', name: '按当地作息' };
+    }
 
-    const windowHours = Math.max(0, Math.min(168, Number(def.windowHours) || 0));
+    const days = Math.max(0, Math.min(CONFIG.maxDays, Math.floor(Number(def.days) || 0)));
     const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
     const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
+    const tRaw = def.taskRows == null || def.taskRows === '' ? CONFIG.defaultTaskRows : Number(def.taskRows);
+    const taskRows = Number.isFinite(tRaw) ? Math.max(0, Math.min(CONFIG.maxTaskRows, Math.floor(tRaw))) : CONFIG.defaultTaskRows;
     const run = new Run({
       def: {
         ...def,
         name: String(def.name || '').slice(0, 60) || null,
         curve,
         noise,
-        windowHours,
+        days,
         recordMode,
+        taskRows,
         concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
         timeout: CONFIG.timeout,
       },
@@ -376,7 +396,11 @@ async function route(req, res, url) {
       ledger,
       onEvent: broadcast,
     });
-    run.prepare();
+    try {
+      run.prepare();
+    } catch (err) {
+      return bad(res, 400, err.message);
+    }
     runs.set(run.id, run);
     saveRuns();
     run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
@@ -419,25 +443,38 @@ async function route(req, res, url) {
     return bad(res, 404, '未找到接口');
   }
 
-  /* -- scheduling preview (built-in local-hours shape, strategy preset, or saved curve) -- */
+  /* -- scheduling preview (local-hours shape, strategy preset, or saved/custom nodes) -- */
   if (pathname === '/api/schedule' && method === 'GET') {
     const { searchParams } = url;
     const cc = searchParams.get('geo');
     const count = Math.min(Math.max(Number(searchParams.get('count')) || 240, 1), 20000);
-    const concurrency = Math.min(Math.max(Number(searchParams.get('concurrency')) || 24, 1), 400);
-    const windowHours = Number(searchParams.get('window')) || require('./lib/schedule').autoSpreadHours(count, concurrency);
+    const days = Math.max(1, Math.min(CONFIG.maxDays, Math.floor(Number(searchParams.get('days')) || 1)));
     const countries = cc && cc !== 'all' ? [String(cc).toUpperCase()] : null;
     const preset = presets.get(searchParams.get('preset'));
+    const savedId = searchParams.get('curve');
+    const saved = savedId ? curves.get(savedId) : null;
     const noise = Math.max(0, Math.min(1, Number(searchParams.get('noise')) || 0));
-    const plan = require('./lib/schedule').planWindow({
-      countries,
-      count,
-      baseMs: Date.now(),
-      spanMs: Math.max(0.05, windowHours) * 3600 * 1000,
-      hours: preset ? preset.hours : undefined,
-      noise,
-    });
-    return json(res, 200, { geo: cc || 'all', hours: windowHours, preset: preset ? preset.id : null, noise, bins: plan.bins, segs: plan.segs });
+    const tzQ = searchParams.get('tz');
+    let cv = { mode: 'local' };
+    if (preset) cv = { mode: 'preset', tz: preset.tz, nodes: preset.curve };
+    else if (saved) cv = { mode: 'custom', tz: tzQ || saved.tz, nodes: saved.nodes };
+    try {
+      const plan = schedule.planTask({ countries, count, days, baseMs: Date.now(), curve: cv, noise });
+      return json(res, 200, {
+        geo: cc || 'all',
+        days: plan.days,
+        tz: plan.tz,
+        preset: preset ? preset.id : null,
+        curve: saved ? saved.id : null,
+        noise,
+        bins: plan.bins,
+        perDay: plan.perDay.map((d) => ({ start: new Date(d.start).toISOString(), end: new Date(d.end).toISOString(), count: d.count })),
+        rangeStart: new Date(plan.startMs).toISOString(),
+        rangeEnd: new Date(plan.endMs).toISOString(),
+      });
+    } catch (err) {
+      return bad(res, 400, err.message);
+    }
   }
 
   return bad(res, 404, '未找到接口');

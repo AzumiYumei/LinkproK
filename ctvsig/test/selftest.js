@@ -185,121 +185,7 @@ async function liveSend() {
   results.push([!out2.ok ? 'PASS' : 'FAIL', '判据拦住坏请求', '']);
 }
 
-/* --- 10. schedule curve is evening-weighted, not flat --- */
-check('作息曲线聚焦晚间', () => {
-  for (const cc of ['US', 'DE', 'IN']) {
-    const bins = schedule.preview(cc, 4000);
-    const evening = bins[18] + bins[19] + bins[20] + bins[21];
-    const night = bins[2] + bins[3] + bins[4];
-    assert.ok(evening > night * 2, `${cc} 曲线太平 ${evening} vs ${night}`);
-    assert.ok(bins[19] > bins[3], `${cc} 20 点不比 4 点多`);
-  }
-});
-
-/* --- 10b. weighted plan: follows the curve, stays sorted, bins add up --- */
-check('计划表按作息加权且单调不降', () => {
-  const base = Date.now();
-  const plan = schedule.planWindow({ countries: ['US'], count: 3000, baseMs: base, spanMs: 24 * schedule.HOUR_MS });
-  const evening = plan.bins[18] + plan.bins[19] + plan.bins[20] + plan.bins[21];
-  const night = plan.bins[2] + plan.bins[3] + plan.bins[4];
-  assert.ok(evening > night, `计划未随曲线倾斜 ${evening} vs ${night}`);
-  const total = plan.bins.reduce((a, b) => a + b, 0);
-  assert.ok(Math.abs(total - 3000) <= 30, `计划总量偏差过大 ${total}`);
-  assert.strictEqual(plan.at.length, 3000);
-  for (let i = 1; i < plan.at.length; i++) {
-    assert.ok(plan.at[i] >= plan.at[i - 1], `计划表乱序 @${i}`);
-  }
-  assert.ok(plan.at[plan.at.length - 1] < base + 24 * schedule.HOUR_MS + 60000);
-});
-
-/* --- 10d. custom weights shape the plan's segment counts --- */
-check('自定义权重决定分段计划', () => {
-  const base = Date.now();
-  const weights = Array(24).fill(0).map((_, i) => (i < 6 ? 0.01 : i < 12 ? 1 : 0.01));
-  const plan = schedule.planWindow({ countries: ['DE'], count: 2400, baseMs: base, spanMs: 6 * schedule.HOUR_MS, weights });
-  assert.strictEqual(plan.segs.length, 24);
-  const mid = plan.segs.slice(6, 12).reduce((a, b) => a + b, 0);
-  const rest = plan.segs.reduce((a, b) => a + b, 0) - mid;
-  assert.ok(mid > rest * 10, `自定义权重未生效 mid=${mid} rest=${rest}`);
-  const total = plan.segs.reduce((a, b) => a + b, 0);
-  assert.strictEqual(total, 2400);
-  for (let i = 1; i < plan.at.length; i++) assert.ok(plan.at[i] >= plan.at[i - 1], '自定义权重计划乱序');
-});
-
-/* --- 10e. built-in US strategy presets: real shape, frozen tables --- */
-check('内置美国策略曲线形状与总量', () => {
-  const presets = require('../lib/presets');
-  const rows = presets.list();
-  assert.strictEqual(rows.length, 4);
-  for (const p of rows) {
-    assert.strictEqual(p.hours.length, 24, `${p.id} 应为 24 小时表`);
-    assert.ok(p.hours.some((v) => v > 0), `${p.id} 不能全为零`);
-    assert.ok(p.name && p.desc, `${p.id} 缺名称或说明`);
-  }
-  const byId = Object.fromEntries(rows.map((p) => [p.id, p]));
-  // the faithful table must peak in prime time and dip overnight
-  const real = byId['us-atus'].hours;
-  const evening = real[19] + real[20] + real[21];
-  const night = real[2] + real[3] + real[4] + real[5];
-  assert.ok(evening > night * 15, `真实作息晚间应远高于凌晨 ${evening} vs ${night}`);
-  assert.ok(real[20] === Math.max(...real), '真实作息峰值应在 20 点');
-  // day-only keeps the 08–17 slice and zeroes the rest
-  const day = byId['us-day'].hours;
-  assert.ok(day.slice(8, 18).every((v) => v > 0) && day.slice(0, 8).every((v) => v === 0) && day.slice(18).every((v) => v === 0), '白天档应只保留 08–17 点');
-  // twin adds its block to the same average, so noon must sit above us-atus
-  assert.ok(byId['us-twin'].hours[12] > real[12], '双峰应加浓午间');
-  // tables are copies: a caller mutating them cannot poison the catalog
-  rows[0].hours[0] = 999;
-  assert.notStrictEqual(presets.list()[0].hours[0], 999);
-});
-
-/* --- 10f. preset tables feed the planner like local-hours tables --- */
-check('内置曲线按当地时钟入计划', () => {
-  const presets = require('../lib/presets');
-  const base = Date.UTC(2026, 0, 15, 0, 0, 0);
-  const plan = schedule.planWindow({
-    countries: ['US'],
-    count: 2400,
-    baseMs: base,
-    spanMs: 24 * schedule.HOUR_MS,
-    hours: presets.get('us-prime').hours,
-  });
-  const total = plan.segs.reduce((a, b) => a + b, 0);
-  assert.strictEqual(total, 2400);
-  for (let i = 1; i < plan.at.length; i++) assert.ok(plan.at[i] >= plan.at[i - 1], '内置曲线计划乱序');
-  const evening = plan.bins[19] + plan.bins[20] + plan.bins[21];
-  const night = plan.bins[2] + plan.bins[3] + plan.bins[4];
-  assert.ok(evening > night * 5, `内置曲线应晚间集中 ${evening} vs ${night}`);
-});
-
-/* --- 10g. optional noise roughens the plan but keeps it a valid plan --- */
-check('噪声干扰可复现、有界、总量不变', () => {
-  const base = Date.now();
-  const weights = [1, 3, 5, 2, 8, 6, 1, 1, 2, 4, 7, 3, 1, 2, 6, 9, 4, 2, 5, 8, 3, 1, 2, 4].map((v, i) => v / (i + 1));
-  const clean = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights });
-  const seq = [0.9, 0.1, 0.7, 0.3, 0.5, 0.2, 0.8, 0.4, 0.6, 0.05, 0.95, 0.35, 0.65, 0.15, 0.85, 0.45, 0.55, 0.25, 0.75, 0.5, 0.5, 0.5, 0.5, 0.5];
-  let k = 0;
-  const rnd = () => seq[k++ % seq.length];
-  const noisy = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights, noise: 0.5, random: rnd });
-  const sum = (arr) => arr.reduce((a, b) => a + b, 0);
-  assert.strictEqual(sum(noisy.segs), 1200, '加噪后总量必须守恒');
-  assert.strictEqual(noisy.at.length, 1200);
-  for (let i = 1; i < noisy.at.length; i++) assert.ok(noisy.at[i] >= noisy.at[i - 1], '加噪后计划乱序');
-  assert.notDeepStrictEqual(noisy.segs, clean.segs, '加噪后分段应与无噪声不同');
-  // same injected randomness -> same plan (reproducible), zero noise -> identical to clean
-  let k2 = 0;
-  const noisy2 = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights, noise: 0.5, random: () => seq[k2++ % seq.length] });
-  assert.deepStrictEqual(noisy2.segs, noisy.segs, '同一随机序列应得到同一计划');
-  const zero = schedule.planWindow({ countries: ['US'], count: 1200, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights, noise: 0 });
-  assert.deepStrictEqual(zero.segs, clean.segs, '噪声 0 应与原行为一致');
-  // noise never invents density where the curve has none: a zero-weight
-  // segment must stay empty even at full noise
-  const gap = weights.map((v, i) => (i === 5 ? 0 : v));
-  const nz = schedule.planWindow({ countries: ['US'], count: 600, baseMs: base, spanMs: 12 * schedule.HOUR_MS, weights: gap, noise: 1, random: rnd });
-  assert.strictEqual(nz.segs[5], 0, '全噪下零密度段仍应保持为零');
-});
-
-/* --- 10c. local hour conversion, DST included --- */
+/* --- 10. local hour conversion, DST included --- */
 check('当地小时换算正确（含夏令时）', () => {
   const winter = Date.UTC(2026, 0, 15, 12, 0, 0); // 12:00 UTC, January
   assert.strictEqual(schedule.localHourOf('America/New_York', winter), 7, '纽约冬令时 U-5');
@@ -313,12 +199,196 @@ check('当地小时换算正确（含夏令时）', () => {
   assert.strictEqual(schedule.localHourOf('Not/AZone', winter), new Date(winter).getUTCHours(), '未知时区退回 UTC');
 });
 
-/* --- 11. delay is always in the future --- */
-check('落点时间总在将来', () => {
-  for (let i = 0; i < 300; i++) {
-    const p = schedule.scheduleFor(['US', 'DE', 'JP', 'BR'][i % 4]);
-    assert.ok(p.delayMs > 0 && p.delayMs <= 26 * 3600e3, `${p.delayMs}`);
+/* --- 10b. civil midnight + day bounds, DST included --- */
+check('民用日边界正确（含 23/25 小时日）', () => {
+  // 2026-12-03 05:30Z is 00:30 in New York
+  const t = Date.UTC(2026, 11, 3, 5, 30, 0);
+  const mid = schedule.civilMidnight('America/New_York', t);
+  assert.strictEqual(new Date(mid).toISOString(), '2026-12-03T05:00:00.000Z', '纽约当日零点');
+  assert.strictEqual(schedule.localHourOf('America/New_York', mid), 0);
+  // spring forward 2026-03-08: a 23-hour day
+  const [ss, se] = schedule.dayBounds('America/New_York', Date.UTC(2026, 2, 8, 12, 0, 0));
+  assert.strictEqual((se - ss) / 3600000, 23, '春季跳变日应为 23 小时');
+  // fall back 2026-11-01: a 25-hour day
+  const [fs, fe] = schedule.dayBounds('America/New_York', Date.UTC(2026, 10, 1, 12, 0, 0));
+  assert.strictEqual((fe - fs) / 3600000, 25, '秋季回拨日应为 25 小时');
+  assert.ok(schedule.isValidTz('Europe/London') && schedule.isValidTz('UTC') && !schedule.isValidTz('Not/AZone'));
+});
+
+/* --- 10c. civil-day plan: timezone anchored, curve shaped, conserved --- */
+check('时区锚定的按天计划（跟曲线、不抢跑）', () => {
+  const hub = require('../lib/hub-presets');
+  const base = Date.UTC(2026, 11, 3, 5, 30, 0); // NY 00:30 local
+  const preset = hub.get('us-tv-v1');
+  const plan = schedule.planTask({
+    countries: ['US'],
+    count: 2400,
+    days: 3,
+    baseMs: base,
+    curve: { mode: 'preset', tz: preset.tz, nodes: preset.curve },
+  });
+  assert.strictEqual(plan.at.length, 2400);
+  assert.strictEqual(plan.days, 3);
+  assert.strictEqual(plan.tz, 'America/New_York', '美国锚定纽约');
+  for (let i = 1; i < plan.at.length; i++) assert.ok(plan.at[i] >= plan.at[i - 1], '计划表必须有序');
+  assert.ok(plan.at[0] >= base, '不得排到创建之前');
+  assert.ok(plan.at[plan.at.length - 1] <= plan.endMs, '不得越过计划终点');
+  // all slots fall on the US evening peak being far above the overnight trough
+  const evening = plan.bins[18] + plan.bins[19] + plan.bins[20] + plan.bins[21];
+  const night = plan.bins[2] + plan.bins[3] + plan.bins[4];
+  assert.ok(evening > night * 15, `晚间应远高于凌晨 ${evening} vs ${night}`);
+  assert.strictEqual(plan.bins.reduce((a, b) => a + b, 0), 2400, '分桶总量守恒');
+  // the local clock at some slot really is the New York evening
+  const peakMs = plan.at.find((v) => schedule.localHourOf('America/New_York', v) === 20);
+  assert.ok(peakMs, '应存在纽约当地 20 点的槽位');
+});
+
+/* --- 10d. no early burst: a multi-day task does not fire everything at once --- */
+check('不再「一开始就疯狂执行」：首小时占比受限', () => {
+  const hub = require('../lib/hub-presets');
+  const base = Date.UTC(2026, 11, 3, 2, 0, 0); // NY 21:00 (prime time)
+  const preset = hub.get('us-tv-v1');
+  const plan = schedule.planTask({
+    countries: ['US'],
+    count: 1000,
+    days: 2,
+    baseMs: base,
+    curve: { mode: 'preset', tz: preset.tz, nodes: preset.curve },
+  });
+  assert.strictEqual(plan.perDay.length, 2, '应为两个民用日');
+  const firstHours = plan.at.filter((v) => v <= base + 3600000).length;
+  assert.ok(firstHours < 300, `创建后 1 小时内不应发出三成以上：${firstHours}/1000`);
+  // the burst mode is still available and explicit
+  const burst = schedule.planTask({ countries: ['US'], count: 10, days: 0, baseMs: base });
+  assert.strictEqual(burst.instant, true);
+  assert.ok([...burst.at].every((v) => v === burst.at[0]), 'burst 全部同刻');
+});
+
+/* --- 10e. noise moves timestamps within bounds, keeps order and total --- */
+check('噪声为时戳微调：有界、保序、总量不变', () => {
+  const hub = require('../lib/hub-presets');
+  const base = Date.UTC(2026, 11, 3, 5, 30, 0);
+  const preset = hub.get('us-general-v1');
+  const seq = [0.9, 0.1, 0.7, 0.3, 0.5, 0.2, 0.8, 0.4, 0.6, 0.05, 0.95, 0.35, 0.65, 0.15, 0.85, 0.45, 0.55, 0.25, 0.75];
+  const mk = () => {
+    let k = 0;
+    return () => seq[k++ % seq.length];
+  };
+  const args = { countries: ['US'], count: 900, days: 2, baseMs: base, curve: { mode: 'preset', tz: preset.tz, nodes: preset.curve } };
+  const clean = schedule.planTask({ ...args, random: mk() });
+  const noisy = schedule.planTask({ ...args, noise: 0.5, random: mk() });
+  const noisy2 = schedule.planTask({ ...args, noise: 0.5, random: mk() });
+  assert.strictEqual(noisy.at.length, 900);
+  for (let i = 1; i < noisy.at.length; i++) assert.ok(noisy.at[i] >= noisy.at[i - 1], '加噪后必须保序');
+  assert.ok(noisy.at[0] >= noisy.startMs && noisy.at[noisy.at.length - 1] <= noisy.endMs, '加噪后仍在计划区间');
+  assert.deepStrictEqual([...noisy.at], [...noisy2.at], '同一随机序列应复现');
+  assert.notDeepStrictEqual([...noisy.at], [...clean.at], '加噪后轨迹应与无噪不同');
+  let moved = 0;
+  let maxShift = 0;
+  for (let i = 0; i < clean.at.length; i++) {
+    const d = Math.abs(noisy.at[i] - clean.at[i]);
+    if (d > 0.5) moved++;
+    maxShift = Math.max(maxShift, d);
   }
+  assert.ok(moved > 100 && moved < 800, `移动比例应受控：moved=${moved}`);
+  assert.ok(maxShift <= 60000 + 1, `单点偏移不超过 60 秒：${maxShift}`);
+  const zero = schedule.planTask({ ...args, noise: 0, random: mk() });
+  assert.deepStrictEqual([...zero.at], [...clean.at], '噪声 0 应与无噪一致');
+});
+
+/* --- 10f. curve math: Bezier interpolation, node model --- */
+check('节点曲线插值（贝塞尔纵向控制）', () => {
+  const { curveAt, normalizeNodes, hourlyShares, nodesFromHours } = require('../lib/curve');
+  const hub = require('../lib/hub-presets');
+  // a flat curve is flat everywhere
+  assert.strictEqual(curveAt([[0, 1, 0.5], [24, 1, 0.5]], 0), 1);
+  assert.strictEqual(curveAt([[0, 1, 0.5], [24, 1, 0.5]], 12), 1);
+  assert.strictEqual(curveAt([[0, 1, 0.5], [24, 1, 0.5]], 23.9), 1);
+  // two nodes: starts at a, ends at b, monotone between
+  const line = [[0, 0, 0.5], [24, 1, 0.5]];
+  assert.strictEqual(curveAt(line, 0), 0);
+  assert.strictEqual(curveAt(line, 24), 1);
+  assert.ok(curveAt(line, 6) < curveAt(line, 18), '单调区间');
+  // bend controls how the segment leaves the node: bend=1 rises fast from a,
+  // bend=0 stays low until b — both stay inside [a, b] and monotone
+  const fast = [[0, 0, 1], [24, 1, 0.5]];
+  const slow = [[0, 0, 0], [24, 1, 0.5]];
+  assert.ok(curveAt(fast, 6) > 0.25, 'bend=1 应在段初抬升');
+  assert.ok(curveAt(slow, 6) < 0.25, 'bend=0 应在段初压低');
+  assert.ok(Math.abs(curveAt(fast, 24) - 1) < 1e-9 && Math.abs(curveAt(slow, 24) - 1) < 1e-9, '终点不受弧度影响');
+  // nodes clamp into range, duplicate hours rejected
+  assert.deepStrictEqual(normalizeNodes([[24, 2, -1], [0, -1, 2]]), [[0, 0, 1], [24, 1, 0]]);
+  assert.throws(() => normalizeNodes([[3, 1], [3, 0.5]]), /重复/);
+  assert.throws(() => normalizeNodes([[1, 0]]), /2–100/);
+  // hourly shares sum to ~100 on a real preset
+  const shares = hourlyShares(hub.get('uk-exposure-v1').curve);
+  assert.ok(Math.abs(shares.reduce((a, b) => a + b, 0) - 100) < 0.5, `占比合计应约 100: ${shares.reduce((a, b) => a + b, 0)}`);
+  // country hours fold into nodes over 0..24 and close the loop
+  const nodes = nodesFromHours(Array.from({ length: 24 }, (_, i) => i));
+  assert.strictEqual(nodes.length, 25);
+  assert.strictEqual(nodes[0][0], 0);
+  assert.strictEqual(nodes[24][0], 24);
+  assert.strictEqual(nodes[24][1], nodes[0][1], '曲线应闭环到与 0 点相同的值');
+});
+
+/* --- 10g. built-in catalog: SignalHub's seven presets, frozen shape --- */
+check('内置策略目录为 SignalHub 调研预设', () => {
+  const presets = require('../lib/presets');
+  const rows = presets.list();
+  assert.strictEqual(rows.length, 7, '应含 7 条预设');
+  for (const p of rows) {
+    assert.ok(p.id && p.name && p.desc && p.tz.includes('/'), `${p.id} 字段完整`);
+    assert.ok(Array.isArray(p.curve) && p.curve.length === 25, `${p.id} 应为 25 个节点`);
+    assert.ok(p.curve.some(([, w]) => w > 0), `${p.id} 不能全为零`);
+    for (const n of p.curve) {
+      assert.ok(n.length === 3 && Number.isFinite(n[0]) && Number.isFinite(n[1]) && Number.isFinite(n[2]), `${p.id} 节点数值`);
+      assert.ok(n[0] >= 0 && n[0] <= 24 && n[1] >= 0 && n[1] <= 1 && n[2] >= 0 && n[2] <= 1, `${p.id} 节点范围`);
+    }
+  }
+  const byId = Object.fromEntries(rows.map((p) => [p.id, p]));
+  const tv = byId['us-tv-v1'].curve;
+  const h = (n) => tv[n][1];
+  // ATUS TV curve peaks at 20:00 and the overnight trough is far lower
+  assert.ok(h(20) >= Math.max(...tv.map((n) => n[1])), '电视曲线峰值应在 20 点');
+  assert.ok(h(20) > h(3) * 30, '凌晨低谷应远低于黄金档');
+  assert.strictEqual(byId['uk-exposure-v1'].tz, 'Europe/London', '英国曲线锚定伦敦');
+  // catalog copies: mutating the returned row must not poison the source
+  rows[0].curve[0][1] = 999;
+  assert.notStrictEqual(presets.list()[0].curve[0][1], 999);
+});
+
+/* --- 10h. legacy curves migrate to the node model --- */
+check('旧曲线数据迁移为节点格式', () => {
+  const file2 = require('path').join(tmp, 'legacy-curves.json');
+  fs.writeFileSync(file2, JSON.stringify([
+    { id: 'cur_old1', name: '旧曲线', points: Array.from({ length: 24 }, (_, i) => (i < 6 ? 0.8 : 0.1)), updatedAt: '2026-01-01T00:00:00.000Z' },
+  ]));
+  const { CurveStore } = require('../lib/curves');
+  const cs = new CurveStore(file2);
+  const row = cs.get('cur_old1');
+  assert.ok(row && Array.isArray(row.nodes) && row.nodes.length === 25, '应迁移为 25 节点');
+  assert.strictEqual(row.nodes[0][1], 0.8, '密度形状保留');
+  assert.strictEqual(row.tz, null, '旧数据没有时区');
+  const raw = JSON.parse(fs.readFileSync(file2, 'utf8'));
+  assert.ok(Array.isArray(raw[0].nodes), '文件应已规范化');
+});
+
+/* --- 11. curves store: node format, tz, overwrite, remove --- */
+check('曲线保存/覆盖/删除（节点+时区）', () => {
+  const file = path.join(tmp, 'curves2.json');
+  const { CurveStore } = require('../lib/curves');
+  const cs = new CurveStore(file);
+  const saved = cs.save({ name: '晚间双峰', tz: 'America/New_York', nodes: [[0, 0.1, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.1, 0.5]] });
+  assert.strictEqual(cs.list().length, 1);
+  assert.strictEqual(saved.nodes[2][1], 1);
+  assert.strictEqual(saved.tz, 'America/New_York');
+  const again = cs.save({ id: saved.id, name: '改名', tz: 'UTC', nodes: [[0, 0.2, 0.5], [24, 0.2, 0.5]] });
+  assert.strictEqual(cs.list().length, 1, '同 id 应就地覆盖');
+  assert.strictEqual(again.name, '改名');
+  assert.strictEqual(cs.get(saved.id).tz, 'UTC');
+  assert.throws(() => cs.save({ name: 'x', nodes: [[0, 0, 0.5], [24, 0, 0.5]] }), /全为零/);
+  assert.strictEqual(cs.remove(saved.id), true);
+  assert.strictEqual(cs.list().length, 0);
 });
 
 /* --- 12. minted identities are marked used and ring-bounded --- */
@@ -404,24 +474,37 @@ check('并发任务明细互不挤占', () => {
   assert.strictEqual(l.ringRows('A').length, 2000, '清空 B 不影响 A');
 });
 
-/* --- 13d. curve store: save, edit in place, remove --- */
-check('曲线保存/覆盖/删除', () => {
-  const file = path.join(tmp, 'curves.json');
-  const cs = new CurveStore(file);
-  const saved = cs.save({ name: '晚间双峰', points: Array.from({ length: 24 }, (_, i) => (i === 5 ? 1 : 0.1)) });
-  assert.strictEqual(cs.list().length, 1);
-  assert.strictEqual(saved.points[5], 1);
-  const again = cs.save({ id: saved.id, name: '改名', points: Array(24).fill(0.25) });
-  assert.strictEqual(cs.list().length, 1, '同 id 应就地覆盖');
-  assert.strictEqual(again.name, '改名');
-  assert.strictEqual(cs.get(saved.id).points[0], 0.25);
-  assert.throws(() => cs.save({ name: 'x', points: Array(24).fill(0) }), /全为零/);
-  assert.strictEqual(cs.remove(saved.id), true);
-  assert.strictEqual(cs.list().length, 0);
-  // a fresh store reads back what was persisted
-  const reread = new CurveStore(file);
-  assert.strictEqual(reread.list().length, 0);
+/* --- 13d. per-task persist cap: after N rows disk stops, counters continue --- */
+check('每任务落盘上限生效', () => {
+  const file = path.join(tmp, 'cap.jsonl');
+  const l = new Ledger(file);
+  for (let i = 0; i < 30; i++) l.add({ run: 'cap', status: 'sent', ok: true, geo: 'US' }, { persist: true, taskRows: 10 });
+  assert.strictEqual(l.persistedFor('cap'), 10, '落盘行数应止步于上限');
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
+  assert.strictEqual(lines.length, 10, '文件应只有上限行数');
+  assert.strictEqual(l.summaryFor('cap').total, 30, '统计必须包含未落盘行');
+  const ring = l.ringRows('cap');
+  assert.strictEqual(ring.filter((r) => r.persisted === false).length, 20, '超出上限的行标未落盘');
+  assert.ok(ring.find((r) => r.persisted === false).note.includes('上限'), '未落盘行应注明原因');
 });
+
+/* --- 13e. volume guard: below the water level nothing persists --- */
+check('磁盘水位保护阻止落盘', () => {
+  const file = path.join(tmp, 'vol.jsonl');
+  const l = new Ledger(file);
+  // force "insufficient space" without touching the real volume
+  l._volAt = Date.now();
+  l._volOk = false;
+  l.add({ run: 'v', status: 'sent', ok: true, geo: 'US' });
+  assert.strictEqual(l.persistedFor('v'), 0, '水位不足时不落盘');
+  const ring = l.ringRows('v');
+  assert.strictEqual(ring[0].persisted, false);
+  assert.ok(ring[0].note.includes('磁盘'), '应注明磁盘原因');
+  assert.strictEqual(l.summaryFor('v').total, 1, '统计不受影响');
+  assert.ok(!fs.existsSync(file) || fs.readFileSync(file, 'utf8').trim() === '', '文件不应有行');
+});
+
+/* --- 13d-legacy. curve store: save, edit in place, remove (removed; see 10h/11) --- */
 
 (async () => {
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));

@@ -2,28 +2,30 @@
 /**
  * Run director: turns a task definition into a paced signal stream.
  *
- * A task has a template, a slot count, a window and a curve policy: which
- * countries, which shape (a saved window-progress curve or the built-in
- * local-hours curve), pace, recording mode. Slots live in flat typed arrays —
- * one timestamp, country index, state byte and retry counter per slot — so a
- * multi-million-slot task costs ~12 bytes per slot instead of a heap object per
- * slot and stays inside the service memory cap. The timestamp table is built by
- * `schedule.planWindow` in non-decreasing order (weighted by the task's curve,
- * or by each country's local viewing clock), so the dispatcher walks it with a
- * single cursor and never rescans millions of slots. Each signal mints its
- * identity at send time and lets it go when the exchange ends, so memory and
- * disk stay flat no matter how many slots a task holds — and with
- * `recordMode: 'fail'`/`'none'` the disk cost drops further still.
+ * A task has a template, a slot count, a civil-day span and a curve policy:
+ * which countries, which clock curve (a saved/preset node list or the
+ * built-in local-hours shape), anchor timezone, noise, record mode, per-task
+ * persist cap. Slots live in flat typed arrays — one timestamp, country
+ * index, state byte and retry counter per slot — so a multi-million-slot task
+ * costs ~12 bytes per slot instead of a heap object per slot and stays inside
+ * the service memory cap.
  *
- * Several tasks may run at the same time; each Run owns its cursor, timers and
- * abort controller, and reports its own progress. `planSegs`/`actualSegs` power
- * the per-task curve view: the shape that was planned versus what actually left
- * the door, bucketed over the window, so the current position of the emitter is
- * visible on the curve itself.
+ * The timestamp table comes from `schedule.planTask`: the count is spread
+ * over civil days of the anchor timezone starting at creation, densified by
+ * the curve at each household zone's own wall clock. The table is sorted, so
+ * the dispatcher walks it with a single cursor and never rescans millions of
+ * slots. Each signal mints its identity at send time and lets it go when the
+ * exchange ends, so memory and disk stay flat no matter how many slots a task
+ * holds — and with `recordMode: 'fail'`/`'none'` and the per-task persist cap
+ * the disk cost drops further.
  *
- * Failure of one slot never stops the task: the slot is retried up to
- * `retries`. Retries sit in a small side list keyed by their next attempt
- * time, which keeps the main table sorted.
+ * Event throttling: the panel stream is what "floods" on a big task, so
+ * `progress` and per-signal events are batched — a task of two million slots
+ * emits on the order of a few events per second, not one per signal. Both the
+ * workers and the panel stay responsive that way.
+ *
+ * Several tasks may run at the same time; each Run owns its cursor, timers
+ * and abort controller, and reports its own progress.
  */
 const { sendSignal } = require('./sender');
 const schedule = require('./schedule');
@@ -37,6 +39,11 @@ const DONE = 3;
  * the service stopped comes back as `interrupted` so its rows stay viewable. */
 const LIVE_STATES = new Set(['pending', 'running', 'stopping']);
 const reviveState = (state) => (LIVE_STATES.has(state) ? 'interrupted' : state);
+
+const PROGRESS_MS = 400; // aggregate progress events harder than this
+const SLOT_BATCH_MS = 500; // stream batches, not one event per signal
+const SLOT_BATCH_MAX = 30; // newest items kept per batch
+const IDLE_MS = 60 * 1000; // repeat an idle notice at most this often
 
 let seq = 0;
 
@@ -64,41 +71,50 @@ class Run {
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
-    // planned vs actual distribution over local hours [0..23], and over the
-    // task window split into 24 segments (the curve view)
+    // planned vs actual distribution over local hours [0..23] (the households'
+    // own clocks) — the same basis the ledger tallies, so plan and actual
+    // are directly comparable on the 24-hour chart
     this.planBins = Array(24).fill(0);
     this.actualBins = Array(24).fill(0);
-    this.planSegs = Array(24).fill(0);
-    this.actualSegs = Array(24).fill(0);
-    this._windowStart = 0;
-    this._windowEnd = 0;
+    this._rangeStart = 0;
+    this._rangeEnd = 0;
     this._instant = false;
+    this._tz = null;
+    this._perDay = [];
     this.nextAt = null;
     this.recordMode = ['all', 'fail', 'none'].includes(this.def.recordMode) ? this.def.recordMode : 'all';
+    this.taskRows = Math.max(0, Math.floor(Number(this.def.taskRows) || 0));
+    // event throttling state
+    this._lastProgress = 0;
+    this._slotQueue = [];
+    this._lastBatch = 0;
+    this._batchTimer = null;
+    this._lastIdleAt = 0;
+    this._lastIdleNext = null;
   }
 
-  /** Build the slot table. Nothing is minted yet — a slot only carries the
+  /**
+   * Build the slot table. Nothing is minted yet — a slot only carries the
    * country it must egress from and the moment it matures. The identity is
    * made inside `_fire`, so memory and disk stay flat no matter how many slots
    * a task holds.
    *
-   * The window is shaped from the task's curve:
-   *   - `curve.mode === 'custom'` (a saved/drawn curve): segment densities are
-   *     the curve's 24 values, straight over the window;
-   *   - `curve.mode === 'preset'` (a built-in strategy): a 24-value local-clock
-   *     table sampled at each participant's own local hour, like `local`;
-   *   - otherwise the built-in local-hours curve of the task's countries;
-   *   - `def.noise` (0..1, optional) roughens the per-segment weights so two
-   *     tasks on the same curve don't share one identical layout;
-   *   - `windowHours <= 0` means "fire as fast as concurrency allows" (no
-   *     spread), keeping the old burst behaviour without a separate mode. */
+   *   - `curve.mode === 'custom'`/`'preset'` with nodes: clock curve sampled
+   *     at each zone's local time, anchored to the curve's own timezone (or
+   *     the country's primary zone);
+   *   - otherwise the built-in local-hours shape of the task's countries;
+   *   - `def.days` is the civil-day span; `<= 0` means "fire as fast as
+   *     concurrency allows" (burst, for probes and tests);
+   *   - `def.noise` (0..1) moves a share of timestamps <= 60 s, bounded by
+   *     neighbours — the plan is still the plan, just not identical to the
+   *     next task's.
+   */
   prepare() {
-    const { count, geoMode, retries, windowHours } = this.def;
+    const { count, geoMode, retries, days } = this.def;
     const cc = !geoMode || geoMode === 'all' ? null : String(geoMode).toUpperCase();
     const countries = cc ? [cc] : [null];
     const n = Math.max(0, Math.floor(Number(count) || 0));
     const base = Date.now() + 1500;
-    const wh = Math.max(0, Number(windowHours) || 0);
     this._countries = countries;
     this._count = n;
     this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
@@ -106,35 +122,41 @@ class Run {
     const geoIdx = new Uint16Array(n);
     const state = new Uint8Array(n);
     const tries = new Uint8Array(n);
-    let at;
-    if (wh <= 0) {
-      at = new Float64Array(n);
-      at.fill(base);
-      this._instant = true;
-      this._windowStart = base;
-      this._windowEnd = base;
-      this.planSegs = Array(24).fill(0);
-      this.planBins = Array(24).fill(0);
-      this.nextAt = null;
+    const defDays = Math.max(0, Math.floor(Number(days) || 0));
+
+    let plan;
+    if (defDays <= 0) {
+      plan = {
+        at: new Float64Array(n).fill(base),
+        bins: Array(24).fill(0),
+        instant: true,
+        startMs: base,
+        endMs: base,
+        tz: null,
+        days: 0,
+        perDay: [],
+      };
     } else {
-      const span = Math.max(3000, wh * 3600 * 1000);
       const curve = this.def.curve || {};
-      const weights = curve.mode === 'custom' && Array.isArray(curve.points) && curve.points.length
-        ? curve.points
-        : undefined;
-      const hours = curve.mode === 'preset' && Array.isArray(curve.hours) && curve.hours.length === 24
-        ? curve.hours
-        : undefined;
-      const noise = Math.max(0, Math.min(1, Number(this.def.noise) || 0));
-      const plan = schedule.planWindow({ countries, count: n, baseMs: base, spanMs: span, weights, hours, noise });
-      at = plan.at;
-      this.planSegs = plan.segs;
-      this.planBins = plan.bins;
-      this._instant = false;
-      this._windowStart = base;
-      this._windowEnd = base + span;
-      this.nextAt = base;
+      const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
+      const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
+      plan = schedule.planTask({
+        countries,
+        count: n,
+        days: defDays,
+        baseMs: base,
+        curve: mode === 'local' ? { mode: 'local' } : { mode, tz: curve.tz || null, nodes },
+        noise: Math.max(0, Math.min(1, Number(this.def.noise) || 0)),
+      });
     }
+    const at = plan.at;
+    this.planBins = plan.bins;
+    this._instant = plan.instant;
+    this._rangeStart = plan.startMs;
+    this._rangeEnd = plan.endMs;
+    this._tz = plan.tz;
+    this._perDay = plan.perDay;
+    this.nextAt = plan.instant ? null : base;
     for (let i = 0; i < n; i++) geoIdx[i] = i % countries.length;
     this._at = at;
     this._geoIdx = geoIdx;
@@ -146,6 +168,7 @@ class Run {
   }
 
   snapshot() {
+    const done = this.stats.done + this.stats.skipped;
     return {
       id: this.id,
       name: this.def.name || null,
@@ -160,11 +183,13 @@ class Run {
       pending: this._pending,
       planBins: this.planBins.slice(),
       actualBins: this.actualBins.slice(),
-      planSegs: this.planSegs.slice(),
-      actualSegs: this.actualSegs.slice(),
-      windowStart: this._windowStart ? new Date(this._windowStart).toISOString() : null,
-      windowEnd: this._windowEnd ? new Date(this._windowEnd).toISOString() : null,
+      rangeStart: this._rangeStart ? new Date(this._rangeStart).toISOString() : null,
+      rangeEnd: this._rangeEnd ? new Date(this._rangeEnd).toISOString() : null,
+      tz: this._tz,
+      days: this._perDay.length,
+      perDay: this._perDay.map((d) => ({ start: new Date(d.start).toISOString(), end: new Date(d.end).toISOString(), count: d.count })),
       instant: this._instant,
+      progress: this.stats.total ? +(done / this.stats.total * 100).toFixed(2) : 0,
       nextAt: this.state === 'running' ? this.nextAt : null,
     };
   }
@@ -173,6 +198,7 @@ class Run {
     this.state = 'stopping';
     this.abort.abort();
     for (const r of this._sleeping.splice(0)) r('aborted');
+    this._flushSlots(true);
   }
 
   _event(type, payload) {
@@ -181,6 +207,41 @@ class Run {
     } catch {
       /* a broken listener must not kill the task */
     }
+  }
+
+  /** Aggregate progress: one event per PROGRESS_MS at most (terminal calls
+   * pass `force` so a finish or error is never delayed). */
+  _progress(force = false) {
+    const now = Date.now();
+    if (!force && now - this._lastProgress < PROGRESS_MS) return;
+    this._lastProgress = now;
+    this._event('progress', { stats: { ...this.stats }, pending: this._pending });
+  }
+
+  /** Queue a signal row for the next stream batch (never one event per row). */
+  _pushSlot(item) {
+    this._slotQueue.push(item);
+    if (this._slotQueue.length > SLOT_BATCH_MAX) this._slotQueue.splice(0, this._slotQueue.length - SLOT_BATCH_MAX);
+    if (this._batchTimer) return;
+    const wait = Math.max(0, SLOT_BATCH_MS - (Date.now() - this._lastBatch));
+    this._batchTimer = setTimeout(() => {
+      this._batchTimer = null;
+      this._flushSlots(false);
+    }, wait);
+    /* the timer is a plain one: the panel stream is cosmetic and a batch
+       arriving a little late (or spliced away by shutdown) is fine */
+  }
+
+  _flushSlots(force) {
+    if (this._batchTimer) {
+      clearTimeout(this._batchTimer);
+      this._batchTimer = null;
+    }
+    if (!this._slotQueue.length) return;
+    if (!force && Date.now() - this._lastBatch < SLOT_BATCH_MS - 50) return;
+    this._lastBatch = Date.now();
+    const items = this._slotQueue.splice(0);
+    this._event('slots', { items });
   }
 
   _wait(ms) {
@@ -212,24 +273,19 @@ class Run {
       out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [err.message], request: null };
     }
 
-    // actual histogram over the household's clock and over the window segments
+    // actual histogram over the household's own clock
     this.actualBins[localHour]++;
-    let seg = null;
-    if (!this._instant && this._windowEnd > this._windowStart) {
-      const frac = (Date.now() - this._windowStart) / (this._windowEnd - this._windowStart);
-      seg = Math.max(0, Math.min(this.actualSegs.length - 1, Math.floor(frac * this.actualSegs.length)));
-      this.actualSegs[seg]++;
-    }
 
     // recording policy:
-    //   'all'  → every row to disk;
+    //   'all'  → every row to disk (up to the task's own cap);
     //   'fail' → only failures/errors to disk;
     //   'none' → nothing to disk.
     // In every mode the row is tallied in memory, so the session's stats,
     // recent list and live feed stay complete; rows below the mode's bar are
-    // marked `persisted:false` and vanish on restart.
+    // marked `persisted:false` and vanish on restart. `taskRows` caps how many
+    // rows this one task may persist, so a runaway batch cannot fill the disk.
     const toDisk = this.recordMode === 'all' || (this.recordMode === 'fail' && !out.ok);
-    this.ledger.add({
+    const rec = this.ledger.add({
       run: this.id,
       template: this.tpl.id,
       templateName: this.tpl.name,
@@ -246,17 +302,17 @@ class Run {
       request: out.request,
       label: identity.label,
       error: out.status === 'error' ? out.problems.join('; ') : null,
-      note: toDisk ? null : '未落盘（仅本会话内存）',
       tz: identity.tz || null,
       localHour,
-    }, { persist: toDisk });
-    if (toDisk) this.stats.recorded++;
+    }, { persist: toDisk, taskRows: this.taskRows });
+    if (rec.persisted !== false) this.stats.recorded++;
 
     this.stats[out.ok ? 'sent' : out.status === 'failed' ? 'failed' : 'error']++;
     // the event carries only what the stream view shows; the full row lives in
     // the ledger (fetched per task), so a slow viewer never receives bodies
-    this._event('slot', {
+    this._pushSlot({
       slot: i,
+      at: Date.now(),
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
@@ -264,8 +320,6 @@ class Run {
       label: identity.label,
       problems: out.problems,
       localHour,
-      seg,
-      persisted: toDisk,
     });
 
     if (!out.ok && this._retries[i] < this._maxRetries) {
@@ -279,7 +333,7 @@ class Run {
   /** Main loop: one dispatcher, parked on a timer until the next slot matures. */
   async run() {
     this.state = 'running';
-    this._event('start', { total: this.stats.total });
+    this._event('start', { total: this.stats.total, snapshot: this.snapshot() });
     const limit = Math.max(1, Math.min(this.def.concurrency || 16, 400));
     const active = new Set();
     const at = this._at;
@@ -312,7 +366,7 @@ class Run {
         })
         .finally(() => {
           active.delete(i);
-          this._event('progress', { stats: { ...this.stats } });
+          this._progress();
         });
     };
 
@@ -349,9 +403,16 @@ class Run {
         this.nextAt = next === Infinity ? null : next;
         const gap = next === Infinity ? 400 : next - Date.now();
         if (gap > 3000) {
-          this._event('idle', { nextAt: new Date(next).toISOString(), pending: this._pending });
+          // one idle notice per meaningful change — not one per poll
+          const nowMs = Date.now();
+          const changed = this._lastIdleNext !== next;
+          if (changed || nowMs - this._lastIdleAt > IDLE_MS) {
+            this._lastIdleAt = nowMs;
+            this._lastIdleNext = next;
+            this._event('idle', { nextAt: new Date(next).toISOString(), pending: this._pending });
+          }
         }
-        const cap = active.size >= limit ? 250 : active.size ? 800 : 15000;
+        const cap = active.size >= limit ? 250 : active.size ? 800 : gap > 60000 ? 30000 : 15000;
         await this._wait(Math.min(Math.max(120, gap), cap));
       }
     };
@@ -360,6 +421,8 @@ class Run {
     this.state = this.abort.signal.aborted ? 'stopped' : 'finished';
     this.endedAt = new Date().toISOString();
     this.nextAt = null;
+    this._flushSlots(true);
+    this._progress(true);
     this._event('end', { stats: { ...this.stats }, state: this.state });
     // a finished task releases its (multi-megabyte) slot table; a stopped one
     // may still have signals in flight, so it keeps the table until settled
