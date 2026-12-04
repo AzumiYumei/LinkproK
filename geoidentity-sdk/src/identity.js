@@ -44,6 +44,11 @@ const ALIAS = {
 };
 const SHORT_FIELDS = /^(kind|_seed)$/;
 
+/** 电视外壳 → 广告网络可识别的平台值（af_source_platform / X-Platform）。
+ * Android 系电视（Fire OS / Android TV）统一为 android，与 SignalHub 生产池
+ * 及电视判定器的映射一致：tizen|webos|android|roku。 */
+const TV_PLATFORM = { tizen: 'tizen', webos: 'webos', roku: 'roku', fireos: 'android', androidtv: 'android' };
+
 /* ---------- 生成 ---------- */
 
 function makeIdentity(opts = {}) {
@@ -80,10 +85,14 @@ function makeIdentity(opts = {}) {
     if (opts.os && !ua.TV_SHELLS[opts.os]) {
       throw new Error(`未知系统外壳: ${opts.os}（可选 ${Object.keys(ua.TV_SHELLS).join('/')}）`);
     }
-    const withShell = opts.os ? pickBrandWithShell(r, p, opts.os) : null;
+    // 指定外壳时按「机型」匹配（不是品牌——同一品牌在不同市场可能只有部分外壳的机型）
+    const withShell = opts.os ? pickModelWithShell(r, p, opts.os) : null;
     if (opts.os && !withShell) throw new Error(`${cc} 没有 ${opts.os} 外壳的机型`);
-    const shellBrand = withShell || _.pick(r, Object.keys(p.model));
-    const [tvModel, shellName] = _.pick(r, p.model[shellBrand]);
+    const [shellBrand, tvModel, shellName] = withShell || (() => {
+      const b = _.pick(r, Object.keys(p.model));
+      const [m, s] = _.pick(r, p.model[b]);
+      return [b, m, s];
+    })();
     brand = shellBrand;
     osPrefix = shellName;
     // 外壳构造器一次给出 UA 与系统版本，首部字段与 UA 必然一致
@@ -122,16 +131,18 @@ function makeIdentity(opts = {}) {
     area_code: area,
     lat: jitter(geoCoords && geoCoords[0]),
     lng: jitter(geoCoords && geoCoords[1]),
-    platform: isMobile ? 'android' : osPrefix,
-    platform_header: osPrefix === 'fireos' ? 'android' : osPrefix,
+    platform: isMobile ? 'android' : TV_PLATFORM[osPrefix],
+    platform_header: isMobile ? 'android' : TV_PLATFORM[osPrefix],
     brand,
     model,
     os: osPrefix,
     os_version: String(osVersion),
     screen: `${w}x${h}`,
     device_id: deviceId,
-    gaid: deviceId.replace(/-/g, ''),
-    idfv: osPrefix === 'tizen' || osPrefix === 'webos' || osPrefix === 'roku' ? _.uuid(r) : null,
+    // GAID 只有 Android 系设备才有（含 Fire OS / Android TV）；Tizen/webOS/Roku 从不携带
+    gaid: isMobile || osPrefix === 'fireos' || osPrefix === 'androidtv' ? deviceId.replace(/-/g, '') : null,
+    // IDFV 是 iOS 专有字段，电视与安卓机一律没有
+    idfv: null,
     ua: uaString,
     app_version: `${_.int(r, 1, 5)}.${_.int(r, 0, 12)}.${_.int(r, 0, 30)}`,
     sdk_version: `${_.int(r, 6, 9)}.${_.int(r, 0, 9)}.${_.int(r, 0, 9)}`,
@@ -142,8 +153,8 @@ function makeIdentity(opts = {}) {
     connect_type: isMobile ? _.pick(r, [2, 2, 1, 0]) : _.pick(r, [0, 0, 1]),
     device_type: isMobile ? _.pick(r, [1, 1, 3]) : 3,
     ciphers: 'AES-128-GCM',
-    display: isMobile ? _.pick(r, ['touch', 'touch', 'none']) : _.pick(r, ['none', 'none', 'none', 'touch']),
-    dpr: isMobile ? _.pick(r, [2, 2.5, 3, 3.5]) : _.pick(r, [1, 1, 1, 1.5]),
+    display: isMobile ? _.pick(r, ['touch', 'touch', 'none']) : 'none',
+    dpr: isMobile ? _.pick(r, [2, 2.5, 3, 3.5]) : 1,
     household_id: `hh_${_.hex(r, 10)}`,
     sub1: opts.sub1 || `LNK-${_.hex(r, 12)}`,
     clickid: opts.clickid || _.uuid(r),
@@ -164,8 +175,13 @@ function makeIdentity(opts = {}) {
   return rec;
 }
 
-function pickBrandWithShell(r, p, shell) {
-  const hits = Object.keys(p.model).filter((b) => p.model[b].some(([, s]) => s === shell));
+/** 在品牌 × 机型清单里找第一个匹配外壳的机型，返回 [品牌, 机型, 外壳]。
+ * 按机型过滤（而非品牌）：同品牌多外壳时不会串壳，指定外壳时只命中真正该外壳的机型。 */
+function pickModelWithShell(r, p, shell) {
+  const hits = [];
+  for (const [b, rows] of Object.entries(p.model)) {
+    for (const [m, s] of rows) if (s === shell) hits.push([b, m, s]);
+  }
   return hits.length ? _.pick(r, hits) : null;
 }
 

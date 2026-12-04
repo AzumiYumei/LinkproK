@@ -31,7 +31,7 @@ check('所有国家包可生成且字段自洽', () => {
       assert.ok(p.regions.includes(r.region), `${cc} 州 ${r.region}`);
       assert.ok(_.isIanaTz(r.tz), `${cc} 时区非法 ${r.tz}`);
       assert.ok(_.isIPv4(r.ip), `${cc} IP 非法 ${r.ip}`);
-      assert.strictEqual(r.ua.includes('Mozilla/5.0'), true);
+      assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku\/DVP-/.test(r.ua), `${cc} UA 形态异常 ${r.ua}`);
       assert.ok(p.hours.length === 24);
       // 型号必须在该国在售清单里，且系统外壳与型号配对
       const pair = p.model[r.brand] && p.model[r.brand].find(([m]) => m === r.model);
@@ -98,12 +98,45 @@ check('电视 UA 与 os_version 一致', () => {
       const r = api.generate({ country: cc });
       const v = r.os_version;
       if (r.os === 'tizen') assert.ok(r.ua.includes(`Tizen ${v}`), `tizen：${v} vs ${r.ua}`);
-      else if (r.os === 'androidtv' || r.os === 'fireos' || r.os === 'cast') assert.ok(r.ua.includes(`Android ${v}`), `${r.os}：${v} vs ${r.ua}`);
+      else if (r.os === 'androidtv' || r.os === 'fireos') assert.ok(r.ua.includes(`Android ${v}`), `${r.os}：${v} vs ${r.ua}`);
       else if (r.os === 'webos') assert.ok(r.ua.includes('Web0S'), r.ua);
-      else if (r.os === 'roku') assert.ok(r.ua.includes(`Roku; ${r.model}`), `roku：${r.model} vs ${r.ua}`);
-      // UA 会展示硬件串的外壳，型号必须在 UA 里出现（cast 的 UA 结构上不含型号）
-      if (['androidtv', 'fireos', 'roku'].includes(r.os)) assert.ok(r.ua.includes(r.model), `${r.model} 不在 UA: ${r.ua}`);
+      else if (r.os === 'roku') assert.ok(r.ua.startsWith('Roku/DVP-') && r.ua.includes(`DVP-${v}`), `roku：${v} vs ${r.ua}`);
+      // UA 里可见硬件串的外壳：型号必须在 UA 里出现；roku 的 UA 是 DVP 形态、
+      // androidtv 可能用平台词代替营销名，两者单独校验
+      if (r.os === 'fireos') assert.ok(r.ua.includes(r.model), `${r.model} 不在 UA: ${r.ua}`);
+      if (r.os === 'androidtv') assert.ok(/Android TV|Google TV/.test(r.ua), `androidtv 缺少平台词: ${r.ua}`);
     }
+  }
+});
+
+/* 4e. 电视语义字段：平台映射、gaid/idfv、display/dpr */
+check('电视语义字段对齐广告网络识别值', () => {
+  const MAP = { tizen: 'tizen', webos: 'webos', roku: 'roku', fireos: 'android', androidtv: 'android' };
+  const seen = new Set();
+  for (const cc of ['US', 'DE', 'IN', 'BR', 'JP', 'GB']) {
+    for (let i = 0; i < 60; i++) {
+      const r = api.generate({ country: cc });
+      seen.add(r.os);
+      assert.strictEqual(r.platform, MAP[r.os], `${r.os} 平台值应为 ${MAP[r.os]}，实为 ${r.platform}`);
+      assert.strictEqual(r.platform_header, MAP[r.os], `${r.os} 头字段值应为 ${MAP[r.os]}`);
+      assert.strictEqual(r['X-Platform'], MAP[r.os], 'X-Platform 头应与 platform 同值');
+      if (r.os === 'tizen' || r.os === 'webos' || r.os === 'roku') assert.strictEqual(r.gaid, null, `${r.os} 不应有 gaid`);
+      else assert.ok(/^[0-9a-f]{32}$/.test(r.gaid), `${r.os} gaid 形态异常：${r.gaid}`);
+      assert.strictEqual(r.idfv, null, '电视不应有 idfv');
+      assert.strictEqual(r.display, 'none', '电视 display 应为 none');
+      assert.strictEqual(r.dpr, 1, '电视 dpr 应为 1');
+    }
+  }
+  for (const shell of ['tizen', 'webos', 'roku', 'fireos', 'androidtv']) assert.ok(seen.has(shell), `样本未覆盖 ${shell}`);
+});
+
+/* 4f. 手机语义字段：platform=android、gaid 有、idfv 无 */
+check('手机语义字段：gaid 与平台', () => {
+  for (let i = 0; i < 30; i++) {
+    const r = api.generate({ country: 'US', kind: 'mobile' });
+    assert.strictEqual(r.platform, 'android');
+    assert.ok(/^[0-9a-f]{32}$/.test(r.gaid), `手机 gaid 形态异常：${r.gaid}`);
+    assert.strictEqual(r.idfv, null);
   }
 });
 

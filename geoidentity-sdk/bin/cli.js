@@ -92,7 +92,7 @@ function help() {
   CC                 国家代码，如 US DE JP（见 --countries）
   --any              不指定，按权重混合
   --mobile           手机身份（默认是电视 CTV）
-  --os <shell>       指定电视外壳 tizen/webos/roku/androidtv/fireos/cast
+  --os <shell>       指定电视外壳 tizen/webos/roku/androidtv/fireos
   --ip <addr>        固定出口 IP（国家随之定为该 IP 所属）
   --seed <s>         可复现随机源
   -n <count>         生成条数（默认 1）

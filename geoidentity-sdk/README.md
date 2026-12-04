@@ -39,7 +39,7 @@ geoId.generate({ country: 'US' });
 // 手机形态（默认是电视 CTV 形态）
 geoId.generate({ country: 'US', kind: 'mobile' });
 
-// 指定电视系统外壳：tizen / webos / roku / androidtv / fireos / cast
+// 指定电视系统外壳：tizen / webos / roku / androidtv / fireos
 geoId.generate({ country: 'GB', os: 'androidtv' });
 
 // 可复现（同 seed 同结果）
@@ -133,7 +133,7 @@ US GB CA AU DE FR ES IT NL BR MX AR IN ID PH VN TH TR PL JP KR SA AE EG ZA NG
 npm test        # 或 node test/test.js
 ```
 
-14 项断言，覆盖全部国家包的自洽性（语言/时区/城市/州/ISP/型号-外壳配对）、IP 段约束、邮编样式、UA 与版本字段一致性、种子复现、绑定解析与输入校验。
+16 项断言，覆盖全部国家包的自洽性（语言/时区/城市/州/ISP/型号-外壳配对）、IP 段约束、邮编样式、UA 与版本字段一致性、电视/手机语义字段（平台映射、gaid/idfv、display/dpr）、种子复现、绑定解析与输入校验。
 
 ## 设计约定
 
