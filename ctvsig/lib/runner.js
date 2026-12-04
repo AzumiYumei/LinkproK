@@ -71,6 +71,12 @@ class Run {
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
+    // in-flight slot indices live on the instance so a loop generation
+    // resumed after a stop still counts pre-stop signals against the
+    // concurrency limit; the cursor survives the seam too, so a resumed loop
+    // does not rescan millions of already-dispatched slots
+    this._active = new Set();
+    this._cursor = 0;
     // planned vs actual distribution over local hours [0..23] (the households'
     // own clocks) — the same basis the ledger tallies, so plan and actual
     // are directly comparable on the 24-hour chart
@@ -191,14 +197,40 @@ class Run {
       instant: this._instant,
       progress: this.stats.total ? +(done / this.stats.total * 100).toFixed(2) : 0,
       nextAt: this.state === 'running' ? this.nextAt : null,
+      // a stopped task keeps its slot table, so it can continue from where it
+      // stopped; a released (finished) one cannot
+      resumable: this.canResume(),
     };
   }
 
+  /** Request a stop. Idempotent for a task that is not live: a second call
+   * can never flip a stopped or finished task back to `stopping`. */
   stop() {
+    if (this.state !== 'running' && this.state !== 'pending') return false;
     this.state = 'stopping';
     this.abort.abort();
     for (const r of this._sleeping.splice(0)) r('aborted');
     this._flushSlots(true);
+    return true;
+  }
+
+  /** Can this task continue from where it stopped? A stopped task keeps its
+   * slot table (only a fully drained one releases it), so the remaining slots
+   * — parked retries and undispatched ones — can be re-dispatched as-is. */
+  canResume() {
+    return this.state === 'stopped' && Boolean(this._at) && this._pending > 0;
+  }
+
+  /** Continue a stopped task: re-arm the abort controller and let `run()`
+   * walk on. Done slots are skipped, parked retries and pending slots fire on
+   * their planned (or past-due) times. The caller must re-enter `run()`. */
+  resume() {
+    if (!this.canResume()) return false;
+    this.abort = new AbortController();
+    this.endedAt = null;
+    this._lastIdleNext = null;
+    this.state = 'running';
+    return true;
   }
 
   _event(type, payload) {
@@ -248,7 +280,10 @@ class Run {
     return new Promise((resolve) => {
       if (this.abort.signal.aborted) return resolve('aborted');
       const t = setTimeout(() => {
-        this._sleeping.splice(this._sleeping.indexOf(resolve), 1);
+        // guard: a stale timer from a previous (stopped) loop generation must
+        // not remove a newer resolver — indexOf(-1) would splice the wrong one
+        const k = this._sleeping.indexOf(resolve);
+        if (k >= 0) this._sleeping.splice(k, 1);
         resolve('timeout');
       }, ms);
       this._sleeping.push(resolve);
@@ -330,20 +365,28 @@ class Run {
     return 'done';
   }
 
-  /** Main loop: one dispatcher, parked on a timer until the next slot matures. */
+  /** Main loop: one dispatcher, parked on a timer until the next slot matures.
+   * `run()` keeps its own abort controller, so a loop parked by `stop()` exits
+   * even if `resume()` has already armed the next one. The in-flight set
+   * (`_active`) lives on the instance: a resumed loop still counts pre-stop
+   * signals against the concurrency cap, and only PENDING slots dispatch, so
+   * no slot ever fires twice. */
   async run() {
+    const controller = this.abort;
     this.state = 'running';
     this._event('start', { total: this.stats.total, snapshot: this.snapshot() });
     const limit = Math.max(1, Math.min(this.def.concurrency || 16, 400));
-    const active = new Set();
+    const active = this._active; // instance-level: survives the stop/resume seam
     const at = this._at;
     const st = this._state;
     const n = this._count;
     const retryList = this._retryList;
     // the table is non-decreasing, so one cursor drives dispatch: every slot
     // at or before `cursor` is out of the main path (running, done or parked
-    // in the retry list), everything after it is still pending in order
-    let cursor = 0;
+    // in the retry list), everything after it is still pending in order.
+    // The cursor lives on the instance, so a resumed loop does not rescan
+    // already-dispatched slots.
+    let cursor = this._cursor;
 
     const launch = (i, fromRetry) => {
       active.add(i);
@@ -372,7 +415,7 @@ class Run {
 
     const loop = async () => {
       for (;;) {
-        if (this.abort.signal.aborted) return;
+        if (controller.signal.aborted) return;
         const now = Date.now();
         // parked slots first — they are few and their time has usually passed
         for (let k = 0; k < retryList.length; k++) {
@@ -397,6 +440,7 @@ class Run {
           if (st[i] !== DONE) retryList[w++] = i;
         }
         retryList.length = w;
+        this._cursor = cursor; // saved for a possible resume
         if (!this._pending && active.size === 0) return;
         let next = cursor < n ? at[cursor] : Infinity;
         for (const i of retryList) if (at[i] < next) next = at[i];
@@ -418,15 +462,19 @@ class Run {
     };
 
     await loop();
-    this.state = this.abort.signal.aborted ? 'stopped' : 'finished';
+    // a superseded generation (stop landed, resume already started the next
+    // loop) must not overwrite the newest state — but the very first
+    // generation still reports `finished` for a naturally drained task
+    if (this.abort !== controller) return this.snapshot();
+    this.state = controller.signal.aborted ? 'stopped' : 'finished';
     this.endedAt = new Date().toISOString();
     this.nextAt = null;
     this._flushSlots(true);
     this._progress(true);
     this._event('end', { stats: { ...this.stats }, state: this.state });
     // a finished task releases its (multi-megabyte) slot table; a stopped one
-    // may still have signals in flight, so it keeps the table until settled
-    if (!this.abort.signal.aborted) this._releaseSlots();
+    // keeps the table — its remaining slots can still be resumed later
+    if (!controller.signal.aborted) this._releaseSlots();
     return this.snapshot();
   }
 

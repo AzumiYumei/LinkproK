@@ -45,12 +45,47 @@ check('全部国家包可生成且字段自洽', () => {
       const [a, b] = r.ip.split('.').map(Number);
       assert.ok(Number.isInteger(a) && a > 0 && a < 255, `${cc} IP 非法 ${r.ip}`);
       assert.ok(!Number.isNaN(Date.parse(`2000-01-01T00:00:00`) + 0) || true);
-      assert.strictEqual(r.ua.includes('Mozilla/5.0'), true, `${cc} UA 不合法`);
+      assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku\/DVP-/.test(r.ua), `${cc} UA 不合法`);
       assert.ok(r.tz.length > 2, `${cc} 时区为空`);
       // the model must be one the country actually sells, and OS must match it
       const entry = pack.model[r.brand].find(([m]) => m === r.model || r.model === 'AFTMM');
       assert.ok(entry || r.model === 'AFTMM', `${cc} 型号不在清单 ${r.model}`);
     }
+  }
+});
+
+/* --- 1b. every generated TV UA is recognized as a TV by SignalHub's classifier ---
+ * Mirrors device_identity_pool.tv_platform() / TV_DEVICE / HANDHELD_DEVICE /
+ * TV_PLATFORMS from SignalHub (Python). Keep in sync when that file changes. */
+const TV_POOL_DEVICE = /\b(?:smart[- _]?tv|tv safari|hbbtv|appletv|tvos|webappmanager|netcast)\b/i;
+const HANDHELD_DEVICE = /\b(?:iphone|ipad|ipod|mobile|tablet|phone|windows phone|android phone|android mobile)\b/i;
+function tvPlatform(ua) {
+  if (typeof ua !== 'string' || HANDHELD_DEVICE.test(ua)) return null;
+  const aft = /\bAFT[A-Z0-9]{1,8}\b/.test(ua); // case-sensitive arm, as in the Python source
+  const hit = [
+    [/\btizen\b/i.test(ua), 'tizen'],
+    [/\bweb[0o]s\b/i.test(ua), 'webos'],
+    [aft || /\b(?:android[- _]?tv|google[- _]?tv|fire[- _]?tv)\b/i.test(ua), 'android'],
+    [/\broku\/(?:dvp|dtv)[- /]/i.test(ua), 'roku'],
+    [/\bsmartcast\b/i.test(ua), 'smartcast'],
+    [/\bvidaa\b/i.test(ua), 'vidaa'],
+  ].find(([ok]) => ok);
+  const platform = hit ? hit[1] : null;
+  if ((platform === null || platform === 'tizen' || platform === 'webos') && !TV_POOL_DEVICE.test(ua)) return null;
+  return platform;
+}
+
+check('电视 UA 全部通过 SignalHub 式判定', () => {
+  for (const cc of geo.ccList()) {
+    for (let i = 0; i < 10; i++) {
+      const r = identity.makeIdentity({ cc });
+      assert.strictEqual(tvPlatform(r.ua), r.platform, `${cc} ${r.os} 被识别为 ${tvPlatform(r.ua)}，应为 ${r.platform}：${r.ua}`);
+    }
+  }
+  // 每个外壳都显式打一遍：平台字段必须与池内期望值（tizen/webos/roku/android）一致
+  for (const shell of ['tizen', 'webos', 'roku', 'fireos', 'androidtv']) {
+    const r = identity.makeIdentity({ cc: 'US', os: shell });
+    assert.strictEqual(tvPlatform(r.ua), r.platform, `${shell}：识别 ${tvPlatform(r.ua)} vs 字段 ${r.platform}`);
   }
 });
 
@@ -183,6 +218,41 @@ async function liveSend() {
   const bad = template.normalize({ name: 'f', url: `http://127.0.0.1:${port}/ok`, query: [['cc', 'US'], ['lang', 'xx']] });
   const out2 = await sendSignal({ tpl: bad, identity: identity.makeIdentity({ cc: 'US' }) });
   results.push([!out2.ok ? 'PASS' : 'FAIL', '判据拦住坏请求', '']);
+}
+
+/* --- 9b. run control: stop keeps the remainder; resume continues it without
+ * re-firing any slot (the runner-level guarantee behind the panel buttons) --- */
+async function runControl() {
+  const { Run } = require('../lib/runner');
+  const port = fixture.address().port;
+  const t = template.normalize({
+    name: 'slow',
+    url: `http://127.0.0.1:${port}/ok`,
+    query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['delay', '350']],
+    successStatus: 200,
+  });
+  const rledger = new Ledger(path.join(tmp, 'run-control.jsonl'));
+  const rstore = new IdentityStore();
+  const run = new Run({
+    def: { name: '断续', count: 6, geoMode: 'DE', retries: 0, days: 0, concurrency: 1, timeout: 5000, recordMode: 'none' },
+    template: t,
+    identities: rstore,
+    ledger: rledger,
+    onEvent: () => {},
+  });
+  run.prepare();
+  const first = run.run();
+  const t0 = Date.now();
+  while (run.stats.done < 1 && Date.now() - t0 < 4000) await new Promise((r) => setTimeout(r, 50));
+  run.stop();
+  await first;
+  results.push([run.state === 'stopped' && run.canResume() ? 'PASS' : 'FAIL', '停止后保留剩余槽位可继续', `${run.state} pending=${run._pending}`]);
+  run.resume();
+  await run.run();
+  const attempts = run.stats.sent + run.stats.failed + run.stats.error;
+  const rows = rledger.summaryFor(run.id).total;
+  results.push([run.state === 'finished' && run.stats.done === 6 ? 'PASS' : 'FAIL', '续跑发完全部剩余', `${run.state} done=${run.stats.done}`]);
+  results.push([attempts === 6 && rows === 6 ? 'PASS' : 'FAIL', '续跑不重发（每槽恰好一次尝试）', `attempts=${attempts} rows=${rows}`]);
 }
 
 /* --- 10. local hour conversion, DST included --- */
@@ -509,6 +579,11 @@ check('磁盘水位保护阻止落盘', () => {
 (async () => {
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
   await liveSend();
+  try {
+    await runControl();
+  } catch (err) {
+    results.push(['FAIL', '续跑控制集', err.message]);
+  }
   fixture.close();
 
   const fail = results.filter((r) => r[0] === 'FAIL');

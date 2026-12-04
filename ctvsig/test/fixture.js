@@ -24,17 +24,22 @@ const server = http.createServer((req, res) => {
     const lang = url.searchParams.get('lang');
     const ua = req.headers['user-agent'] || '';
     const ip = req.headers['x-forwarded-for'] || '';
-    // the endpoint behaves like an ad server: rejects an incoherent pair
-    if (cc && lang && !lang.includes('-')) {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ error: 'lang not locale-shaped', cc, lang }));
-    }
-    if (cc && ip && !ip.includes('.')) {
-      /* nothing to add: a dotted address is the only shape accepted */
-    }
-    seen.push({ cc, lang, ua, ip, at: Date.now() });
-    res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ status: 'OK', cc, lang, ua_ok: ua.startsWith('Mozilla/5.0'), ip_ok: Boolean(ip) }));
+    // `delay` (ms, capped): a slow answer for exercising stop/resume paths
+    const delay = Math.min(5000, Math.max(0, Number(url.searchParams.get('delay') || 0)));
+    const respond = () => {
+      // the endpoint behaves like an ad server: rejects an incoherent pair
+      if (cc && lang && !lang.includes('-')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'lang not locale-shaped', cc, lang }));
+        return;
+      }
+      seen.push({ cc, lang, ua, ip, at: Date.now() });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK', cc, lang, ua_ok: ua.startsWith('Mozilla/5.0'), ip_ok: Boolean(ip) }));
+    };
+    if (delay) setTimeout(respond, delay);
+    else respond();
+    return;
   }
   if (url.pathname === '/seen') {
     res.writeHead(200, { 'content-type': 'application/json' });

@@ -124,7 +124,9 @@ function broadcast(event) {
   if (!Array.isArray(raw)) return;
   for (const snap of raw) {
     if (!snap || !snap.id) continue;
-    runs.set(snap.id, { ...snap, state: reviveState(snap.state) });
+    // an archived record has no slot table in this process, so it can never
+    // be resumed — only re-issued (rerun) from its frozen definition
+    runs.set(snap.id, { ...snap, state: reviveState(snap.state), resumable: false });
   }
 })();
 
@@ -192,6 +194,95 @@ function taskDetail(run, query) {
   };
 }
 
+/**
+ * Validate a task definition and start it. Shared by create and rerun so a
+ * re-issued task passes exactly the same checks as a fresh one. Returns
+ * `{ run }` on success or `{ error, code }` for the caller to report.
+ */
+function startRun(rawDef) {
+  const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
+  if (!def.templateId) return { error: '缺少 templateId', code: 400 };
+  if (!def.count || def.count < 1) return { error: 'count 必须 ≥ 1', code: 400 };
+  const t = templates.find((x) => x.id === def.templateId);
+  if (!t) return { error: '模板不存在', code: 404 };
+
+  // curve snapshot: 'local' (built-in local-hours shape), 'preset' (a
+  // built-in SignalHub strategy, resolved by id and frozen), or 'custom'
+  // (the task's own node list). Mode + nodes + tz are frozen into the task,
+  // so editing or deleting the saved curve later never changes this task.
+  // A snapshot that already carries frozen nodes (rerun of a past task) is
+  // honored even if the preset id no longer resolves.
+  const rawCurve = def.curve && typeof def.curve === 'object' ? def.curve : {};
+  const frozen = Array.isArray(rawCurve.nodes) && rawCurve.nodes.length >= 2 ? rawCurve.nodes : null;
+  const preset = rawCurve.mode === 'preset' ? presets.get(rawCurve.id) : null;
+  if (rawCurve.mode === 'preset' && !preset && !frozen) return { error: '内置曲线不存在', code: 400 };
+  let curve;
+  if (preset) {
+    curve = { mode: 'preset', id: preset.id, name: preset.name, tz: preset.tz, nodes: preset.curve };
+  } else if (rawCurve.mode === 'preset' && frozen) {
+    // the preset catalog dropped this id since the task ran; its frozen nodes
+    // still reproduce the exact plan a rerun should follow
+    let fnodes;
+    try {
+      fnodes = curveLib.normalizeNodes(frozen);
+    } catch (err) {
+      return { error: `曲线快照无法解析：${err.message}`, code: 400 };
+    }
+    curve = {
+      mode: 'preset',
+      id: rawCurve.id,
+      name: String(rawCurve.name || rawCurve.id || '内置曲线').slice(0, 60),
+      tz: typeof rawCurve.tz === 'string' && rawCurve.tz && schedule.isValidTz(rawCurve.tz) ? rawCurve.tz : null,
+      nodes: fnodes,
+    };
+  } else if (rawCurve.mode === 'custom') {
+    let nodes;
+    try {
+      nodes = curveLib.normalizeNodes(rawCurve.nodes || rawCurve.points || []);
+    } catch (err) {
+      return { error: err.message, code: 400 };
+    }
+    if (!nodes.some(([, w]) => w > 0)) return { error: '自定义曲线不能全为零', code: 400 };
+    const tz = typeof rawCurve.tz === 'string' && rawCurve.tz ? rawCurve.tz : null;
+    if (tz && !schedule.isValidTz(tz)) return { error: '曲线时区不是有效的 IANA 名称', code: 400 };
+    curve = { mode: 'custom', name: String(rawCurve.name || '自定义曲线').slice(0, 60), tz, nodes };
+  } else {
+    curve = { mode: 'local', name: '按当地作息' };
+  }
+
+  const days = Math.max(0, Math.min(CONFIG.maxDays, Math.floor(Number(def.days) || 0)));
+  const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
+  const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
+  const tRaw = def.taskRows == null || def.taskRows === '' ? CONFIG.defaultTaskRows : Number(def.taskRows);
+  const taskRows = Number.isFinite(tRaw) ? Math.max(0, Math.min(CONFIG.maxTaskRows, Math.floor(tRaw))) : CONFIG.defaultTaskRows;
+  const run = new Run({
+    def: {
+      ...def,
+      name: String(def.name || '').slice(0, 60) || null,
+      curve,
+      noise,
+      days,
+      recordMode,
+      taskRows,
+      concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
+      timeout: CONFIG.timeout,
+    },
+    template: t,
+    identities,
+    ledger,
+    onEvent: broadcast,
+  });
+  try {
+    run.prepare();
+  } catch (err) {
+    return { error: err.message, code: 400 };
+  }
+  runs.set(run.id, run);
+  saveRuns();
+  run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
+  return { run };
+}
+
 /* ---------- routes ---------- */
 
 async function route(req, res, url) {
@@ -215,7 +306,7 @@ async function route(req, res, url) {
     const geos = sdk.geo.PACKS;
     return json(res, 200, {
       fields: template.keyCatalogSample(),
-      platforms: ['tizen', 'webos', 'roku', 'androidtv', 'fireos', 'cast'],
+      platforms: ['tizen', 'webos', 'roku', 'androidtv', 'fireos'],
       geos: Object.keys(geos).map((cc) => ({
         cc,
         lang: geos[cc].lang,
@@ -343,68 +434,9 @@ async function route(req, res, url) {
   }
 
   if (pathname === '/api/runs' && method === 'POST') {
-    const def = await readBody(req);
-    if (!def.templateId) return bad(res, 400, '缺少 templateId');
-    if (!def.count || def.count < 1) return bad(res, 400, 'count 必须 ≥ 1');
-    const t = templates.find((x) => x.id === def.templateId);
-    if (!t) return bad(res, 404, '模板不存在');
-
-    // curve snapshot: 'local' (built-in local-hours shape), 'preset' (a
-    // built-in SignalHub strategy, resolved by id and frozen), or 'custom'
-    // (the task's own node list). Mode + nodes + tz are frozen into the task,
-    // so editing or deleting the saved curve later never changes this task.
-    const rawCurve = def.curve && typeof def.curve === 'object' ? def.curve : {};
-    const preset = rawCurve.mode === 'preset' ? presets.get(rawCurve.id) : null;
-    if (rawCurve.mode === 'preset' && !preset) return bad(res, 400, '内置曲线不存在');
-    let curve;
-    if (preset) {
-      curve = { mode: 'preset', id: preset.id, name: preset.name, tz: preset.tz, nodes: preset.curve };
-    } else if (rawCurve.mode === 'custom') {
-      let nodes;
-      try {
-        nodes = curveLib.normalizeNodes(rawCurve.nodes || rawCurve.points || []);
-      } catch (err) {
-        return bad(res, 400, err.message);
-      }
-      if (!nodes.some(([, w]) => w > 0)) return bad(res, 400, '自定义曲线不能全为零');
-      const tz = typeof rawCurve.tz === 'string' && rawCurve.tz ? rawCurve.tz : null;
-      if (tz && !schedule.isValidTz(tz)) return bad(res, 400, '曲线时区不是有效的 IANA 名称');
-      curve = { mode: 'custom', name: String(rawCurve.name || '自定义曲线').slice(0, 60), tz, nodes };
-    } else {
-      curve = { mode: 'local', name: '按当地作息' };
-    }
-
-    const days = Math.max(0, Math.min(CONFIG.maxDays, Math.floor(Number(def.days) || 0)));
-    const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
-    const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
-    const tRaw = def.taskRows == null || def.taskRows === '' ? CONFIG.defaultTaskRows : Number(def.taskRows);
-    const taskRows = Number.isFinite(tRaw) ? Math.max(0, Math.min(CONFIG.maxTaskRows, Math.floor(tRaw))) : CONFIG.defaultTaskRows;
-    const run = new Run({
-      def: {
-        ...def,
-        name: String(def.name || '').slice(0, 60) || null,
-        curve,
-        noise,
-        days,
-        recordMode,
-        taskRows,
-        concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
-        timeout: CONFIG.timeout,
-      },
-      template: t,
-      identities,
-      ledger,
-      onEvent: broadcast,
-    });
-    try {
-      run.prepare();
-    } catch (err) {
-      return bad(res, 400, err.message);
-    }
-    runs.set(run.id, run);
-    saveRuns();
-    run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
-    return json(res, 200, { run: run.snapshot() });
+    const out = startRun(await readBody(req));
+    if (out.error) return bad(res, out.code, out.error);
+    return json(res, 200, { run: out.run.snapshot() });
   }
 
   if (pathname.startsWith('/api/runs/')) {
@@ -419,6 +451,28 @@ async function route(req, res, url) {
       if (typeof run.stop === 'function') run.stop();
       saveRuns();
       return json(res, 200, { run: snapshotOf(run) });
+    }
+
+    // continue a stopped task from where it stopped (same slot table)
+    if (sub === 'resume' && method === 'POST') {
+      if (LIVE_STATES.has(run.state)) return bad(res, 400, run.state === 'stopping' ? '任务正在停止，稍等片刻再继续' : '任务仍在进行');
+      if (typeof run.resume !== 'function') return bad(res, 400, '任务记录不在本会话中，无法继续；可用「重来」重新发起');
+      if (!run.canResume()) return bad(res, 400, '没有可继续的剩余槽位；要整条重发请用「重来」');
+      run.resume();
+      saveRuns();
+      run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
+      return json(res, 200, { run: snapshotOf(run) });
+    }
+
+    // re-issue an ended task: a new task with the same definition (frozen
+    // curve, record mode, caps) planned from now. Works for finished, stopped,
+    // interrupted and archived records alike.
+    if (sub === 'rerun' && method === 'POST') {
+      if (LIVE_STATES.has(run.state)) return bad(res, 400, '任务还在进行，先停止再重来');
+      const snap = snapshotOf(run);
+      const out = startRun(snap.def);
+      if (out.error) return bad(res, out.code, out.error);
+      return json(res, 200, { run: out.run.snapshot(), from: snap.id });
     }
 
     if (sub === 'ledger' && method === 'DELETE') {

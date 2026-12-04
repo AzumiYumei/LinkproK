@@ -278,6 +278,47 @@ const api = (base, p, method = 'GET', body) =>
   ok('UTC 平线任务可创建', flatRun.code === 200, JSON.stringify(flatRun.data).slice(0, 160));
   await api(base, `/api/runs/${flatRun.data.run?.id}/stop`, 'POST', {});
 
+  // 11. stop → resume: a stopped task continues from where it stopped;
+  // already-attempted slots are not re-fired
+  const slowTpl = await api(base, '/api/templates', 'POST', {
+    name: 'e2e-slow',
+    url: `http://127.0.0.1:${fxPort}/ok`,
+    query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['delay', '600']],
+  });
+  const stid = slowTpl.data.row?.id;
+  const rslow = await api(base, '/api/runs', 'POST', {
+    name: '断续任务', templateId: stid, geoMode: 'DE', count: 8, concurrency: 2, retries: 0, days: 0,
+  });
+  const rslowId = rslow.data.run?.id;
+  ok('启动慢任务', rslow.code === 200 && rslow.data.run?.stats.total === 8, JSON.stringify(rslow.data).slice(0, 160));
+  await new Promise((r) => setTimeout(r, 1800)); // the first wave is in flight now
+  await api(base, `/api/runs/${rslowId}/stop`, 'POST', {});
+  const stoppedMid = await waitState(rslowId, ['stopped']);
+  ok('停止后可继续', Boolean(stoppedMid && stoppedMid.resumable), JSON.stringify({ state: stoppedMid?.state, resumable: stoppedMid?.resumable, done: stoppedMid?.stats.done }));
+  const resumeRes = await api(base, `/api/runs/${rslowId}/resume`, 'POST', {});
+  ok('继续被接受', resumeRes.code === 200 && ['running', 'pending'].includes(resumeRes.data.run?.state), JSON.stringify(resumeRes.data).slice(0, 160));
+  const resumedFinal = await waitState(rslowId, ['finished', 'stopped'], 160);
+  const attempts = resumedFinal ? resumedFinal.stats.sent + resumedFinal.stats.failed + resumedFinal.stats.error : -1;
+  ok('续跑跑完且不重发', Boolean(resumedFinal) && resumedFinal.state === 'finished' && resumedFinal.stats.done === 8 && attempts === 8, JSON.stringify({ state: resumedFinal?.state, done: resumedFinal?.stats.done, attempts }));
+  const resAfterDone = await api(base, `/api/runs/${rslowId}/resume`, 'POST', {});
+  ok('跑完后不许继续', resAfterDone.code === 400, JSON.stringify(resAfterDone.data));
+  const stopAgain = await api(base, `/api/runs/${rslowId}/stop`, 'POST', {});
+  ok('重复停止保持已停', stopAgain.code === 200 && stopAgain.data.run?.state === 'finished', JSON.stringify({ state: stopAgain.data.run?.state }));
+
+  // 11b. rerun: a new task from the same definition (curve, record mode…)
+  const rerunRes = await api(base, `/api/runs/${qid}/rerun`, 'POST', {});
+  const r2 = rerunRes.data.run;
+  ok('重来生成新任务', rerunRes.code === 200 && r2?.id && r2.id !== qid && rerunRes.data.from === qid, JSON.stringify(rerunRes.data).slice(0, 160));
+  ok('重来保持原参数', r2?.stats.total === 6 && r2?.def?.geoMode === 'DE' && r2?.def?.recordMode === 'none', JSON.stringify({ total: r2?.stats.total, geo: r2?.def?.geoMode, record: r2?.def?.recordMode }));
+  await waitState(r2.id, ['finished', 'stopped']);
+  // a running task refuses another rerun — the slow template keeps the window open
+  const slowRerun = await api(base, `/api/runs/${rslowId}/rerun`, 'POST', {});
+  const srId = slowRerun.data.run?.id;
+  ok('按原参数重来（延迟模板）', slowRerun.code === 200 && slowRerun.data.run?.stats.total === 8, JSON.stringify(slowRerun.data).slice(0, 160));
+  const rerunLive = await api(base, `/api/runs/${srId}/rerun`, 'POST', {});
+  ok('进行中拒绝重来', rerunLive.code === 400, JSON.stringify(rerunLive.data));
+  await api(base, `/api/runs/${srId}/stop`, 'POST', {});
+
   // 12. restart persistence: task records survive, live tasks come back as
   // interrupted, ledger rows of finished tasks remain readable
   app.server.close();

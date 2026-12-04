@@ -971,6 +971,53 @@ function updateLiveCard(card, entry) {
   }
 }
 
+/** Action buttons for a task row / detail panel: stop, resume (从停止处继续),
+ * rerun (按原参数重来). Resume is only for a stopped task whose remaining
+ * slots are still in this session; rerun works for any non-live task. */
+function runMiniButtons(r) {
+  const id = encodeURIComponent(r.id);
+  const stop = el('button', 'mini', '停止');
+  stop.disabled = !isLive(r.state);
+  stop.title = '停止任务：未发出的槽位保留，可稍后「继续」';
+  stop.addEventListener('click', async () => {
+    try {
+      await api(`/api/runs/${id}/stop`, { method: 'POST', body: {} });
+      toast('已请求停止');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  const resume = el('button', 'mini', '继续');
+  resume.disabled = !r.resumable;
+  resume.title = r.resumable
+    ? '从停止处继续发送剩余信号（已完成的不会重发）'
+    : '该任务无法原地继续（服务重启过或已无剩余槽位）；可用「重来」重新发起';
+  resume.addEventListener('click', async () => {
+    try {
+      const out = await api(`/api/runs/${id}/resume`, { method: 'POST', body: {} });
+      upsertLive(out.run);
+      toast('已继续');
+      loadRuns();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  const rerun = el('button', 'mini', '重来');
+  rerun.disabled = isLive(r.state);
+  rerun.title = '按原参数（模板、地区、数量、曲线、记录模式）发起一条新任务';
+  rerun.addEventListener('click', async () => {
+    try {
+      const out = await api(`/api/runs/${id}/rerun`, { method: 'POST', body: {} });
+      upsertLive(out.run);
+      toast(`已重来：${out.run.id}`);
+      loadRuns();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  return [stop, resume, rerun];
+}
+
 async function loadRuns() {
   const data = await api('/api/runs');
   const body = $('#runs-tbl tbody');
@@ -990,18 +1037,12 @@ async function loadRuns() {
     tr.children[5].innerHTML = `<span class="s-ok">${r.stats.sent}</span> / <span class="s-fail">${r.stats.failed + r.stats.error}</span>`;
     const detail = el('button', 'mini', '详情');
     detail.addEventListener('click', () => {
-      $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'stats'));
-      $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-stats'));
+      $('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'stats'));
+      $('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-stats'));
       openDetail(r.id);
     });
-    const stop = el('button', 'mini', '停止');
-    stop.disabled = !isLive(r.state);
-    stop.addEventListener('click', async () => {
-      await api(`/api/runs/${encodeURIComponent(r.id)}/stop`, { method: 'POST', body: {} });
-      toast('已请求停止');
-    });
     const td = el('td');
-    td.append(detail, ' ', stop);
+    td.append(detail, ' ', ...runMiniButtons(r));
     tr.append(td);
     body.append(tr);
   }
@@ -1087,14 +1128,23 @@ async function loadStatsTable() {
     const btn = el('button', 'mini', '详情');
     btn.addEventListener('click', () => openDetail(r.id));
     const td = el('td');
-    td.append(btn);
+    td.append(btn, ' ', ...runMiniButtons(r));
     tr.append(td);
     tr.dataset.run = r.id;
     body.append(tr);
   }
   if (detailId) {
     const me = data.rows.find((r) => r.id === detailId);
-    if (me) $('#dt-stop').disabled = !isLive(me.state);
+    if (me) {
+      $('#dt-stop').disabled = !isLive(me.state);
+      const rs = $('#dt-resume');
+      if (rs) {
+        rs.disabled = !me.resumable;
+        rs.title = me.resumable ? '从停止处继续发送剩余信号' : '没有可继续的剩余槽位';
+      }
+      const rr = $('#dt-rerun');
+      if (rr) rr.disabled = isLive(me.state);
+    }
   }
 }
 
@@ -1123,6 +1173,32 @@ $('#dt-stop').addEventListener('click', async () => {
   await api(`/api/runs/${encodeURIComponent(detailId)}/stop`, { method: 'POST', body: {} });
   toast('已请求停止');
   refreshDetail(true);
+});
+
+$('#dt-resume').addEventListener('click', async () => {
+  if (!detailId) return;
+  try {
+    const out = await api(`/api/runs/${encodeURIComponent(detailId)}/resume`, { method: 'POST', body: {} });
+    upsertLive(out.run);
+    toast('已继续');
+    refreshDetail(true);
+    loadRuns();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$('#dt-rerun').addEventListener('click', async () => {
+  if (!detailId) return;
+  try {
+    const out = await api(`/api/runs/${encodeURIComponent(detailId)}/rerun`, { method: 'POST', body: {} });
+    upsertLive(out.run);
+    toast(`已重来：${out.run.id}`);
+    refreshDetail(true);
+    loadRuns();
+  } catch (err) {
+    toast(err.message, true);
+  }
 });
 
 $('#dt-clear').addEventListener('click', async () => {
@@ -1162,6 +1238,12 @@ async function refreshDetail(reset, more = false) {
   const run = data.run;
   const sum = data.summary;
   $('#dt-title').textContent = `任务详情 · ${run.name || run.templateName || run.id}`;
+  // action buttons mirror this task's state: stop while live; resume only when
+  // the remaining slots are still in this session; rerun when not live
+  $('#dt-stop').disabled = !isLive(run.state);
+  $('#dt-resume').disabled = !run.resumable;
+  $('#dt-resume').title = run.resumable ? '从停止处继续发送剩余信号（已完成的不重发）' : '没有可继续的剩余槽位';
+  $('#dt-rerun').disabled = isLive(run.state);
   $('#dt-ok').textContent = sum.ok;
   $('#dt-fail').textContent = sum.fail;
   $('#dt-err').textContent = sum.err;
