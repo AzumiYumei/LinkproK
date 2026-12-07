@@ -27,8 +27,14 @@
  * Several tasks may run at the same time; each Run owns its cursor, timers
  * and abort controller, and reports its own progress.
  */
+const crypto = require('crypto');
 const { sendSignal } = require('./sender');
 const schedule = require('./schedule');
+
+/** Shells in a fixed order: a slot stores the index, so `shellBins` can count
+ * directly. mobile slots use 255. */
+const SHELLS = ['tizen', 'webos', 'roku', 'fireos', 'androidtv'];
+const NO_SHELL = 255;
 
 const PENDING = 0;
 const RUNNING = 1;
@@ -47,13 +53,33 @@ const IDLE_MS = 60 * 1000; // repeat an idle notice at most this often
 
 let seq = 0;
 
+/** Target countries and their weights. The server freezes `geoList`/`geoWeights`
+ * (already validated); a bare `geoMode` string is still accepted so direct
+ * construction (tests) works. `all` expands to every country by density. */
+function geoPlan(def) {
+  if (Array.isArray(def.geoList) && def.geoList.length) {
+    const list = def.geoList.map((c) => String(c).toUpperCase());
+    const weights = Array.isArray(def.geoWeights) && def.geoWeights.length === list.length
+      ? def.geoWeights.map((w) => Math.max(0, Number(w) || 0))
+      : list.map(() => 1);
+    return { list, weights };
+  }
+  const list = [...new Set(String(def.geoMode || '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean))];
+  if (!list.length || (list.length === 1 && list[0] === 'ALL')) {
+    const all = schedule.sdk.geo.ccList();
+    return { list: all, weights: all.map((c) => schedule.sdk.geo.MARKETS[c].density || 1) };
+  }
+  return { list, weights: list.map(() => 1) };
+}
+
 class Run {
-  constructor({ def, template, identities, ledger, onEvent }) {
+  constructor({ def, template, identities, ledger, pool, onEvent }) {
     this.id = `run_${Date.now().toString(36)}_${(seq++).toString(36)}`;
     this.def = def;
     this.tpl = template;
     this.identities = identities;
     this.ledger = ledger;
+    this.pool = pool || null;
     this.onEvent = onEvent || (() => {});
     this.abort = new AbortController();
     this.startedAt = new Date().toISOString();
@@ -64,7 +90,11 @@ class Run {
     this._state = null;
     this._retries = null;
     this._countries = [];
+    this._countryList = [];
     this._count = 0;
+    this._shell = null;
+    this._shellBins = Array(SHELLS.length).fill(0);
+    this._markers = [];
     this._maxRetries = 1;
     this._retryList = [];
     this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0, recorded: 0 };
@@ -116,12 +146,11 @@ class Run {
    *     next task's.
    */
   prepare() {
-    const { count, geoMode, retries, days } = this.def;
-    const cc = !geoMode || geoMode === 'all' ? null : String(geoMode).toUpperCase();
-    const countries = cc ? [cc] : [null];
+    const { count, retries, days } = this.def;
+    const { list, weights } = geoPlan(this.def);
     const n = Math.max(0, Math.floor(Number(count) || 0));
     const base = Date.now() + 1500;
-    this._countries = countries;
+    this._countryList = list;
     this._count = n;
     this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
     this._retryList = [];
@@ -138,7 +167,7 @@ class Run {
         instant: true,
         startMs: base,
         endMs: base,
-        tz: null,
+        tz: schedule.anchorTzFor(list, weights, null),
         days: 0,
         perDay: [],
       };
@@ -147,7 +176,8 @@ class Run {
       const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
       const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
       plan = schedule.planTask({
-        countries,
+        countries: list,
+        weights,
         count: n,
         days: defDays,
         baseMs: base,
@@ -163,7 +193,13 @@ class Run {
     this._tz = plan.tz;
     this._perDay = plan.perDay;
     this.nextAt = plan.instant ? null : base;
-    for (let i = 0; i < n; i++) geoIdx[i] = i % countries.length;
+    // country slots by exact integer quota (max-remainder), then shuffled, so
+    // the mix matches the weights without random drift
+    this._countries = quotaSlots(list, weights, n);
+    for (let i = 0; i < n; i++) geoIdx[i] = i;
+    this._shell = buildShells(this.tpl, this._countries);
+    this._shellBins = binShells(this._shell);
+    this._markers = new Array(n);
     this._at = at;
     this._geoIdx = geoIdx;
     this._state = state;
@@ -188,6 +224,7 @@ class Run {
       stats: { ...this.stats },
       pending: this._pending,
       planBins: this.planBins.slice(),
+      shellBins: this._shellBins.slice(),
       actualBins: this.actualBins.slice(),
       rangeStart: this._rangeStart ? new Date(this._rangeStart).toISOString() : null,
       rangeEnd: this._rangeEnd ? new Date(this._rangeEnd).toISOString() : null,
@@ -292,20 +329,42 @@ class Run {
 
   async _fire(i) {
     const geo = this._countries[this._geoIdx[i]];
-    // mint here, not in prepare(): the identity matches the slot's country.
-    // It is not stored on the slot — the signal carries it, then it goes.
-    const identity = this.identities.mint({ geo, kind: this.tpl.kind || 'ctv' });
-    // household's clock at departure, for the actual-hour histogram
-    const localHour = schedule.localHourOf(identity.tz);
+    const shell = SHELLS[this._shell[i]];
+    // the device, and its one-shot markers, are made once per slot and reused
+    // by every retry of it: a retry is the same household knocking again
+    let slot = this._markers[i];
+    let localHour = 0;
+    let identity;
+    let reserved;
     let out;
     try {
+      if (!slot) {
+        const ip = this.pool ? this.pool.reserve(geo) : undefined;
+        reserved = ip;
+        identity = this.identities.mint({
+          geo,
+          kind: this.tpl.kind || 'ctv',
+          os: shell,
+          ip,
+          ipSource: !this.pool ? undefined : ip ? 'pool' : 'synthetic-dup',
+        });
+        reserved = undefined;
+        slot = this._markers[i] = { ...newMarkers(this.tpl), identity };
+      }
+      identity = slot.identity;
+      localHour = schedule.localHourOf(identity.tz);
       out = await sendSignal({
         tpl: this.tpl,
         identity,
+        markers: slot,
         timeout: this.def.timeout || 25000,
       });
     } catch (err) {
+      // a mint that threw never made a household: the address goes back to
+      // the pool so it is not burned before the retry re-reserves it
+      if (reserved && this.pool) this.pool.release(geo, reserved);
       out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [err.message], request: null };
+      if (identity) localHour = schedule.localHourOf(identity.tz);
     }
 
     // actual histogram over the household's own clock
@@ -324,10 +383,10 @@ class Run {
       run: this.id,
       template: this.tpl.id,
       templateName: this.tpl.name,
-      identity: identity.id,
-      geo: identity.geo,
-      ip: identity.ip,
-      ipSource: identity.ip_source,
+      identity: identity ? identity.id : null,
+      geo: identity ? identity.geo : geo,
+      ip: identity ? identity.ip : null,
+      ipSource: identity ? identity.ip_source : null,
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
@@ -335,10 +394,13 @@ class Run {
       problems: out.problems,
       body: out.body,
       request: out.request,
-      label: identity.label,
+      label: identity ? identity.label : null,
       error: out.status === 'error' ? out.problems.join('; ') : null,
-      tz: identity.tz || null,
+      tz: identity ? identity.tz || null : null,
       localHour,
+      platform: identity ? identity.platform || null : null,
+      cacheState: out.cacheState || null,
+      upstreamHeaders: out.upstreamHeaders || null,
     }, { persist: toDisk, taskRows: this.taskRows });
     if (rec.persisted !== false) this.stats.recorded++;
 
@@ -351,8 +413,8 @@ class Run {
       status: out.status,
       httpStatus: out.httpStatus,
       ms: out.ms,
-      geo: identity.geo,
-      label: identity.label,
+      geo: identity ? identity.geo : geo,
+      label: identity ? identity.label : null,
       problems: out.problems,
       localHour,
     });
@@ -484,9 +546,60 @@ class Run {
     this._state = null;
     this._retries = null;
     this._countries = [];
+    this._countryList = [];
+    this._shell = null;
+    this._markers = [];
     this._retryList = [];
     this._count = 0;
   }
 }
 
-module.exports = { Run, reviveState, LIVE_STATES };
+/** Arm short tag for the sub1 prefix: `cta_gaid` shortens to `ctag`. */
+const armTag = (arm) => (arm === 'cta_gaid' ? 'ctag' : String(arm || 'ctv').slice(0, 4));
+
+/** One-shot markers for an identity: stable for the whole slot, so a retry
+ * re-announces the same event instead of minting a second one. */
+function newMarkers(tpl) {
+  return {
+    sub1: `flk-${armTag(tpl.arm)}-${crypto.randomBytes(5).toString('hex').slice(0, 8)}`,
+    clickid: crypto.randomUUID(),
+  };
+}
+
+/** Integer country quota of `n` slots from `weights`, shuffled in place. */
+function quotaSlots(list, weights, n) {
+  if (!n) return [];
+  const ws = weights.map((w) => Math.max(0, Number(w) || 0));
+  const total = ws.reduce((a, b) => a + b, 0);
+  const scaled = total > 0 ? ws.map((w) => (w / total) * n) : ws.map(() => n / ws.length);
+  const quota = schedule.maxRemainder(scaled, n);
+  const out = [];
+  for (let i = 0; i < list.length; i++) for (let k = 0; k < quota[i]; k++) out.push(list[i]);
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/** Per-slot shell index. mobile slots get NO_SHELL; a ctv slot whose country
+ * offers no shell of the template throws, naming the country. */
+function buildShells(tpl, countries) {
+  const out = new Uint8Array(countries.length);
+  if ((tpl.kind || 'ctv') === 'mobile') return out.fill(NO_SHELL);
+  for (let i = 0; i < countries.length; i++) {
+    const hit = schedule.pickShell(tpl, countries[i]);
+    if (!hit) throw new Error(`${countries[i]} 没有模板要求的外壳`);
+    out[i] = SHELLS.indexOf(hit.shell);
+  }
+  return out;
+}
+
+/** Count slots per shell index; mobile slots do not appear. */
+function binShells(shells) {
+  const bins = Array(SHELLS.length).fill(0);
+  for (const s of shells) if (s < NO_SHELL) bins[s]++;
+  return bins;
+}
+
+module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL };

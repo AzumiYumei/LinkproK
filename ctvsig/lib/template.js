@@ -15,6 +15,52 @@ const { resolve, HEADER_MAP } = sdk;
 
 const METHODS = new Set(['GET', 'POST']);
 const BODY_TYPES = new Set(['none', 'json', 'form']);
+const SHELLS = Object.keys(sdk.TV_SHELLS);
+/** ctv 模板缺省的外壳权重：Samsung/LG 占多数，棒/盒是少数（与 market 实况同形）。 */
+const DEFAULT_OS = { tizen: 35, webos: 30, roku: 20, fireos: 10, androidtv: 5 };
+
+/** The four arms and the kind each one is welded to. */
+const ARM_KIND = { vta: 'mobile', cta: 'mobile', cta_gaid: 'mobile', ctv: 'ctv' };
+const ARMS = Object.keys(ARM_KIND);
+
+/** AF's closed platform vocabulary; shells fold onto it (no androidtv/fireos). */
+const PLATFORMS = new Set(['android', 'ios', 'tizen', 'webos', 'smartcast', 'roku', 'windowsphone', 'vidaa', 'PlayStation', 'website']);
+const SHELL_PLATFORM = { tizen: 'tizen', webos: 'webos', roku: 'roku', fireos: 'android', androidtv: 'android' };
+
+/** `bound` key → the identity field it must equal. Also the alias table `judge`
+ * looks the key up with: the first spelling is the parameter name, and a
+ * second is added only where AF carries the value as a header instead. */
+const BOUND = {
+  af_ip: { field: 'ip', also: 'x-forwarded-for' },
+  af_ua: { field: 'ua', also: 'user-agent' },
+  af_source_platform: { field: 'platform' },
+  af_source_device_category: { field: 'category' },
+  af_model: { field: 'model' },
+  af_os_version: { field: 'os_version' },
+  advertising_id: { field: 'gaid' },
+};
+
+const MOBILE_EXPECT = {
+  require: ['af_ip', 'af_ua', 'af_model', 'af_os_version'],
+  bound: ['af_ip', 'af_ua', 'af_source_platform', 'af_source_device_category', 'af_model', 'af_os_version'],
+  forbid: ['advertising_id', 'gps_adid', 'af_uid'],
+};
+const CTV_EXPECT = {
+  require: ['af_ip', 'af_ua'],
+  bound: ['af_ip', 'af_ua', 'af_source_platform', 'af_source_device_category'],
+  forbid: ['advertising_id', 'gps_adid', 'af_uid', 'af_model', 'af_os_version'],
+};
+/** Per-arm default expect; `cta_gaid` is the only arm that may carry a GAID. */
+const DEFAULT_EXPECT = {
+  vta: MOBILE_EXPECT,
+  cta: MOBILE_EXPECT,
+  cta_gaid: {
+    require: MOBILE_EXPECT.require,
+    bound: [...MOBILE_EXPECT.bound, 'advertising_id'],
+    forbid: MOBILE_EXPECT.forbid.filter((k) => k !== 'advertising_id'),
+  },
+  ctv: CTV_EXPECT,
+};
 
 class TemplateError extends Error {}
 
@@ -23,10 +69,24 @@ const id = () =>
 
 /** Fresh, schema-checked shape. Unknown keys are dropped. */
 function normalize(input = {}) {
+  const bad = [];
+  const notes = [];
+  const arm = normArm(input.arm, input.kind, bad, notes);
+  const kind = ARM_KIND[arm] || (input.kind === 'mobile' ? 'mobile' : 'ctv');
+  const os = normOs(input.os, kind, bad);
   const t = {
     id: input.id || id(),
     name: String(input.name || '未命名信号').slice(0, 80),
-    kind: input.kind === 'mobile' ? 'mobile' : 'ctv',
+    arm,
+    kind,
+    os,
+    platforms: normPlatforms(input.platforms, os, bad),
+    category: normCategory(input.category, kind, bad),
+    expect: normExpect(input.expect, arm, bad),
+    network: {
+      af_ip_must_equal_device_egress: input.network && typeof input.network === 'object'
+        && input.network.af_ip_must_equal_device_egress === false ? false : true,
+    },
     enabled: input.enabled !== false,
     method: String(input.method || 'GET').toUpperCase(),
     url: String(input.url || '').trim(),
@@ -38,12 +98,16 @@ function normalize(input = {}) {
     successBody: String(input.successBody ?? ''),
     successJson: input.successJson && typeof input.successJson === 'object' ? input.successJson : {},
     successJsonMode: input.successJsonMode === 'all' ? 'all' : 'any',
+    rejectCacheError: input.rejectCacheError !== false,
     notes: String(input.notes || ''),
     createdAt: input.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
 
-  const bad = [];
+  for (const shell of Object.keys(t.os)) {
+    if (!SHELLS.includes(shell)) bad.push(`os 含未知外壳 ${shell}（可选 ${SHELLS.join('/')}）`);
+  }
+  // mobile 模板不分配外壳，入参里的 os 一律忽略（留空）
   if (!METHODS.has(t.method)) bad.push(`method 只能是 GET/POST，收到 ${t.method}`);
   if (!/^https?:\/\/[^\s]+$/i.test(t.url)) bad.push('url 必须是 http(s) 绝对地址');
   for (const [where, list] of [['query', t.query], ['headers', t.headers]]) {
@@ -64,9 +128,93 @@ function normalize(input = {}) {
   for (const name of bindings(t.url)) if (!isBindable(name)) bad.push(`url 绑定了未知字段 {{${name}}}`);
   for (const name of bindings(t.body)) if (!isBindable(name)) bad.push(`body 绑定了未知字段 {{${name}}}`);
 
+  if (notes.length) t.notes = [t.notes, ...notes].filter(Boolean).join('；');
   if (bad.length) throw new TemplateError(bad.join('；'));
   return t;
 }
+
+/** `os` is a shell → positive weight map, keyed by the SDK's TV vocabulary.
+ * A ctv template that names no shell gets the default mix; a mobile one is empty. */
+function normOs(input, kind) {
+  const out = {};
+  if (kind === 'mobile') return out;
+  if (!input || typeof input !== 'object' || !Object.keys(input).length) return { ...DEFAULT_OS };
+  for (const [shell, w] of Object.entries(input)) {
+    const weight = Number(w);
+    if (Number.isFinite(weight) && weight > 0) out[String(shell).toLowerCase()] = weight;
+  }
+  // all-zero weights fall back to the default mix rather than an empty draw
+  return Object.keys(out).length ? out : { ...DEFAULT_OS };
+}
+
+/** `arm` is authoritative; a bare `kind` (older rows) backfills it and notes it.
+ * The three mobile arms are indistinguishable from `kind` alone, so `vta` is
+ * the backfill — enough to run, the operator can retag. */
+function normArm(arm, kind, bad, notes) {
+  if (arm != null && arm !== '') {
+    const a = String(arm).toLowerCase();
+    if (!ARM_KIND[a]) {
+      bad.push(`arm 只能是 ${ARMS.join('/')}，收到 ${arm}`);
+      return 'ctv';
+    }
+    if (kind != null && kind !== '' && ARM_KIND[a] !== kind) {
+      bad.push(`arm ${a} 要求 kind '${ARM_KIND[a]}'，收到 '${kind}'`);
+    }
+    return a;
+  }
+  const k = kind === 'mobile' ? 'mobile' : 'ctv';
+  const a = k === 'mobile' ? 'vta' : 'ctv';
+  notes.push(`缺 arm，按 kind '${k}' 回填 ${a}`);
+  return a;
+}
+
+/** `platforms` is optional; when absent it folds out of `os`. Values must land
+ * in AF's closed set. A ctv template with no platforms defaults to the shells'
+ * folded values, i.e. android for fireos/androidtv. */
+function normPlatforms(input, os, bad) {
+  if (input == null) {
+    const derived = new Set();
+    for (const shell of Object.keys(os)) derived.add(SHELL_PLATFORM[shell] || shell);
+    return derived.size ? [...derived] : ['android'];
+  }
+  const list = [].concat(input).map((p) => String(p));
+  for (const p of list) if (!PLATFORMS.has(p)) bad.push(`platforms 含未知平台 ${p}（可选 ${[...PLATFORMS].join('/')}）`);
+  return [...new Set(list)];
+}
+
+const CATEGORIES = new Set(['tv', 'set_top_box', 'mobile_phone']);
+/** `category` is only an assertion; the rendered value always comes from the
+ * identity. A mobile arm must say mobile_phone (or say nothing). */
+function normCategory(input, kind, bad) {
+  if (input == null || input === '') return null;
+  const c = String(input);
+  if (!CATEGORIES.has(c)) bad.push(`category 只能是 ${[...CATEGORIES].join('/')}，收到 ${c}`);
+  if (kind === 'mobile' && c === 'set_top_box') bad.push('mobile 臂的 category 不能是 set_top_box');
+  if (kind === 'ctv' && c === 'mobile_phone') bad.push('ctv 臂的 category 不能是 mobile_phone');
+  return c;
+}
+
+/** Explicit `expect` replaces the arm default as a whole (no merge); absent
+ * keys fall back to the arm default. Bound keys must be known and may not also
+ * be forbidden. */
+function normExpect(input, arm, bad) {
+  const base = DEFAULT_EXPECT[arm] || CTV_EXPECT;
+  if (!input || typeof input !== 'object') return cloneExpect(base);
+  const out = { ...cloneExpect(base) };
+  for (const key of ['require', 'bound', 'forbid']) {
+    if (input[key] == null) continue;
+    if (!Array.isArray(input[key])) {
+      bad.push(`expect.${key} 必须是数组`);
+      continue;
+    }
+    out[key] = input[key].map((k) => String(k).toLowerCase());
+  }
+  for (const k of out.bound) if (!BOUND[k]) bad.push(`expect.bound 含不可识别字段 ${k}（可选 ${Object.keys(BOUND).join('/')}）`);
+  const both = out.bound.filter((k) => out.forbid.includes(k));
+  if (both.length) bad.push(`expect.bound 与 forbid 同时含 ${both.join(', ')}`);
+  return out;
+}
+const cloneExpect = (e) => ({ require: [...e.require], bound: [...e.bound], forbid: [...e.forbid] });
 
 const pair = (p) => {
   if (Array.isArray(p)) return [String(p[0] ?? ''), String(p[1] ?? '')];
@@ -101,13 +249,17 @@ function usedFields(t) {
   return [...set];
 }
 
-/** Build the concrete request for one identity. */
+/** Build the concrete request for one identity. The returned `ctx` is what
+ * `judge` proves: the values actually appended (post-render), the headers the
+ * send will carry, and the identity they came from. */
 function build(t, identity, extra = {}) {
   const fill = (s) => resolve({ ...identity, ...extra }, s);
   const url = new URL(fill(t.url));
+  const params = {};
   for (const [k, v] of t.query) {
     if (!k) continue;
     url.searchParams.append(k, fill(v));
+    params[k] = fill(v);
   }
   const headers = {};
   for (const [k, v] of t.headers) {
@@ -120,12 +272,67 @@ function build(t, identity, extra = {}) {
   }
   let body = null;
   if (t.method === 'POST' && t.bodyType !== 'none') body = fill(t.body);
-  return { method: t.method, url: url.href, headers, body };
+  return { method: t.method, url: url.href, headers, body, ctx: { params, headers, body, identity: { ...identity, ...extra } } };
 }
 
-/** Decide whether a response counts as a delivered signal. */
-function judge(t, res) {
-  const problems = [];
+const lower = (o) => {
+  const out = {};
+  for (const [k, v] of Object.entries(o || {})) out[k.toLowerCase()] = v;
+  return out;
+};
+
+/** Decide whether a response counts as a delivered signal.
+ *
+ * `ctx` is mandatory whenever the template declares a require/bound rule: the
+ * platform never echoes the parameters back, so the only place they can be
+ * proven is the built request. `bound` compares the sent value against the
+ * identity field it must have come from; `forbid` only cares that the key is
+ * absent. */
+function judge(t, res, ctx) {
+  const top = [];
+  const expect = t.expect || {};
+  if (!ctx || !ctx.identity) {
+    if ((expect.require || []).length || (expect.bound || []).length || (expect.forbid || []).length) {
+      top.push('no build context');
+    }
+  } else {
+    const sent = { ...lower(ctx.params), ...lower(ctx.headers) };
+    const has = (k) => Object.prototype.hasOwnProperty.call(sent, k);
+    const lookup = (k) => {
+      const names = [k, BOUND[k] && BOUND[k].also].filter(Boolean);
+      for (const name of names) {
+        if (name === k) { if (has(k)) return sent[k]; continue; }
+        if (has(name)) return sent[name];
+      }
+      return undefined;
+    };
+    for (const k of expect.require || []) {
+      if (!has(k)) top.push(`缺必需参数 ${k}`);
+    }
+    for (const k of expect.bound || []) {
+      const got = lookup(k);
+      if (got === undefined) { top.push(`缺绑定参数 ${k}`); continue; }
+      const want = ctx.identity[BOUND[k].field];
+      if (String(got) !== String(want)) top.push(`绑定不符 ${k}: "${String(got).slice(0, 60)}" ≠ "${String(want).slice(0, 60)}"`);
+    }
+    for (const k of expect.forbid || []) {
+      if (has(k)) top.push(`不应出现的参数 ${k}`);
+    }
+  }
+  const problems = [...top];
+  const hdr = res.headers || {};
+  const xcache = String(hdr['x-cache'] || '');
+  let cacheState = null;
+  if (xcache) {
+    cacheState = 'miss';
+    if (/Error from cloudfront/i.test(xcache)) {
+      cacheState = 'error';
+      if (t.rejectCacheError) problems.push('cache error page');
+    } else if (/\bHit\b/i.test(xcache)) {
+      cacheState = 'hit';
+      problems.push('cache hit');
+    }
+  }
   if (res.error) problems.push(res.error);
   if (t.successStatus && res.status !== t.successStatus) problems.push(`状态 ${res.status} ≠ ${t.successStatus}`);
   if (t.successBody) {
@@ -143,14 +350,15 @@ function judge(t, res) {
       const read = (path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
       const hits = checks.map(([path, want]) => {
         const got = read(path);
-        const ok = String(want).includes('{{') ? true : String(got) === String(want);
-        return { path, ok, got };
+        // an expected value may itself be a template: fill it from the identity
+        const target = String(want).includes('{{') && ctx && ctx.identity ? resolve(ctx.identity, String(want)) : String(want);
+        return { path, ok: String(got) === target, got };
       });
       const pass = t.successJsonMode === 'all' ? hits.every((h) => h.ok) : hits.some((h) => h.ok);
       if (!pass) problems.push(`JSON 字段校验失败：${hits.filter((h) => !h.ok).map((h) => h.path).join(', ')}`);
     }
   }
-  return { ok: problems.length === 0, problems };
+  return { ok: problems.length === 0 || problems.every((p) => p === 'cache hit'), problems, cacheState };
 }
 
 /** Sample request rendered with a throwaway identity, for the UI preview. */
@@ -166,4 +374,4 @@ function keyCatalogSample() {
   return sdk.keys(sdk.generate({ seed: 7 }));
 }
 
-module.exports = { TemplateError, normalize, build, judge, preview, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample };
+module.exports = { TemplateError, normalize, build, judge, preview, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample, DEFAULT_OS, DEFAULT_EXPECT, BOUND, ARM_KIND, ARMS, PLATFORMS };

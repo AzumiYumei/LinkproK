@@ -35,6 +35,14 @@ const CONFIG = {
   maxTaskRows: 200000,
   /** Civil days one task may span (window replacement). */
   maxDays: 30,
+  /** Claim pool (residential IP ledger). `claimMaxPerDay` bounds the file
+   * growth per day; each entry is ~45 B, so the default 200k ≈ 9 MB/day and
+   * with the 96 h cooldown the file tops out around 36 MB. Set it below a
+   * task's size and the tail of that task falls back to repeated synthetics. */
+  claimIpsFile: path.join(DATA, 'claim-ips.json'),
+  claimCooldownHours: num('CTVSIG_CLAIM_COOLDOWN_H', 96),
+  claimMaxUsesPerIp: num('CTVSIG_CLAIM_MAX_USES', 1),
+  claimMaxPerDay: num('CTVSIG_CLAIM_PER_DAY', 200000),
 };
 
 module.exports = { CONFIG, ROOT, DATA };

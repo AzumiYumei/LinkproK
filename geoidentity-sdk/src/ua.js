@@ -21,12 +21,17 @@
 const _ = require('./util');
 
 /* ---------- Tizen（三星） ---------- */
-/** 世代 → UA（同世代多个观测形态都保留；6.0 第二形态出自本仓库早期脚本样例）。 */
+/**
+ * 世代 → UA。fixture 里唯一可用的 Tizen 串只有 `Tizen 2.3 ... SamsungBrowser/1.0`；
+ * 其余世代的 Chrome/SamsungBrowser build 都是按同一语法合成（`SamsungBrowser/7.0` 在
+ * fixture 中查无实例），`osVersion` 只跟 UA 里的 `Tizen <ver>` 字面量走。
+ */
 const TIZEN_UA = {
   '6.0': [
     'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/3.0 TV Safari/537.36',
     'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36',
   ],
+  // 合成，待证
   '8.0': [
     'Mozilla/5.0 (SMART-TV; LINUX; Tizen 8.0) AppleWebKit/537.36 (KHTML, like Gecko) 108.0.5359.1/8.0 TV Safari/537.36',
   ],
@@ -47,43 +52,61 @@ function tizenVersionsFor(model) {
 }
 
 /* ---------- webOS（LG） ---------- */
-/** 世代 → UA（Chrome 版本与世代严格配对，无随机组合；120 形态见 SignalHub 设备池，87/94 见桥接样例）。 */
+/**
+ * 世代 → UA，逐字取自 device-detector `tv*.yml`：检测结果（os.version）与 UA 字面量同源。
+ * 注意 5 代那条检测结果是 `"5"`，不是 `5.0`；6.0 那条是 `WEBOS6.0`。
+ */
 const WEBOS_UA = {
-  '6': [
-    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36 WebAppManager',
+  '5': [
+    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/68.0.3440.106 Safari/537.36 WebAppManager',
+  ],
+  '6.0': [
+    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.79 Safari/537.36 HbbTV/1.5.1 ( DRM; LGE; OLED55A16LA; WEBOS6.0 03.00.12; W60_LM21U; DTV_W21U;) FVC/5.0 (LGE; WEBOS6.0 ;)',
   ],
   '22': [
-    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.110 Safari/537.36 WebAppManager',
+    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chr0me/87.0.4280.88 Safari/537.36 LG Browser/8.00.00(LGE; 0V50500; 04.41.33; 0x00000001; DTV_C22P); webOS.TV-2022; LG NetCast.TV-2013 Compatible (LGE, 0V50500, wireless)',
   ],
   '23': [
-    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.5359.128 Safari/537.36 WebAppManager',
+    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chr0me/94.0.4606.128 Safari/537.36 LG Browser/8.00.00(LGE; 43UR78006LK; 03.31.82; 0x00000001; DTV_W23A); webOS.TV-2022; LG NetCast.TV-2013 Compatible (LGE, 43UR78006LK, wireless)',
   ],
   '24': [
-    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.270 Safari/537.36 WebAppManager',
+    'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chr0me/108.0.5359.211 Safari/537.36 LG Browser/8.00.00(LGE; 43UT81006LA; 23.20.65; 0x00000001; DTV_W24P); webOS.TV-2022; LG NetCast.TV-2013 Compatible (LGE, 43UT81006LA, wired)',
   ],
 };
 
-/** 机型 → webOS 世代：C4/B4/G4（2024）→ 24；UR7/UR8/UR9（2023）→ 23；C2/G2（2022）→ 22；其余 6（2020–21 机型）。 */
+/**
+ * 机型 → webOS 世代，从新到旧排：C1（6.0）会被 C4 规则先截，所以 C1 只能落在 6.0 的
+ * 分支里；NANO 也不整族算 6.0（NANO80 是 2020 机，真实为 5）。
+ */
 function webosVersionsFor(model) {
-  if (/C4|G4|B4/.test(model)) return ['24'];
-  if (/UR7|UR8|UR9/.test(model)) return ['23'];
+  if (/C4|B4|G4|UT8/.test(model)) return ['24'];
+  if (/UR7|UR8|UR9|QNED/.test(model)) return ['23'];
   if (/C2|G2/.test(model)) return ['22'];
-  return ['6'];
+  if (/C1|NANO8[1-9]|UP/.test(model)) return ['6.0'];
+  return ['5'];
 }
 
 /* ---------- Roku ---------- */
 /**
- * `Roku/DVP-<os> (<build>)` 是 Roku OS 的规范 UA 形态（判定器按 \broku/(dvp|dtv) 匹配）。
- * 9.10 串取自本仓库早期脚本样例（未独立核实）；12.0 沿用同一语法结构（build 号按 Roku 固件命名惯例）。
+ * `Roku/DVP-<os> (<build>)` 是 Roku OS 的规范 UA 形态。
+ * 只有前两条是 fixture 逐字；其余按同一 DVP 语法构造（非逐字）。
  */
 const ROKU_UA = {
-  '9.10': 'Roku/DVP-9.10 (519.10E04111A)',
-  '12.0': 'Roku/DVP-12.0 (4218.12E04120A)',
+  '5.2': 'Roku/DVP-5.2 (025.02E03197A)',
+  '7.70': 'Roku4640X/DVP-7.70 (297.70E04154A)',
+  '13.1': 'Roku/DVP-13.1 (4218.13E04131A)',
+  '14.0': 'Roku/DVP-14.0 (4218.14E04140A)',
+  '15.1': 'Roku/DVP-15.1 (4218.15E04151A)',
 };
+
+/** 机型 → 可用的 Roku 串：4640X 只有 7.70（UA 里也带该硬件名），其余走现代代际（14.0/15.1 为主，13.1 次之）。 */
+function rokuVersionsFor(model) {
+  return /^4640X$/.test(model || '') ? ['7.70'] : ['14.0', '15.1', '14.0', '13.1'];
+}
 
 /* ---------- Fire OS（亚马逊） ---------- */
 /**
- * 采用 Silk 浏览器形态（WebView 形态带 Mobile 词会被判定器按 handheld 排除）。
+ * 采用 Silk 浏览器形态（WebView 形态带 Mobile 词，判定器靠 AFT 前缀仍能识别）。
  * AFTMM/AFTKA 两串取自本仓库早期脚本样例，未独立核实。
  */
 const FIREOS_UA = {
@@ -99,15 +122,47 @@ const FIREOS_UA = {
       osVersion: '7.1.2',
     },
   ],
+  // fixture 逐字：带 `; wv)` 与 `Mobile` 的 WebView 形态，靠 AFT 词仍判 android
+  AFTKM: [
+    {
+      ua: 'Mozilla/5.0 (Linux; Android 11; AFTKM Build/RS8101.1849N; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/112.0.5615.197 Mobile Safari/537.36 cordova-amazon-fireos/3.4.0 AmazonWebAppPlatform/3.4.0;2.0',
+      osVersion: '11',
+    },
+  ],
 };
 
 /* ---------- Android TV / Google TV ---------- */
 /**
  * 设备名必须携带 `Android TV` / `Google TV` 平台词（判定器据此归类）。
- * Chrome 浏览器形态（无 Mobile 后缀）是 Android TV 上浏览器的真实 UA 结构。
- * 表内两行按同名产品的系统世代构造（未独立核实）；其余机型走通用兜底。
+ * 一律用 `; wv)` WebView 形态、不带 `Mobile`（fixture 里 Philips/Haier/BLAUPUNKT/KIVI
+ * 四条实测串都是这个形状，带 `Mobile` 的同品牌 Android 10 那条才是误配）。
+ * 这四条是 fixture 逐字；SHIELD / Chromecast 的旧两行按同名产品系统世代构造。
  */
 const ANDROIDTV_UA = {
+  'Philips UHD Android TV': [
+    {
+      ua: 'Mozilla/5.0 (Linux; Android 11; Philips UHD Android TV Build/RTM2.210929.098; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/105.0.5195.136 YaBrowser/23.1.0.62 (lite) TV Safari/537.36',
+      osVersion: '11',
+    },
+  ],
+  'BLAUPUNKT 4K Android TV': [
+    {
+      ua: 'TV Bro/1.0 Mozilla/5.0 (Linux; Android 9; BLAUPUNKT 4K Android TV Build/PTO6.200304.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/88.0.4324.93 Safari/537.36',
+      osVersion: '9',
+    },
+  ],
+  'KIVI 2K Android TV': [
+    {
+      ua: 'TV Bro/1.0 Mozilla/5.0 (Linux; Android 9; KIVI 2K Android TV Build/PTO6.200622.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.62 Safari/537.36',
+      osVersion: '9',
+    },
+  ],
+  'Haier Android TV DVB2K': [
+    {
+      ua: 'Mozilla/5.0 (Linux; Android 11; Haier Android TV DVB2K Build/RTM5.220609.084; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.5615.135  Safari/537.36',
+      osVersion: '11',
+    },
+  ],
   'SHIELD Android TV': [
     {
       ua: 'Mozilla/5.0 (Linux; Android 11; SHIELD Android TV Build/RQ1A.210105.003) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.159 Safari/537.36',
@@ -155,13 +210,21 @@ const TV_SHELLS = {
     return { ua: _.pick(r, WEBOS_UA[ver]), osVersion: ver, hardware: null };
   },
   roku(r, lang, model) {
-    const ver = _.pick(r, Object.keys(ROKU_UA));
+    const ver = _.pick(r, rokuVersionsFor(model));
     return { ua: ROKU_UA[ver], osVersion: ver, hardware: model };
   },
   fireos(r, lang, model) {
-    const rows = FIREOS_UA[model] || FIREOS_UA.AFTMM;
-    const hit = _.pick(r, rows);
-    return { ua: hit.ua, osVersion: hit.osVersion, hardware: model };
+    const rows = FIREOS_UA[model];
+    if (rows) {
+      const hit = _.pick(r, rows);
+      return { ua: hit.ua, osVersion: hit.osVersion, hardware: model };
+    }
+    // 未列机型：现场插值，始终带本机名，不再回落到别的机型
+    return {
+      ua: `Mozilla/5.0 (Linux; Android 9; ${model}) AppleWebKit/537.36 (KHTML, like Gecko) Silk/${_.int(r, 90, 130)}.1.${_.int(r, 10, 200)} like Chrome/${_.int(r, 90, 130)}.0.${_.int(r, 4000, 6800)}.${_.int(r, 60, 210)} Safari/537.36`,
+      osVersion: '9',
+      hardware: model,
+    };
   },
   androidtv(r, lang, model) {
     const rows = ANDROIDTV_UA[model];

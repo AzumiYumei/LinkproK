@@ -26,7 +26,7 @@ class IdentityStore {
    * ip/geo/label for audit, and the copy exists only for one exchange.
    *
    * opts: cc/geo (country), kind ('ctv'|'mobile'), os (TV shell),
-   *       ip (literal address), used=false for previews.
+   *       ip (literal address), ipSource, used=false for previews.
    */
   mint(opts = {}) {
     const cc = opts.cc || opts.geo || undefined;
@@ -35,6 +35,7 @@ class IdentityStore {
       kind: opts.kind,
       os: opts.os,
       ip: opts.ip,
+      ipSource: opts.ipSource,
     });
     let rec = null;
     for (let attempt = 0; attempt < 6; attempt++) {

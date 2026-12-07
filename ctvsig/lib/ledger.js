@@ -36,6 +36,22 @@ const RING = 2000; // per task
 const RING_TOTAL = 20000; // across all tasks, bounds session memory
 const TRIM_SLACK = 1.25; // rewrite once at cap*slack, so trims are rare
 
+/** Upstream headers worth keeping for a cache verdict (everything else is noise). */
+const UPSTREAM_KEYS = ['x-cache', 'age', 'via', 'x-amz-cf-id', 'x-amz-cf-pop'];
+const CACHE_STATES = new Set(['hit', 'miss', 'error']);
+
+/** Keep only the evidence headers, lower-cased, each value clipped. */
+function pickUpstream(headers) {
+  if (!headers || typeof headers !== 'object') return null;
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const key = k.toLowerCase();
+    if (!UPSTREAM_KEYS.includes(key) || v == null) continue;
+    out[key] = String(v).slice(0, 200);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 class Ledger {
   constructor(file = CONFIG.ledgerFile) {
     this.file = file;
@@ -123,6 +139,9 @@ class Ledger {
       note,
       tz: row.tz || null,
       localHour: Number.isInteger(row.localHour) ? row.localHour : null,
+      platform: row.platform || null,
+      cacheState: CACHE_STATES.has(row.cacheState) ? row.cacheState : null,
+      upstreamHeaders: pickUpstream(row.upstreamHeaders),
     };
     if (onDisk) {
       store.appendLine(this.file, rec);

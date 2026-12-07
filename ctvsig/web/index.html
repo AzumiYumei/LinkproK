@@ -31,7 +31,11 @@
         <label>模板<select id="run-template"></select></label>
         <div id="run-fill" class="fill-box"></div>
         <div class="row">
-          <label>地区<select id="run-geo"></select></label>
+          <label>地区 / 权重
+            <input id="run-geos" list="geo-codes" value="all" spellcheck="false"
+              title="逗号分隔，可带权重：US:3,DE:1。all = 全部地区按人口密度。同一地区最多 32 个">
+            <datalist id="geo-codes"></datalist>
+          </label>
           <label>数量<input id="run-count" type="number" min="1" max="200000" value="240"></label>
         </div>
         <div class="row">
@@ -159,7 +163,8 @@
         <div id="tpl-form">
           <div class="row">
             <label>名称<input id="t-name" placeholder="如 flickreels-vta-mobile"></label>
-            <label>设备形态<select id="t-kind"><option value="ctv">电视 CTV</option><option value="mobile">手机 Android</option></select></label>
+            <label>臂<select id="t-arm"><option value="vta">VTA 曝光</option><option value="cta">CTA 点击</option><option value="cta_gaid">CTA+GAID</option><option value="ctv">CTV 跨平台</option></select></label>
+            <label>外壳权重<input id="t-os" placeholder="如 roku:9,tizen:1（空=各国等概率）" spellcheck="false"></label>
           </div>
           <label>接口地址<input id="t-url" placeholder="https://impressions.example.com/xxxx"></label>
           <div class="row">
@@ -180,6 +185,10 @@
           </div>
           <h3>判定</h3>
           <label>正文必须包含<input id="t-sbody" placeholder="如 OK"></label>
+          <div class="row">
+            <label>必须绑定（逗号分隔）<input id="t-bound" placeholder="af_ip,af_ua,…（空=按臂默认）" spellcheck="false"></label>
+            <label>必须不存在（逗号分隔）<input id="t-forbid" placeholder="advertising_id,gps_adid,…（空=按臂默认）" spellcheck="false"></label>
+          </div>
           <div class="bind-editor">
             <div class="row between"><h3>JSON 字段</h3><button class="mini" data-add="json">+ 行</button></div>
             <div id="t-json"></div>
@@ -267,7 +276,7 @@
           <span class="hint" id="dt-scope"></span>
         </div>
         <table class="tbl" id="dt-log-tbl">
-          <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>当地</th><th>IP</th><th>HTTP</th><th>延迟</th><th>返回</th></tr></thead>
+          <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="row"><button id="dt-more">更多</button></div>

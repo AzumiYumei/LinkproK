@@ -31,12 +31,14 @@ check('所有国家包可生成且字段自洽', () => {
       assert.ok(p.regions.includes(r.region), `${cc} 州 ${r.region}`);
       assert.ok(_.isIanaTz(r.tz), `${cc} 时区非法 ${r.tz}`);
       assert.ok(_.isIPv4(r.ip), `${cc} IP 非法 ${r.ip}`);
-      assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku\/DVP-/.test(r.ua), `${cc} UA 形态异常 ${r.ua}`);
+      assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku[A-Za-z0-9]*\/DVP-/.test(r.ua), `${cc} UA 形态异常 ${r.ua}`);
       assert.ok(p.hours.length === 24);
       // 型号必须在该国在售清单里，且系统外壳与型号配对
       const pair = p.model[r.brand] && p.model[r.brand].find(([m]) => m === r.model);
       assert.ok(pair, `${cc} 型号不在售 ${r.brand} ${r.model}`);
       assert.strictEqual(pair[1], r.os, `${cc} 外壳与机型不配 ${r.model}→${r.os}`);
+      if (pair[2]) assert.strictEqual(pair[2], r.category, `${cc} 类别与机型不配 ${r.model}→${r.category}`);
+      assert.ok(['tv', 'set_top_box', 'mobile_phone'].includes(r.category), `${cc} 类别非法 ${r.category}`);
     }
   }
 });
@@ -50,6 +52,16 @@ check('合成 IP 落在本国 ISP 段内', () => {
       assert.ok(p.isp.some(([pre]) => r.ip.startsWith(pre + '.')), `${cc} 段外 IP ${r.ip}`);
     }
   }
+});
+
+/* 2b. `prefixes` 暴露段表，`ipSource` 可覆盖 */
+check('prefixes 暴露段表且 ipSource 可覆盖', () => {
+  const us = api.prefixes('US');
+  assert.ok(Array.isArray(us) && us.length > 0, 'US 段表应为非空数组');
+  assert.ok(us.every(([pre, name]) => /^\d+\.\d+$/.test(pre) && name), '段表项应为 [a.b, 运营商]');
+  assert.deepStrictEqual(api.prefixes('ZZ'), [], '未知国家应为空数组');
+  assert.strictEqual(api.generate({ country: 'US' }).ip_source, 'synthetic');
+  assert.strictEqual(api.generate({ country: 'US', ip: '73.1.2.3', ipSource: 'pool' }).ip_source, 'pool');
 });
 
 /* 3. 邮编按样式生成 */
@@ -72,6 +84,10 @@ check('手机形态使用 mobile UA 与运营商', () => {
   assert.ok(/^\d{3,4}x\d{3,4}$/.test(r.screen));
   assert.notStrictEqual(api.generate({ country: 'US', kind: 'mobile' }).gaid, r.gaid);
   assert.strictEqual(api.generate({ country: 'US' }).kind, 'ctv');
+  // 手机恒为 mobile_phone；电视即便指定 os 也不带手机类别
+  assert.strictEqual(r.category, 'mobile_phone');
+  assert.notStrictEqual(api.generate({ country: 'US', os: 'fireos' }).category, 'mobile_phone');
+  assert.strictEqual(api.generate({ country: 'US', category: 'tv' }).category, 'tv');
 });
 
 /* 4b. 城市与州/省同源 */
@@ -100,7 +116,7 @@ check('电视 UA 与 os_version 一致', () => {
       if (r.os === 'tizen') assert.ok(r.ua.includes(`Tizen ${v}`), `tizen：${v} vs ${r.ua}`);
       else if (r.os === 'androidtv' || r.os === 'fireos') assert.ok(r.ua.includes(`Android ${v}`), `${r.os}：${v} vs ${r.ua}`);
       else if (r.os === 'webos') assert.ok(r.ua.includes('Web0S'), r.ua);
-      else if (r.os === 'roku') assert.ok(r.ua.startsWith('Roku/DVP-') && r.ua.includes(`DVP-${v}`), `roku：${v} vs ${r.ua}`);
+      else if (r.os === 'roku') assert.ok(/^Roku[A-Za-z0-9]*\/DVP-/.test(r.ua) && r.ua.includes(`DVP-${v}`), `roku：${v} vs ${r.ua}`);
       // UA 里可见硬件串的外壳：型号必须在 UA 里出现；roku 的 UA 是 DVP 形态、
       // androidtv 可能用平台词代替营销名，两者单独校验
       if (r.os === 'fireos') assert.ok(r.ua.includes(r.model), `${r.model} 不在 UA: ${r.ua}`);

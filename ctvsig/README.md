@@ -9,7 +9,7 @@ npm install          # 首次：链接同级 geoidentity SDK
 start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 ```
 
-只监听回环地址。首次启动自带四条 FlickReels 模板（VTA、CTV、CTV-Facebook、CTV-YouTube）。
+只监听回环地址。首次启动自带六条 FlickReels 模板（VTA、CTA、CTA-GAID 与三条 CTV 渠道臂）。
 
 ## 交互模型
 
@@ -45,19 +45,31 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 
 ## FlickReels 模板
 
-`flickreels-vta`、`flickreels-ctv`、`flickreels-ctv-fb`、`flickreels-ctv-yt` 四条内置，同打 `9hSQ` 曝光口，只有渠道、形态与跨平台标识不同：
+六条内置，同打 `9hSQ` 曝光口，按「臂」区分渠道与设备形态：
 
-- **VTA**（TikTok）：无设备 ID、普通曝光（不带 `af_xplatform`）、mobile UA，12 个键
-- **CTV**（TikTok）：`af_xplatform=true` + `af_source_platform`/`af_source_device_category`、电视 UA、不带 `af_model`/`af_os_version`，13 个键
-- **CTV-Facebook**：同 CTV 形态，但 `pid`/`c`/`deep_link_value` 走 Facebook 链路（`linkpro-fb` · 2267338），多 `af_xplatform_vt_lookback=72h`，无 `clickid`
-- **CTV-YouTube**：同 CTV-Facebook 形态，走 YouTube 链路（`linkpro-yt` · 2268959），同样多 `af_xplatform_vt_lookback=72h`，无 `clickid`
+| 模板 | 臂 | 形态 |
+|---|---|---|
+| `flickreels-vta` | `vta` | mobile UA、普通曝光（不带 `af_xplatform`）、无设备 ID |
+| `flickreels-cta` | `cta` | mobile UA、点击（`clickid`），不带 `advertising_id` |
+| `flickreels-cta-gaid` | `cta_gaid` | 同 `cta`，另带 `advertising_id={{gaid}}` |
+| `flickreels-ctv` | `ctv` | 电视 UA、`af_xplatform=true` + 72h 回看、`af_source_platform`/`af_source_device_category` |
+| `flickreels-ctv-fb` | `ctv` | 同 CTV，但 `pid`/`c`/`deep_link_value` 走 Facebook 链路（`linkpro-fb` · 2267338） |
+| `flickreels-ctv-yt` | `ctv` | 同 CTV-Facebook 形态，走 YouTube 链路（`linkpro-yt` · 2268959） |
 
-四条都是 200 + 正文精确 `OK` 判定；`af_sub1` 每条新生成。B002 的 CTV 同样是概率匹配，无真实电视展示证据时按合成 CTV 处理。
+**臂决定 `kind`**（三个 mobile 臂 → `mobile`，`ctv` → `ctv`）与默认判据，不再手填：
+mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertising_id`/`gps_adid`/`af_uid`；
+`cta_gaid` 把 `advertising_id` 移进「必须绑定」；`ctv` 只要求 `af_ip`/`af_ua`，并禁止 `af_model`/`af_os_version`。
+面板的「必须绑定 / 必须不存在」留空即按臂默认，填了则整表替换。
+
+判据是写死值比对而不只是「字段在不在」：`af_ip` 必须等于本条的声明 IP（头后面追加 `X-Forwarded-For` 会被同值覆写），`af_ua` 必须等于本条 UA，`af_source_platform`/`af_source_device_category` 也必须等于本条平台/类别。发出去的不一致就直接判失败，并在 `problems` 里点名字段和两侧值。
+
+全部都是 200 + 正文精确 `OK` 判定（模板还带 `rejectCacheError`，正文出现 CloudFront Error 即判失败）。`af_sub1` 每条新生成；`clickid` 每条都带。
 
 注意事项：
 
 - 正文出现 CloudFront Error 时即使 200 也算没发出去，看正文而非只看状态码。
 - 每条信号的 `af_sub1`、`clickid` 唯一，别复用已消费的。
+- 旧模板缺 `arm` 时按 `kind` 回填（`mobile→vta`、`ctv→ctv`）并在备注里提示；存一次就补齐了。
 
 ## 字段
 
@@ -75,11 +87,13 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 ## 自测
 
 ```
-node test/selftest.js   # 33 项：SDK、电视 UA 识别、时区、调度、曲线、账本上限、续跑控制
-node test/e2e.js        # 60 项：离线起假端点与临时 API 的完整 HTTP 面
+node test/selftest.js   # 49 项：SDK、电视 UA 识别、时区、调度、曲线、账本上限、续跑控制、领取池
+node test/e2e.js        # 71 项：离线起假端点与临时 API 的完整 HTTP 面
 ```
 
 `e2e` 离线驱动完整 HTTP 面：保存曲线 → 存模板 → 探针 → 同时开两条任务并断言并存 → 铺开任务不抢跑 → 任务详情统计与明细隔离 → 记录模式 → 内置策略目录（SignalHub 预设）与快照 → 噪声任务 → 落盘上限 → 停止→继续（不重发）→ 重来（按原参数新任务）→ 清空/删除任务。全程不发真实业务信号。
+
+`node test/capacity.js [条数]` 是流式容量探针（默认 50 万条，逐行写盘、分段读回，不拼大字符串），报每条字节数、IP 重复率、地区分布与载入/回查耗时。加 `CTVSIG_CAP_POOL=1` 时每条先走领取池取址（`ipSource` 记 `pool`，取不到才落回 SDK 直造），`ip dup` 因此反映真实池化效果。
 
 ## 数据文件
 
@@ -89,9 +103,11 @@ node test/e2e.js        # 60 项：离线起假端点与临时 API 的完整 HTT
 | `data/curves.json` | 保存的发射曲线（节点 + 时区） |
 | `data/runs.json` | 任务记录（最近 500 条） |
 | `data/ledger.jsonl` | 信号明细账本（按任务过滤读取） |
+| `data/claim-ips.json` | 领取池账：每国已用 IP 与冷却时间（启动时清理过期条目） |
 
 ## 说明
 
+- **领取池（住宅 IP 账）**：每条信号先从目标国的住宅 `/16` 前缀里随机取址，撞上冷却期内已用尽的地址就换一个（一次领取共试 8 次，前缀每次随机重抽，可能连撞同一个），仍取不到才落回 SDK 直造（`ipSource` 记 `synthetic-dup`）。账在 `data/claim-ips.json`，每址记最近领取时刻与累计次数；冷却 `CTVSIG_CLAIM_COOLDOWN_H`（默认 96 小时）、单址额度 `CTVSIG_CLAIM_MAX_USES`（默认 1 次/窗口）、每天最多发放 `CTVSIG_CLAIM_PER_DAY`（默认 20 万，约 9 MB/天、随冷却封顶约 36 MB）。冷却期满且额度已尽的条目在下次启动时被 `prune()` 清掉；领取途中的写入按 200ms 合并，发送路径不等落盘。额度用尽不会让任务失败，只是后面改放重复地址；造身份抛错时地址会立刻还回池，不计入当天额度。
 - **身份即时生成、不落盘**：每发一条才造一份，用完即弃；内存只留每任务最近 2000 行（全局 2 万行）给面板看。审计靠 `data/ledger.jsonl` 里的 `ip`/`geo`/`label`。
 - 账本保留最近 20 万行（可调），超过 1.25 倍才从尾部截断一次（拷贝尾部 + 原子替换，不做全量读回）；trim 后任务磁盘视图缓存失效、按需重扫。已结束任务的明细从磁盘一次性流式扫描该任务的行、缓存 2 万行，统计计数始终覆盖全部落盘行。运行中任务的明细来自本会话环形缓冲，被修剪时详情页会提示，统计计数不受影响。
 - 曲线节点是 `[时点, 权重, 弧度]`：弧度是纵向贝塞尔控制（0.5 = 平 S 曲线），控制该节点出段的上升/下降陡缓。相邻节点间为等横距三次贝塞尔，保证曲线对小时轴单值。旧版 24 段密度曲线（横轴＝窗口进度）首次加载时自动迁移为 24 个节点 + 收尾节点。
@@ -99,3 +115,4 @@ node test/e2e.js        # 60 项：离线起假端点与临时 API 的完整 HTT
 - 作息曲线（「按当地作息」）的数据源：`geoidentity-sdk` 各国包的 `hours`（24 项观看权重），时区用各包的 `cities[].tz`；`localHourOf` 用 `Intl` 按真实时区（含夏令时）换算，未知时区回退 `TZ_OFFSET_MIN` 固定偏移，再退 UTC。身份卡上声明的 `offset`/`gmt` 是 SDK 表里的固定偏移（标准时），夏令时期间按它推算的当地时会比 `localHour` 差一小时；面板与账本的小时统计一律以 `localHour` 为准，此差异属已知口径。
 - 内置策略曲线的数据源：SignalHub 的 `examples/us-send-strategies.json`（美国电视/视频、移动端、通用、展示时段等调研结论），由 [`scripts/gen-hub-presets.js`](scripts/gen-hub-presets.js) 生成到 [`lib/hub-presets.js`](lib/hub-presets.js)，附带中文名、说明与来源。曲线按**当地时钟**入计划，任务创建时快照冻结。
 - 时区锚定优先级：任务锁定单一地区时用该地区的主时区；否则用曲线自带时区（自定义曲线/内置策略都可带）；再退 UTC。
+- **已知未验项**：① `af_ip` 只是一条自洽的声明——是否被归因平台按真机口径（`match_type` 之类）采信，只有设备侧可见，本地测不到；② 住宅前缀表是按公开资料手工整理的一次性产物（`geoidentity-sdk/src/prefixes.json`，由 `scripts/gen-prefixes.js` 生成），运行时不再联网核对；③ 同国前缀互斥已本地核对，但各国真实 ISP 段会随时间漂移，队列长期跑要定期重生成。

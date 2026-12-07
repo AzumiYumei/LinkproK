@@ -41,6 +41,7 @@ const ALIAS = {
   af_ua: 'ua', af_ip: 'ip', af_lang: 'lang', af_model: 'model', af_os: 'os',
   af_os_version: 'os_version', af_device_id: 'device_id', af_gps_adid: 'gaid',
   app_id: 'app_id', sdk: 'sdk_version', af_sub1: 'sub1', af_clickid: 'clickid', click_id: 'clickid',
+  af_source_platform: 'platform', af_source_device_category: 'category',
 };
 const SHORT_FIELDS = /^(kind|_seed)$/;
 
@@ -64,7 +65,7 @@ function makeIdentity(opts = {}) {
 
   // IP：真实出口优先；否则在该 ISP 段里合成
   const ip = opts.ip || opts.proxy || _.addressIn(ispPrefix, r);
-  const ipSource = _.isIPv4(opts.ip || opts.proxy) ? 'real' : 'synthetic';
+  const ipSource = opts.ipSource || (_.isIPv4(opts.ip || opts.proxy) ? 'real' : 'synthetic');
 
   let isMobile = (opts.kind || 'ctv') === 'mobile';
   if (opts.kind && opts.kind !== 'mobile' && opts.kind !== 'ctv') throw new Error(`kind 只能是 ctv/mobile，收到 ${opts.kind}`);
@@ -73,6 +74,7 @@ function makeIdentity(opts = {}) {
   let osVersion;
   let uaString;
   let brand;
+  let category;
   if (isMobile) {
     const [mBrand, mModel] = _.pick(r, p.handsets);
     model = mModel;
@@ -88,12 +90,13 @@ function makeIdentity(opts = {}) {
     // 指定外壳时按「机型」匹配（不是品牌——同一品牌在不同市场可能只有部分外壳的机型）
     const withShell = opts.os ? pickModelWithShell(r, p, opts.os) : null;
     if (opts.os && !withShell) throw new Error(`${cc} 没有 ${opts.os} 外壳的机型`);
-    const [shellBrand, tvModel, shellName] = withShell || (() => {
+    const [shellBrand, tvModel, shellName, shellCat] = withShell || (() => {
       const b = _.pick(r, Object.keys(p.model));
-      const [m, s] = _.pick(r, p.model[b]);
-      return [b, m, s];
+      const [m, s, cat] = _.pick(r, p.model[b]);
+      return [b, m, s, cat];
     })();
     brand = shellBrand;
+    category = shellCat || 'tv';
     osPrefix = shellName;
     // 外壳构造器一次给出 UA 与系统版本，首部字段与 UA 必然一致
     const shell = ua.TV_SHELLS[shellName](r, lang, tvModel);
@@ -102,6 +105,8 @@ function makeIdentity(opts = {}) {
     // 硬件串：UA 里展示的可能与营销名不同（如 Roku 的 4800X）
     model = shell.hardware || tvModel;
   }
+  // mobile 恒 mobile_phone（忽略机型位与 opts.category）；电视取 opts.category > 机型位 > tv
+  category = isMobile ? 'mobile_phone' : opts.category || category || 'tv';
 
   const offset = _.TZ_OFFSET_MIN[tz];
   const deviceId = _.uuid(r);
@@ -135,6 +140,7 @@ function makeIdentity(opts = {}) {
     platform_header: isMobile ? 'android' : TV_PLATFORM[osPrefix],
     brand,
     model,
+    category,
     os: osPrefix,
     os_version: String(osVersion),
     screen: `${w}x${h}`,
@@ -175,12 +181,12 @@ function makeIdentity(opts = {}) {
   return rec;
 }
 
-/** 在品牌 × 机型清单里找第一个匹配外壳的机型，返回 [品牌, 机型, 外壳]。
+/** 在品牌 × 机型清单里找第一个匹配外壳的机型，返回 [品牌, 机型, 外壳, 类别]。
  * 按机型过滤（而非品牌）：同品牌多外壳时不会串壳，指定外壳时只命中真正该外壳的机型。 */
 function pickModelWithShell(r, p, shell) {
   const hits = [];
   for (const [b, rows] of Object.entries(p.model)) {
-    for (const [m, s] of rows) if (s === shell) hits.push([b, m, s]);
+    for (const [m, s, cat] of rows) if (s === shell) hits.push([b, m, s, cat]);
   }
   return hits.length ? _.pick(r, hits) : null;
 }

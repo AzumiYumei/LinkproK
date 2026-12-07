@@ -10,25 +10,27 @@
 const net = require('./net');
 const template = require('./template');
 
-async function sendSignal({ tpl, identity, timeout = 25000 }) {
+async function sendSignal({ tpl, identity, markers, timeout = 25000 }) {
   const started = Date.now();
-  // one-shot handles: a stored identity may be reused, a signal may not be
+  // one-shot handles: a stored identity may be reused, a signal may not. A
+  // retry passes the slot's `markers` so the same event is re-announced.
   const fresh = {
     ...identity,
-    sub1: `LNK-${require('crypto').randomBytes(6).toString('hex')}`,
-    clickid: require('crypto').randomUUID(),
+    sub1: (markers && markers.sub1) || `LNK-${require('crypto').randomBytes(6).toString('hex')}`,
+    clickid: (markers && markers.clickid) || require('crypto').randomUUID(),
   };
   const req = template.build(tpl, fresh);
-
   const headers = { ...req.headers };
   // the chain head must be this signal's own IP: if a stale literal is left in
   // the template, the platform reads the wrong device. So the template's slot
-  // is a placeholder position, not a source of truth.
+  // is a placeholder position, not a source of truth. The build context must
+  // see the rewritten header, so headers is handed over by reference.
   const xffKey = Object.keys(headers).find((k) => k.toLowerCase() === 'x-forwarded-for');
   if (identity.ip) {
     if (xffKey) headers[xffKey] = identity.ip;
     else headers['X-Forwarded-For'] = identity.ip;
   }
+  if (req.ctx) req.ctx.headers = headers;
 
   let res;
   try {
@@ -41,7 +43,7 @@ async function sendSignal({ tpl, identity, timeout = 25000 }) {
       follow: false,
     });
   } catch (err) {
-    const verdict = template.judge(tpl, { status: 0, body: '', error: err.message });
+    const verdict = template.judge(tpl, { status: 0, body: '', error: err.message }, req.ctx);
     return {
       ok: false,
       status: 'error',
@@ -49,11 +51,12 @@ async function sendSignal({ tpl, identity, timeout = 25000 }) {
       ms: Date.now() - started,
       body: '',
       problems: verdict.problems,
+      cacheState: verdict.cacheState,
       request: { method: req.method, url: req.url, headers },
     };
   }
 
-  const verdict = template.judge(tpl, res);
+  const verdict = template.judge(tpl, res, req.ctx);
   return {
     ok: verdict.ok,
     status: verdict.ok ? 'sent' : 'failed',
@@ -61,6 +64,7 @@ async function sendSignal({ tpl, identity, timeout = 25000 }) {
     ms: Date.now() - started,
     body: res.body,
     problems: verdict.problems,
+    cacheState: verdict.cacheState,
     request: { method: req.method, url: req.url, headers },
     upstreamHeaders: res.headers,
   };

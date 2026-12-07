@@ -99,7 +99,7 @@ $$('#tabs button').forEach((b) => b.addEventListener('click', () => {
 
 async function boot() {
   meta = await api('/api/meta');
-  fillGeos($('#run-geo'), true);
+  fillGeos();
   drawer.renderFields('');
   fillTzOptions();
   await loadTemplates();
@@ -110,10 +110,35 @@ async function boot() {
   $('#live').classList.add('on');
 }
 
-function fillGeos(sel, withAll) {
-  sel.innerHTML = '';
-  if (withAll) sel.append(Object.assign(el('option', '', '全部地区'), { value: 'all' }));
-  for (const g of meta.geos) sel.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+/** Fill the country datalist behind the geo field. */
+function fillGeos() {
+  const dl = $('#geo-codes');
+  dl.innerHTML = '';
+  dl.append(Object.assign(el('option', '', '全部地区按密度'), { value: 'all' }));
+  for (const g of meta.geos) dl.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+}
+
+/** `US:3,DE:1` → normalized list, weight included. Junk entries are dropped. */
+function readGeos() {
+  const out = [];
+  const seen = new Set();
+  for (const part of $('#run-geos').value.split(',')) {
+    const [rawCc, rawW] = part.split(':');
+    const cc = (rawCc || '').trim().toUpperCase();
+    if (!cc || seen.has(cc)) continue;
+    seen.add(cc);
+    const w = Number(rawW);
+    out.push({ cc, weight: rawW !== undefined && Number.isFinite(w) && w > 0 ? w : 1 });
+  }
+  return out;
+}
+
+/** Display form of a task's frozen geo pair; equal weights drop the `:1`. */
+function geoLabel(def) {
+  const list = def && def.geoList;
+  if (!Array.isArray(list) || !list.length) return '—';
+  const ws = Array.isArray(def.geoWeights) ? def.geoWeights : [];
+  return list.map((cc, i) => (Number(ws[i]) > 0 && Number(ws[i]) !== 1 ? `${cc}:${ws[i]}` : cc)).join(',');
 }
 
 const TZ_CHOICES = ['UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
@@ -158,7 +183,7 @@ async function loadFill() {
     return;
   }
   const seq = ++fillSeq;
-  const cc = $('#run-geo').value;
+  const cc = readGeos()[0]?.cc || null;
   box.innerHTML = '<p class="hint">预览中…</p>';
   let data;
   try {
@@ -187,7 +212,7 @@ async function loadFill() {
   const legend = el('p', 'hint');
   legend.innerHTML = '<span class="tag fixed">固定</span> 原样发出 · <span class="tag sub">替换</span> 每次发射按身份填充';
   bodyBox.append(legend);
-  if ($('#run-geo').value === 'all') legend.append(el('span', 'meta', ' · 地区选“全部”时每条国别随机，此处只是一例'));
+  if (!cc) legend.append(el('span', 'meta', ' · 地区留空或为 all 时按密度随机，此处只是一例'));
 
   const row = (label, cell, kind) => {
     const r = el('div', `fill-row ${kind}`);
@@ -233,7 +258,8 @@ $('#tpl-list').addEventListener('change', (e) => {
 function openTemplate(t) {
   currentTpl = t.id;
   $('#t-name').value = t.name;
-  $('#t-kind').value = t.kind || 'ctv';
+  $('#t-arm').value = t.arm || (t.kind === 'mobile' ? 'vta' : 'ctv');
+  $('#t-os').value = osText(t.os);
   $('#t-url').value = t.url;
   $('#t-method').value = t.method;
   $('#t-status').value = t.successStatus;
@@ -241,12 +267,43 @@ function openTemplate(t) {
   $('#t-bodytype').value = t.bodyType;
   $('#t-body').value = t.body;
   $('#t-notes').value = t.notes;
+  const ex = t.expect || {};
+  $('#t-bound').value = Array.isArray(ex.bound) ? ex.bound.join(',') : '';
+  $('#t-forbid').value = Array.isArray(ex.forbid) ? ex.forbid.join(',') : '';
   $('#t-json-all').checked = t.successJsonMode === 'all';
   tplRows.clear();
   t.query.forEach((p) => tplRows.add('query', ...p));
   t.headers.forEach((p) => tplRows.add('headers', ...p));
   Object.entries(t.successJson).forEach(([k, v]) => tplRows.add('json', k, v));
   $('#tpl-msg').textContent = '';
+}
+
+const readList = (text) => String(text || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+/** Empty list fields mean "use the arm default", so they are omitted. */
+function expectPayload() {
+  const out = {};
+  const bound = readList($('#t-bound').value);
+  const forbid = readList($('#t-forbid').value);
+  if (bound.length) out.bound = bound;
+  if (forbid.length) out.forbid = forbid;
+  return Object.keys(out).length ? out : null;
+}
+
+/** `os` is a shell → weight map; the field is `roku:9,tizen:1` text. */
+function osText(os) {
+  return Object.entries(os || {}).map(([shell, w]) => `${shell}:${w}`).join(',');
+}
+
+function readOs(text) {
+  const out = {};
+  for (const part of String(text || '').split(',')) {
+    const [shell, w] = part.split(':');
+    const name = String(shell || '').trim().toLowerCase();
+    if (!name) continue;
+    out[name] = Number(w) > 0 ? Number(w) : 1;
+  }
+  return out;
 }
 
 const tplRows = {
@@ -298,13 +355,15 @@ $('#tpl-save').addEventListener('click', async () => {
     name: $('#t-name').value,
     url: $('#t-url').value,
     method: $('#t-method').value,
-    kind: $('#t-kind').value,
+    arm: $('#t-arm').value,
+    os: readOs($('#t-os').value),
     successStatus: $('#t-status').value,
     successBody: $('#t-sbody').value,
     bodyType: $('#t-bodytype').value,
     body: $('#t-body').value,
     notes: $('#t-notes').value,
     successJsonMode: $('#t-json-all').checked ? 'all' : 'any',
+    expect: expectPayload() || undefined,
     query: tplRows.map.query.map((r) => [r.k.value, r.v.value]),
     headers: tplRows.map.headers.map((r) => [r.k.value, r.v.value]),
     successJson: Object.fromEntries(tplRows.map.json.filter((r) => r.k.value).map((r) => [r.k.value, r.v.value])),
@@ -791,9 +850,9 @@ async function refreshCurvePreview() {
   }
   const noiseNote = noisePct > 0 ? `；噪声 ±${noisePct}%` : '';
   const seq = ++previewSeq;
-  const geo = $('#run-geo').value;
+  const geos = readGeos().map((g) => `${g.cc}:${g.weight}`).join(',') || 'all';
   const count = Math.min(Number($('#run-count').value) || 240, 20000);
-  const q = new URLSearchParams({ geo, count: String(count), days: String(days), noise: String(Math.min(1, noisePct / 100)) });
+  const q = new URLSearchParams({ geos, count: String(count), days: String(days), noise: String(Math.min(1, noisePct / 100)) });
   if (sel !== 'local' && presets.some((p) => p.id === sel)) q.set('preset', sel);
   else if (sel !== 'local') q.set('curve', sel);
   try {
@@ -933,7 +992,7 @@ function updateLiveCard(card, entry) {
   const s = run.stats || {};
   const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
   const days = run.def?.days ?? 0;
-  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${run.def?.geoMode || '—'} · ${days > 0 ? `铺开 ${run.days || days} 天` : '尽快发'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
+  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${geoLabel(run.def)} · ${days > 0 ? `铺开 ${run.days || days} 天` : '尽快发'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
   const left = Math.max(0, (s.total || 0) - (s.done || 0) - (s.skipped || 0));
   ui.cells[0].b.textContent = s.sent ?? 0;
   ui.cells[1].b.textContent = s.failed ?? 0;
@@ -1029,7 +1088,7 @@ async function loadRuns() {
       el('td', '', fmtTime(r.startedAt)),
       el('td', '', name),
       el('td', '', r.templateName || r.templateId),
-      el('td', '', (r.def && r.def.geoMode) || '—'),
+      el('td', '', geoLabel(r.def)),
       el('td', '', `${(r.stats.done + r.stats.skipped)}/${r.stats.total}`),
       el('td', '', ``),
       el('td', '', STATE_TEXT[r.state] || r.state),
@@ -1074,7 +1133,8 @@ $('#run-start').addEventListener('click', async () => {
     const body = {
       name: $('#run-name').value,
       templateId: $('#run-template').value,
-      geoMode: $('#run-geo').value,
+      geoList: readGeos().map((g) => g.cc),
+      geoWeights: readGeos().map((g) => g.weight),
       count: Number($('#run-count').value),
       concurrency: Number($('#run-conc').value),
       retries: Number($('#run-retry').value),
@@ -1095,7 +1155,7 @@ $('#run-start').addEventListener('click', async () => {
 });
 
 $('#run-template').addEventListener('change', loadFill);
-$('#run-geo').addEventListener('change', () => {
+$('#run-geos').addEventListener('change', () => {
   loadFill();
   refreshCurvePreview();
 });
@@ -1262,7 +1322,7 @@ async function refreshDetail(reset, more = false) {
   $('#dt-meta').textContent = [
     `任务 ${run.id}`,
     `模板 ${run.templateName || run.templateId}`,
-    `地区 ${run.def?.geoMode || '—'}`,
+    `地区 ${geoLabel(run.def)}`,
     `曲线 ${curveName}`,
     noisePct > 0 ? `噪声 ±${noisePct}%` : '',
     days > 0 ? `铺开 ${run.days || days} 天（${run.tz || 'UTC'}）` : '尽快发',
@@ -1289,8 +1349,10 @@ async function refreshDetail(reset, more = false) {
       el('td', r.status === 'sent' ? 's-ok' : r.status === 'failed' ? 's-fail' : 's-err', STATUS_TEXT[r.status] || r.status),
       el('td', '', r.geo || '—'),
       el('td', '', r.localHour != null ? `${String(r.localHour).padStart(2, '0')}:00` : '—'),
+      el('td', '', r.platform || '—'),
       el('td', '', r.ip || '—'),
       el('td', '', String(r.httpStatus ?? '—')),
+      el('td', r.cacheState === 'error' ? 's-fail' : '', r.cacheState || '—'),
       el('td', '', r.ms != null ? `${r.ms}ms` : '—'),
       el('td', '', (r.body || '').slice(0, 40)),
     );
@@ -1301,6 +1363,8 @@ async function refreshDetail(reset, more = false) {
         `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? `（${r.note || '未落盘'}）` : ''}`,
         `身份 ${r.identity}  地区 ${r.geo}  IP ${r.ip} (${r.ipSource})`,
         `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms${r.localHour != null ? `  当地 ${String(r.localHour).padStart(2, '0')}:00（${r.tz || '?'}）` : ''}`,
+        r.platform || r.cacheState ? `平台 ${r.platform || '—'}  缓存 ${r.cacheState || '—'}` : '',
+        r.upstreamHeaders ? `上游头 ${Object.entries(r.upstreamHeaders).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : '',
         r.problems.length ? `问题 ${r.problems.join('; ')}` : '',
         r.request ? `\n${r.request.method} ${r.request.url}\n${Object.entries(r.request.headers).map(([k, v]) => `${k}: ${v}`).join('\n')}` : '',
         `\n返回:\n${r.body}`,

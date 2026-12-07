@@ -197,33 +197,95 @@ function primaryZone(cc) {
 }
 
 /**
- * Planner groups for a country list. `null` means "no pinned country": the SDK
- * picks by density, so the group is expanded over all countries by their own
- * density weight.
+ * Planner groups for a country list. `weights` is parallel to `countries`
+ * (equal split when omitted or all zero). `null` means "no pinned country": the
+ * SDK picks by density, so the group is expanded over all countries by their own
+ * density weight, scaled by that slot's share.
  */
-function buildGroups(countries) {
+function buildGroups(countries, weights) {
   const list = countries && countries.length ? countries : [null];
-  const share = 1 / list.length;
+  let ws = Array.isArray(weights) && weights.length === list.length
+    ? weights.map((w) => Math.max(0, Number(w) || 0))
+    : null;
+  if (!ws || !ws.some((w) => w > 0)) ws = list.map(() => 1);
+  const total = ws.reduce((a, b) => a + b, 0);
   const groups = [];
-  for (const cc of list) {
+  for (let i = 0; i < list.length; i++) {
+    const cc = list[i];
+    const share = ws[i] / total;
     if (cc) {
       groups.push(countryGroup(cc, share));
       continue;
     }
     const all = sdk.geo.ccList();
     const dens = all.map((c) => [c, sdk.geo.MARKETS[c].density || 1]);
-    const total = dens.reduce((a, [, w]) => a + w, 0);
-    for (const [c, w] of dens) groups.push(countryGroup(c, share * (w / total)));
+    const densTotal = dens.reduce((a, [, w]) => a + w, 0);
+    for (const [c, w] of dens) groups.push(countryGroup(c, share * (w / densTotal)));
   }
   return groups;
 }
 
+/** Shell names actually offered by a country pack (model rows, not platforms:
+ * fireos and androidtv both mean `android` to AF and must stay distinct). */
+function shellsOf(cc) {
+  const pack = cc ? sdk.geo.pack(cc) : null;
+  if (!pack || !pack.model) return [];
+  const set = new Set();
+  for (const rows of Object.values(pack.model)) for (const [, shell] of rows) set.add(shell);
+  return [...set];
+}
+
 /**
- * Anchor zone for civil-day bounds: the pinned country's primary zone; else
- * the curve's own zone when it has one; else UTC.
+ * Pick one shell for a ctv slot: a weighted draw inside the intersection of the
+ * country's shells and the template's `os` weights. An empty intersection is
+ * `null` for a real run (the caller names the country) and, with `withFallback`
+ * (probe), a plain equal draw over what the country has, flagged `fallback`.
+ * A template without `os` weights means an equal draw over the country's own
+ * shells, so the intersection is never empty.
  */
-function anchorTzFor(countries, cv) {
-  const cc = countries && countries.length === 1 ? countries[0] : null;
+function pickShell(tpl, cc, withFallback = false, random = Math.random) {
+  const avail = shellsOf(cc);
+  if (!avail.length) return null;
+  const pref = tpl && tpl.os && typeof tpl.os === 'object' ? tpl.os : null;
+  const draw = (list) => {
+    let total = 0;
+    for (const [, w] of list) total += w;
+    let hit = random() * total;
+    for (const [shell, w] of list) {
+      hit -= w;
+      if (hit < 0) return shell;
+    }
+    return list[list.length - 1][0];
+  };
+  if (pref && Object.keys(pref).length) {
+    const pool = avail
+      .map((shell) => [shell, Math.max(0, Number(pref[shell]) || 0)])
+      .filter(([, w]) => w > 0);
+    if (pool.length) return { shell: draw(pool) };
+    if (!withFallback) return null;
+    return { shell: draw(avail.map((shell) => [shell, 1])), fallback: true };
+  }
+  return { shell: draw(avail.map((shell) => [shell, 1])) };
+}
+
+/**
+ * Anchor zone for civil-day bounds: a single country's primary zone; for a
+ * multi-country list the heaviest country's; else the curve's own zone when it
+ * has one; else UTC. Weight order only, no randomness, so it is stable.
+ */
+function anchorTzFor(countries, weights, cv) {
+  const list = countries && countries.length ? countries : [];
+  let cc = list[0] || null;
+  if (list.length > 1 && Array.isArray(weights) && weights.length === list.length) {
+    let best = -1;
+    for (let i = 0; i < list.length; i++) {
+      const w = Math.max(0, Number(weights[i]) || 0);
+      if (w > best && list[i]) {
+        best = w;
+        cc = list[i];
+      }
+    }
+  }
   const tz = primaryZone(cc);
   if (tz && isValidTz(tz)) return tz;
   if (cv && isValidTz(cv.tz)) return cv.tz;
@@ -306,7 +368,8 @@ function boundedJitter(at, strength, lower, end, rng) {
  * Build the slot plan for a task.
  *
  * Inputs:
- *   countries  ['US'] | [null] (all) — target list
+ *   countries  ['US'] | ['US','CA'] | [null] (all) — target list
+ *   weights    optional, parallel to `countries` (equal split when omitted)
  *   count      total signals
  *   days       civil days to spread over; <= 0 = burst at `baseMs`
  *   baseMs     creation instant (no slot is placed before it)
@@ -324,8 +387,11 @@ function boundedJitter(at, strength, lower, end, rng) {
  *   days    effective civil-day count
  *   perDay  [{start, end, count}]
  */
-function planTask({ countries, count, days, baseMs, curve: cv, noise = 0, random = Math.random } = {}) {
+function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 0, random = Math.random } = {}) {
   const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (Array.isArray(weights) && weights.length && countries && weights.length !== countries.length) {
+    throw new Error(`weights 长度 ${weights.length} 与 countries 长度 ${countries.length} 不符`);
+  }
   const at = new Float64Array(Math.max(0, n));
   const bins = Array(24).fill(0);
   const base = Number(baseMs) || Date.now();
@@ -337,7 +403,7 @@ function planTask({ countries, count, days, baseMs, curve: cv, noise = 0, random
   }
 
   const anchored = cv && (cv.mode === 'preset' || cv.mode === 'custom') && Array.isArray(cv.nodes) && cv.nodes.length >= 2;
-  const tzAnchor = anchorTzFor(countries, anchored ? cv : null);
+  const tzAnchor = anchorTzFor(countries, weights, anchored ? cv : null);
 
   // [start, end): civil days from the creation instant, extended so a late
   // creation still gets a workable span instead of a ten-minute sliver
@@ -352,7 +418,7 @@ function planTask({ countries, count, days, baseMs, curve: cv, noise = 0, random
 
   // zones with weights; anchored modes use the curve for every zone clock,
   // local mode uses each country pack's own viewing table
-  const groups = buildGroups(countries);
+  const groups = buildGroups(countries, weights);
   const zones = [];
   for (const g of groups) for (const z of g.zones) zones.push({ tz: z.tz, w: g.share * z.w, hours: anchored ? null : z.hours });
   const zoneW = zones.map((z) => z.w);
@@ -427,4 +493,5 @@ function planTask({ countries, count, days, baseMs, curve: cv, noise = 0, random
 module.exports = {
   planTask, localHourOf, isValidTz, civilMidnight, dayBounds, addCivilDays,
   anchorTzFor, boundedJitter, buildGroups, primaryZone, maxRemainder, HOUR_MS,
+  pickShell, shellsOf, sdk,
 };

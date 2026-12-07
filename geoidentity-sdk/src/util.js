@@ -56,10 +56,25 @@ function fromPattern(r, pattern) {
 
 /** 在真实 ISP 段内补两个八位组，得到住宅外观的 IPv4。 */
 function addressIn(prefix, r) {
-  const [a, b] = String(prefix).split('.').map(Number);
-  const c = 1 + Math.floor(r() * 254);
-  const d = 1 + Math.floor(r() * 254);
-  return `${a}.${b}.${c}.${d}`;
+  // `a.b` 等价于 `a.b/16`；`a.b.c.d/<len>` 认 8–32 位掩码，先把主机位清零再随机填满。
+  // /32 没有可填位，原样返回；越界掩码或非法字面量抛错，不静默降级。
+  const text = String(prefix);
+  const slash = text.lastIndexOf('/');
+  const addr = slash === -1 ? text : text.slice(0, slash);
+  const bits = slash === -1 ? 16 : Number(text.slice(slash + 1));
+  const octets = addr.split('.').map(Number);
+  if (octets.length < 2 || octets.length > 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    throw new Error(`非法前缀：${text}`);
+  }
+  if (!Number.isInteger(bits) || bits < 8 || bits > 32) {
+    throw new Error(`非法掩码：${text}`);
+  }
+  while (octets.length < 4) octets.push(0);
+  let value = octets.reduce((acc, n) => acc * 256 + n, 0);
+  const hostBits = 32 - bits;
+  const mask = hostBits ? Math.pow(2, hostBits) - 1 : 0;
+  value = hostBits ? ((value & ~mask) >>> 0) + Math.floor(r() * (mask + 1)) : value >>> 0;
+  return [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join('.');
 }
 
 /* ---------- 校验 ---------- */

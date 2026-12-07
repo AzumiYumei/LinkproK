@@ -48,6 +48,12 @@ geoId.generate({ country: 'FR', seed: 42 });
 // 绑定真实代理出口：IP 用真实出口，国家随之确定
 geoId.generate({ country: 'DE', ip: '88.12.34.56' });
 
+// 声明 IP 来源标记（默认按 ip 自动判 synthetic/real；外部池取址后可标 pool）
+geoId.generate({ country: 'US', ip: '73.1.2.3', ipSource: 'pool' });
+
+// 电视设备类别（`category`，喂 `af_source_device_category`）：默认取机型位，可覆盖
+geoId.generate({ country: 'US', category: 'tv' });
+
 // 批量
 geoId.generateMany(100, { country: 'BR' });
 
@@ -115,17 +121,19 @@ US GB CA AU DE FR ES IT NL BR MX AR IN ID PH VN TH TR PL JP KR SA AE EG ZA NG
 
 不在此列的国家可以用 `geoId.data.MARKETS` 自行扩展：往 `src/data.js` 里加一个国家包（语言、城市+时区+邮编样式+区号、机型清单、ISP 段、作息曲线、`CITY_REGION` 映射），所有生成逻辑自动生效。
 
+`ip` 落点由各包的 ISP 段决定；`geoId.prefixes(cc)` 返回该国的段表 `[前缀, 运营商]`，供外部地址池挑段。段表随包内置，运行时不联网核对（`scripts/gen-prefixes.js` 是一次性重生成工具）。
+
 ## 字段一览
 
 | 类别 | 键 |
 |---|---|
 | 网络 | `ip` `ip_source` `isp` `org` `mtu` `connect_type` `mac` |
 | 地域 | `geo` `lang` `tz` `offset` `gmt` `city` `region` `postal` `area_code` `lat` `lng` |
-| 设备 | `brand` `model` `platform` `os` `os_version` `screen` `dpr` `display` `device_id` `gaid` `idfv` `carrier` |
+| 设备 | `brand` `model` `platform` `os` `os_version` `category` `screen` `dpr` `display` `device_id` `gaid` `idfv` `carrier` |
 | 应用/标记 | `app_version` `sdk_version` `sub1` `clickid` `household_id` |
 | 元数据 | `id`（recipeId）`label` `created_at` |
 
-`ip_source`：`synthetic`（段内合成）/ `real`（传入的真实出口）。
+`ip_source`：`synthetic`（段内合成）/ `real`（传入的真实出口）；外部池取址时可传 `ipSource: 'pool'` 覆盖。`category` 是 AF 的 `af_source_device_category`：电视默认 `tv`，手机恒 `mobile_phone`（可覆盖电视值）。
 
 ## 自测
 
@@ -133,7 +141,7 @@ US GB CA AU DE FR ES IT NL BR MX AR IN ID PH VN TH TR PL JP KR SA AE EG ZA NG
 npm test        # 或 node test/test.js
 ```
 
-16 项断言，覆盖全部国家包的自洽性（语言/时区/城市/州/ISP/型号-外壳配对）、IP 段约束、邮编样式、UA 与版本字段一致性、电视/手机语义字段（平台映射、gaid/idfv、display/dpr）、种子复现、绑定解析与输入校验。
+17 项断言，覆盖全部国家包的自洽性（语言/时区/城市/州/ISP/型号-外壳配对）、IP 段约束、邮编样式、UA 与版本字段一致性、电视/手机语义字段（平台映射、`category`、gaid/idfv、display/dpr）、`ipSource` 覆盖与段表导出、种子复现、绑定解析与输入校验。
 
 ## 设计约定
 

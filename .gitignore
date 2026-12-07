@@ -3,9 +3,9 @@ node_modules/
 *.tmp
 *.log
 
-# ctvsig runtime state (the FlickReels starter set is tracked)
+# ctvsig runtime state (the tracked starter template set stays in templates.json)
 ctvsig/data/*
-!ctvsig/data/templates.flickreels.json
+!ctvsig/data/templates.json
 
 # old CLI runtime ledger / claim pool
 data/ledger.jsonl

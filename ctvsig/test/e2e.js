@@ -36,6 +36,7 @@ const api = (base, p, method = 'GET', body) =>
   cfg.CONFIG.templatesFile = path.join(tmp, 'templates.json');
   cfg.CONFIG.ledgerFile = path.join(tmp, 'ledger.jsonl');
   cfg.CONFIG.runsFile = path.join(tmp, 'runs.json');
+  cfg.CONFIG.claimIpsFile = path.join(tmp, 'claim-ips.json');
   cfg.CONFIG.port = 0;
 
   const app = require('../server');
@@ -46,6 +47,7 @@ const api = (base, p, method = 'GET', body) =>
   const ok = (name, cond, detail = '') => {
     step.push([cond ? 'PASS' : 'FAIL', name, cond ? '' : detail]);
   };
+  const EMPTY = { require: [], bound: [], forbid: [] };
 
   // 1 curve library: save + edit in place (node model with timezone)
   const curve = await api(base, '/api/curves', 'POST', {
@@ -62,13 +64,15 @@ const api = (base, p, method = 'GET', body) =>
   });
   ok('曲线同 id 覆盖', curveEdit.data.row?.id === cid && curvesList.data.rows.length === 1 && curveEdit.data.row.tz === null, JSON.stringify(curveEdit.data).slice(0, 160));
 
-  // 2 template with bindings
+  // 2 template with bindings (smoke templates opt out of the arm's default
+  // require/bound: they only carry cc/lang/ip and must stay runnable as-is)
   const tpl = await api(base, '/api/templates', 'POST', {
     name: 'e2e',
     url: `http://127.0.0.1:${fxPort}/ok`,
     query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}']],
     headers: [['User-Agent', '{{ua}}']],
     successJson: { status: 'OK' },
+    expect: EMPTY,
   });
   ok('保存模板', tpl.code === 200 && tpl.data.row?.id, JSON.stringify(tpl.data));
   const tid = tpl.data.row?.id;
@@ -76,6 +80,38 @@ const api = (base, p, method = 'GET', body) =>
   // 3 probe one (unaffected by task modes, always persisted)
   const probe = await api(base, `/api/templates/${tid}/probe`, 'POST', {});
   ok('实发一次成功', probe.data.ok === true && probe.data.body.includes('"status":"OK"'), JSON.stringify(probe.data).slice(0, 300));
+
+  // 3a. a roku-only template: probe keeps working on a country without Roku,
+  // but says so (osFallback) instead of quietly minting a device JP never sells
+  const rTpl = await api(base, '/api/templates', 'POST', {
+    name: 'e2e roku', url: `http://127.0.0.1:${fxPort}/ok`, os: { roku: 1 }, query: [['ip', '{{ip}}']], expect: EMPTY,
+  });
+  const rid = rTpl.data.row && rTpl.data.row.id;
+  ok('roku 模板存盘', rTpl.code === 200 && JSON.stringify(rTpl.data.row.os) === '{"roku":1}', JSON.stringify(rTpl.data).slice(0, 200));
+  const pUS = await api(base, `/api/templates/${rid}/probe`, 'POST', { geo: 'US' });
+  ok('有 Roku 的国家按 Roku 发', pUS.data.ok === true && pUS.data.identity.os === 'roku' && !pUS.data.osFallback, JSON.stringify({ os: pUS.data.identity && pUS.data.identity.os, fb: pUS.data.osFallback }));
+  // the probe draws from the claim pool exactly like a run slot (a synthetic
+  // af_ip no run ever sees would make probe results unrepresentative)
+  ok('probe 也走领取池', pUS.data.identity.ip_source === 'pool' && /^\d+\.\d+\.\d+\.\d+$/.test(pUS.data.identity.ip), JSON.stringify({ src: pUS.data.identity.ip_source, ip: pUS.data.identity.ip }));
+  await new Promise((r) => setTimeout(r, 400));
+  const claimFile = JSON.parse(fs.readFileSync(cfg.CONFIG.claimIpsFile, 'utf8'));
+  ok('领到的地址已记入池账', Boolean(claimFile.US && claimFile.US[pUS.data.identity.ip]), JSON.stringify(claimFile).slice(0, 200));
+  const pJP = await api(base, `/api/templates/${rid}/probe`, 'POST', { geo: 'JP' });
+  ok('无 Roku 的国家回落并标记', pJP.data.ok === true && pJP.data.osFallback === true && pJP.data.identity.os !== 'roku', JSON.stringify({ os: pJP.data.identity && pJP.data.identity.os, fb: pJP.data.osFallback }));
+  ok('回落外壳也不为空', Boolean(pJP.data.identity.os));
+  ok('坏国家在 probe 报错不落空 id', (await api(base, `/api/templates/${rid}/probe`, 'POST', { geo: 'ZZ' })).code === 400);
+  // a country with no shell at all takes no address, so nothing is burnt there
+  await new Promise((r) => setTimeout(r, 400));
+  const afterZZ = JSON.parse(fs.readFileSync(cfg.CONFIG.claimIpsFile, 'utf8'));
+  const zzBefore = await api(base, '/api/templates', 'POST', {
+    name: 'e2e roku zz', url: `http://127.0.0.1:${fxPort}/ok`, os: { roku: 1 }, kind: 'mobile', query: [['ip', '{{ip}}']], expect: EMPTY,
+  });
+  const zzid = zzBefore.data.row && zzBefore.data.row.id;
+  const pZZ = await api(base, `/api/templates/${zzid}/probe`, 'POST', { geo: 'ZZ' });
+  ok('坏国家在 probe 报错', pZZ.code === 400);
+  ok('坏国家不消耗池额度', !afterZZ.ZZ || Object.keys(afterZZ.ZZ).length === 0, JSON.stringify(afterZZ.ZZ));
+  const thRun = await api(base, '/api/runs', 'POST', { templateId: rid, geoMode: 'TH', count: 4, days: 0 });
+  ok('正式运行点名无外壳的国家', thRun.code === 400 && /TH/.test(thRun.data.error), JSON.stringify(thRun.data));
 
   // 4 two tasks at once: a fast volumetric one and a spread one, both running
   // concurrently; the fast one must finish while the spread one is still alive
@@ -179,6 +215,7 @@ const api = (base, p, method = 'GET', body) =>
     name: 'e2e-bad',
     url: `http://127.0.0.1:${fxPort}/ok`,
     query: [['cc', 'US'], ['lang', 'xx']],
+    expect: EMPTY,
   });
   const btid = badTpl.data.row?.id;
   const badRun = await api(base, '/api/runs', 'POST', {
@@ -219,6 +256,21 @@ const api = (base, p, method = 'GET', body) =>
   ok('作息预览接口', sched.code === 200 && sched.data.bins.length === 24 && sched.data.days === 3
     && sched.data.perDay.reduce((a, d) => a + d.count, 0) === 240, JSON.stringify(sched.data).slice(0, 260));
   ok('预览含时区与区间', typeof sched.data.tz === 'string' && sched.data.rangeStart && sched.data.rangeEnd, JSON.stringify(sched.data).slice(0, 200));
+
+  // 10-0 weighted multi-country: the preview and the task must agree
+  const wSched = await api(base, '/api/schedule?geos=US:3,DE:1&count=400&days=1');
+  ok('加权预览按权重分配', wSched.code === 200 && wSched.data.geos === 'US:3,DE:1' && wSched.data.perDay.reduce((a, d) => a + d.count, 0) === 400, JSON.stringify(wSched.data).slice(0, 200));
+  const wRun = await api(base, '/api/runs', 'POST', {
+    name: '加权任务', templateId: tid, geoList: ['US', 'DE'], geoWeights: [3, 1], count: 40, concurrency: 4, retries: 0, days: 1,
+  });
+  const wr = wRun.data.run;
+  ok('加权任务冻结国家与权重', wRun.code === 200 && JSON.stringify(wr && wr.def && wr.def.geoList) === '["US","DE"]' && JSON.stringify(wr && wr.def && wr.def.geoWeights) === '[3,1]', JSON.stringify(wr && wr.def).slice(0, 200));
+  const wrTz = wr && wr.tz;
+  const wPlan = await api(base, '/api/schedule?geos=US:3,DE:1&count=10&days=1');
+  ok('多国锚定最重的国家', typeof wrTz === 'string' && wrTz === wPlan.data.tz, `run=${wrTz} preview=${wPlan.data.tz}`);
+  if (wr && wr.id) await api(base, `/api/runs/${wr.id}/stop`, 'POST', {});
+  ok('未知地区被拒', (await api(base, '/api/runs', 'POST', { templateId: tid, geoList: ['ZZ'], count: 2 })).code === 400);
+  ok('坏预览地区被拒', (await api(base, '/api/schedule?geos=ZZ&count=2')).code === 400);
 
   // 10a. built-in strategy catalog: SignalHub's researched presets
   const presetsRes = await api(base, '/api/presets');

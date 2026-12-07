@@ -17,6 +17,7 @@ const { URL } = require('url');
 const { CONFIG } = require('./lib/config');
 const store = require('./lib/store');
 const { IdentityStore } = require('./lib/identities');
+const { ClaimPool } = require('./lib/claimpool');
 const { Ledger } = require('./lib/ledger');
 const { CurveStore } = require('./lib/curves');
 const curveLib = require('./lib/curve');
@@ -31,17 +32,10 @@ const MAX_BODY = 8 * 1024 * 1024;
 const ARCHIVE_LIMIT = 500;
 
 const identities = new IdentityStore();
+const pool = new ClaimPool();
 const ledger = new Ledger();
 const curves = new CurveStore();
 let templates = store.readJson(CONFIG.templatesFile, []);
-if (!fs.existsSync(CONFIG.templatesFile)) {
-  // first boot: seed the bundled starters
-  const seed = store.readJson(path.join(CONFIG.data, 'templates.flickreels.json'), []);
-  if (seed.length) {
-    templates = seed;
-    store.writeJson(CONFIG.templatesFile, seed);
-  }
-}
 /** id -> Run (live) or plain snapshot (archive). */
 const runs = new Map();
 const clients = new Set();
@@ -199,6 +193,56 @@ function taskDetail(run, query) {
  * re-issued task passes exactly the same checks as a fresh one. Returns
  * `{ run }` on success or `{ error, code }` for the caller to report.
  */
+/**
+ * Parse a geo target into `{ list, weights }`, or `{ error }`.
+ * Accepts `geos=US:3,DE:1` (query) or a `geoList`/`geoWeights` pair (body,
+ * rerun of a frozen def). An empty target means all markets by density.
+ * Weights are positive numbers; a plain list is all ones.
+ */
+function parseGeos(raw, rawWeights) {
+  const pairs = [];
+  if (Array.isArray(raw)) {
+    raw.forEach((cc, i) => pairs.push([String(cc), Array.isArray(rawWeights) ? rawWeights[i] : 1]));
+  } else {
+    for (const part of String(raw || '').split(',')) {
+      const [cc, w] = part.split(':');
+      if (cc && cc.trim()) pairs.push([cc.trim(), w === undefined ? 1 : Number(w)]);
+    }
+  }
+  const seen = new Set();
+  const list = [];
+  const weights = [];
+  for (const [ccRaw, w] of pairs) {
+    const cc = ccRaw.trim().toUpperCase();
+    if (!cc || seen.has(cc)) continue;
+    seen.add(cc);
+    list.push(cc);
+    weights.push(Number.isFinite(Number(w)) && Number(w) > 0 ? Number(w) : 1);
+  }
+  // `all` (or an empty target) means every market, weighted by density
+  const markets = sdk.geo.ccList();
+  if (!list.length || (list.length === 1 && list[0] === 'ALL')) {
+    return { list: markets.slice(), weights: markets.map((c) => Number(sdk.geo.MARKETS[c].density) || 1) };
+  }
+  if (list.length > 32) return { error: '地区最多 32 个', code: 400 };
+  for (const cc of list) if (cc !== 'ALL' && !markets.includes(cc)) return { error: `未知地区: ${cc}`, code: 400 };
+  if (list.includes('ALL')) {
+    const i = list.indexOf('ALL');
+    const w = weights[i];
+    list.splice(i, 1);
+    weights.splice(i, 1);
+    const extra = Math.max(1, Number(w) || 1);
+    for (const cc of markets) {
+      if (seen.has(cc)) continue;
+      list.push(cc);
+      weights.push(extra);
+    }
+  }
+  const ws = weights.map((w) => (Number.isFinite(Number(w)) && Number(w) > 0 ? Number(w) : 0));
+  if (ws.every((w) => w === 0)) ws.fill(1);
+  return { list, weights: ws };
+}
+
 function startRun(rawDef) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
   if (!def.templateId) return { error: '缺少 templateId', code: 400 };
@@ -250,6 +294,14 @@ function startRun(rawDef) {
     curve = { mode: 'local', name: '按当地作息' };
   }
 
+  // geo target: the frozen pair on a rerun, else a bare `geoMode` string from
+  // older clients and tests, else all markets
+  const geo = parseGeos(
+    Array.isArray(def.geoList) && def.geoList.length ? def.geoList : def.geoMode,
+    def.geoWeights,
+  );
+  if (geo.error) return { error: geo.error, code: geo.code };
+
   const days = Math.max(0, Math.min(CONFIG.maxDays, Math.floor(Number(def.days) || 0)));
   const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
   const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
@@ -259,6 +311,8 @@ function startRun(rawDef) {
     def: {
       ...def,
       name: String(def.name || '').slice(0, 60) || null,
+      geoList: geo.list,
+      geoWeights: geo.weights,
       curve,
       noise,
       days,
@@ -270,6 +324,7 @@ function startRun(rawDef) {
     template: t,
     identities,
     ledger,
+    pool,
     onEvent: broadcast,
   });
   try {
@@ -415,14 +470,41 @@ async function route(req, res, url) {
     const t = templates.find((x) => x.id === id);
     if (!t) return bad(res, 404, '模板不存在');
     const body = await readBody(req);
-    const identity = identities.mint({ geo: body.geo || null, kind: t.kind });
-    const out = await require('./lib/sender').sendSignal({ tpl: t, identity, timeout: CONFIG.timeout });
-    const localHour = schedule.localHourOf(identity.tz);
+    const geo = body.geo ? String(body.geo).toUpperCase() : null;
+    if (geo && !sdk.geo.pack(geo)) return bad(res, 400, `未知国家 ${geo}`);
+    const pick = t.kind === 'mobile' ? null : schedule.pickShell(t, geo, true);
+    const poisoned = geo && t.kind !== 'mobile' && !pick;
+    let identity = null;
+    let out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [], request: null };
+    // probe takes a claim ip exactly like a real slot, or its af_ip would be
+    // a fresh synthetic that no run ever sees
+    const ip = geo ? pool.reserve(geo) : undefined;
+    let ipUsed = false;
+    try {
+      identity = identities.mint({
+        geo, kind: t.kind, os: pick ? pick.shell : undefined, ip,
+        ipSource: geo ? (ip ? 'pool' : 'synthetic-dup') : undefined,
+      });
+      if (poisoned) {
+        out.problems = [`${geo} 没有可用外壳`];
+      } else {
+        ipUsed = true;
+        out = await require('./lib/sender').sendSignal({ tpl: t, identity, timeout: CONFIG.timeout });
+      }
+    } catch (err) {
+      out.problems = [`身份生成失败：${err.message}`];
+    }
+    // never left the box (mint threw, or no shell to send with): not burnt
+    if (ip && !ipUsed) pool.release(geo, ip);
+    if (pick && pick.fallback) out.osFallback = true;
+    const localHour = identity ? schedule.localHourOf(identity.tz) : 0;
     ledger.add({
-      run: 'probe', template: t.id, templateName: t.name, identity: identity.id, geo: identity.geo,
-      ip: identity.ip, ipSource: identity.ip_source, status: out.status,
+      run: 'probe', template: t.id, templateName: t.name, identity: identity ? identity.id : null,
+      geo: identity ? identity.geo : geo, platform: identity ? identity.platform : null,
+      ip: identity ? identity.ip : null, ipSource: identity ? identity.ip_source : null, status: out.status,
       httpStatus: out.httpStatus, ms: out.ms, ok: out.ok, problems: out.problems, body: out.body, request: out.request,
-      tz: identity.tz || null, localHour,
+      cacheState: out.cacheState || null, upstreamHeaders: out.upstreamHeaders || null,
+      tz: identity ? identity.tz || null : null, localHour,
     });
     return json(res, 200, { ...out, identity, localHour });
   }
@@ -500,10 +582,11 @@ async function route(req, res, url) {
   /* -- scheduling preview (local-hours shape, strategy preset, or saved/custom nodes) -- */
   if (pathname === '/api/schedule' && method === 'GET') {
     const { searchParams } = url;
-    const cc = searchParams.get('geo');
+    const geo = parseGeos(searchParams.get('geos') || searchParams.get('geo'));
+    if (geo.error) return bad(res, 400, geo.error);
     const count = Math.min(Math.max(Number(searchParams.get('count')) || 240, 1), 20000);
     const days = Math.max(1, Math.min(CONFIG.maxDays, Math.floor(Number(searchParams.get('days')) || 1)));
-    const countries = cc && cc !== 'all' ? [String(cc).toUpperCase()] : null;
+    const countries = geo.list;
     const preset = presets.get(searchParams.get('preset'));
     const savedId = searchParams.get('curve');
     const saved = savedId ? curves.get(savedId) : null;
@@ -513,9 +596,9 @@ async function route(req, res, url) {
     if (preset) cv = { mode: 'preset', tz: preset.tz, nodes: preset.curve };
     else if (saved) cv = { mode: 'custom', tz: tzQ || saved.tz, nodes: saved.nodes };
     try {
-      const plan = schedule.planTask({ countries, count, days, baseMs: Date.now(), curve: cv, noise });
+      const plan = schedule.planTask({ countries, weights: geo.weights, count, days, baseMs: Date.now(), curve: cv, noise });
       return json(res, 200, {
-        geo: cc || 'all',
+        geos: geo.list.map((c, i) => `${c}:${geo.weights[i]}`).join(','),
         days: plan.days,
         tz: plan.tz,
         preset: preset ? preset.id : null,
@@ -547,6 +630,9 @@ const server = http.createServer(async (req, res) => {
 
 function start() {
   return new Promise((resolve) => {
+    // drop cooled-down, fully-spent claims once per boot so the file shrinks
+    // on its own; the reserve path cannot afford a full sweep
+    pool.prune();
     server.listen(CONFIG.port, CONFIG.bind, () => {
       console.log(`ctvsig → http://${CONFIG.bind}:${CONFIG.port}`);
       resolve(server.address());
@@ -554,6 +640,6 @@ function start() {
   });
 }
 
-module.exports = { start, server, identities, ledger, curves };
+module.exports = { start, server, identities, ledger, curves, parseGeos };
 
 if (require.main === module) start();

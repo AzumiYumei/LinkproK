@@ -17,6 +17,7 @@ const geoData = require('./geo');
 const data = require('./data');
 const core = require('./identity');
 const { fingerprint, injectSource } = require('./verify');
+const ua = require('./ua');
 
 /** 可用国家代码（大写的 ISO-3166 两位）。 */
 const countries = () => geoData.ccList();
@@ -90,6 +91,12 @@ function keys(sample) {
   return core.keyCatalog(sample || generate({ country: 'US' }));
 }
 
+/** A country's announced prefix rows (`[prefix, operator]`), or `[]`. */
+function prefixes(cc) {
+  const p = cc ? geoData.pack(String(cc).toUpperCase()) : null;
+  return p && Array.isArray(p.isp) ? p.isp : [];
+}
+
 function isKey(name, sample) {
   return keys(sample).some((k) => k.key === String(name).toLowerCase());
 }
@@ -112,6 +119,8 @@ function normalizeOpts(opts = {}) {
     out.kind = opts.kind;
   }
   if (opts.os != null) out.os = opts.os;
+  if (opts.category != null) out.category = opts.category;
+  if (opts.ipSource != null) out.ipSource = opts.ipSource;
   if (opts.seed != null) out.seed = opts.seed;
   if (opts.ip != null) {
     _.isIPv4(opts.ip) || (() => { throw new Error(`不是合法 IPv4: ${opts.ip}`); })();
@@ -140,6 +149,7 @@ module.exports = {
   isKey,
   countries,
   country,
+  prefixes,
   isRecipeId,
   AVAILABLE,
   HEADER_MAP: core.HEADER_MAP,
@@ -147,6 +157,7 @@ module.exports = {
   recipeId: core.recipeId,
   // 低层件，供需要自定义外壳/字段的高级用法
   data,
+  TV_SHELLS: ua.TV_SHELLS,
   geo: geoData,
   util: _,
 };

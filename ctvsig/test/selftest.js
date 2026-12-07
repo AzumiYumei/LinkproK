@@ -22,12 +22,21 @@ const fs = require('fs');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctvsig-'));
 const results = [];
+const { SHELLS, NO_SHELL } = require('../lib/runner');
+const SHELLS_IDX = Object.fromEntries(SHELLS.map((s, i) => [s, i]));
+
+const pendingChecks = [];
 const check = (name, fn) => {
+  const slot = results.length; // reserve the position so async cases keep order
+  results.push(['PASS', name]);
+  const settle = (ok, msg) => { results[slot] = [ok ? 'PASS' : 'FAIL', name, msg]; };
   try {
-    fn();
-    results.push(['PASS', name]);
+    const out = fn();
+    if (out && typeof out.then === 'function') {
+      pendingChecks.push(out.then(() => settle(true), (err) => settle(false, err.message)));
+    }
   } catch (err) {
-    results.push(['FAIL', name, err.message]);
+    settle(false, err.message);
   }
 };
 
@@ -45,7 +54,7 @@ check('全部国家包可生成且字段自洽', () => {
       const [a, b] = r.ip.split('.').map(Number);
       assert.ok(Number.isInteger(a) && a > 0 && a < 255, `${cc} IP 非法 ${r.ip}`);
       assert.ok(!Number.isNaN(Date.parse(`2000-01-01T00:00:00`) + 0) || true);
-      assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku\/DVP-/.test(r.ua), `${cc} UA 不合法`);
+      assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku[A-Za-z0-9]*\/DVP-/.test(r.ua), `${cc} UA 不合法`);
       assert.ok(r.tz.length > 2, `${cc} 时区为空`);
       // the model must be one the country actually sells, and OS must match it
       const entry = pack.model[r.brand].find(([m]) => m === r.model || r.model === 'AFTMM');
@@ -59,19 +68,22 @@ check('全部国家包可生成且字段自洽', () => {
  * TV_PLATFORMS from SignalHub (Python). Keep in sync when that file changes. */
 const TV_POOL_DEVICE = /\b(?:smart[- _]?tv|tv safari|hbbtv|appletv|tvos|webappmanager|netcast)\b/i;
 const HANDHELD_DEVICE = /\b(?:iphone|ipad|ipod|mobile|tablet|phone|windows phone|android phone|android mobile)\b/i;
+/* 平台词先判、手持词后判：Fire TV 的 Silk UA 也带 "; wv)" 和 "Mobile"，
+ * 先按平台词命中才能落到 android（与 SignalHub 的顺序一致）。 */
 function tvPlatform(ua) {
-  if (typeof ua !== 'string' || HANDHELD_DEVICE.test(ua)) return null;
+  if (typeof ua !== 'string') return null;
   const aft = /\bAFT[A-Z0-9]{1,8}\b/.test(ua); // case-sensitive arm, as in the Python source
   const hit = [
     [/\btizen\b/i.test(ua), 'tizen'],
     [/\bweb[0o]s\b/i.test(ua), 'webos'],
     [aft || /\b(?:android[- _]?tv|google[- _]?tv|fire[- _]?tv)\b/i.test(ua), 'android'],
-    [/\broku\/(?:dvp|dtv)[- /]/i.test(ua), 'roku'],
+    [/\broku[a-z0-9]*\/(?:dvp|dtv)[- /]/i.test(ua), 'roku'],
     [/\bsmartcast\b/i.test(ua), 'smartcast'],
     [/\bvidaa\b/i.test(ua), 'vidaa'],
   ].find(([ok]) => ok);
   const platform = hit ? hit[1] : null;
-  if ((platform === null || platform === 'tizen' || platform === 'webos') && !TV_POOL_DEVICE.test(ua)) return null;
+  const needsTvWord = platform === null || platform === 'tizen' || platform === 'webos';
+  if (needsTvWord && (HANDHELD_DEVICE.test(ua) || !TV_POOL_DEVICE.test(ua))) return null;
   return platform;
 }
 
@@ -87,6 +99,10 @@ check('电视 UA 全部通过 SignalHub 式判定', () => {
     const r = identity.makeIdentity({ cc: 'US', os: shell });
     assert.strictEqual(tvPlatform(r.ua), r.platform, `${shell}：识别 ${tvPlatform(r.ua)} vs 字段 ${r.platform}`);
   }
+  // 契约用例：固定两串，防止判序被改回去（平台词先于 handheld）
+  assert.strictEqual(tvPlatform('Mozilla/5.0 (Linux; Android 11; AFTKM Build/RS8101.1849N; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/112.0.5615.197 Mobile Safari/537.36'), 'android');
+  assert.strictEqual(tvPlatform('Roku4640X/DVP-7.70 (297.70E04154A)'), 'roku');
+  assert.strictEqual(tvPlatform('Mozilla/5.0 (Linux; Android 10; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.5547.89 Mobile Safari/537.36'), null);
 });
 
 /* --- 2. IP never leaves the country's blocks --- */
@@ -99,6 +115,81 @@ check('合成 IP 落在本国 ISP 段内', () => {
       assert.ok(pack.isp.some(([pre]) => prefix.startsWith(pre)), `${cc} 段外 IP ${r.ip}`);
     }
   }
+});
+
+/* --- 2b. claim pool: addresses stay in-country, never repeat inside the
+ * cooldown, and give up (null) instead of throwing once the day is spent --- */
+check('领取池不重复、不越境、断供返回 null', () => {
+  const { ClaimPool } = require('../lib/claimpool');
+  const pool = new ClaimPool(path.join(tmp, 'claims.json'));
+  const prefixes = geo.pack('US').isp;
+  const seen = new Set();
+  for (let i = 0; i < 300; i++) {
+    const ip = pool.reserve('US');
+    assert.ok(ip, `第 ${i} 条断供`);
+    assert.ok(!seen.has(ip), `冷却期内重复 ${ip}`);
+    seen.add(ip);
+    const prefix = ip.slice(0, ip.indexOf('.', ip.indexOf('.') + 1) + 1);
+    assert.ok(prefixes.some(([pre]) => prefix.startsWith(pre)), `段外 IP ${ip}`);
+  }
+  // a spent pool falls back to null, not a throw
+  pool.maxPerDay = 0;
+  assert.strictEqual(pool.reserve('US'), null);
+  // release frees the address again and hands its day slot back
+  const small = new ClaimPool(path.join(tmp, 'claims-small.json'));
+  small.maxPerDay = 1;
+  const once = small.reserve('US');
+  assert.ok(once);
+  assert.strictEqual(small.reserve('US'), null, '日额 1 用满后应断供');
+  small.release('US', once);
+  assert.ok(small.reserve('US'), '释放后日额与地址都应可用');
+  // unknown market and missing country are handled, not thrown
+  assert.strictEqual(pool.reserve('ZZ'), null);
+  assert.strictEqual(pool.reserve(), null);
+  // state round-trips through the file (debounced write)
+  pool._flush();
+  const back = new ClaimPool(path.join(tmp, 'claims.json'));
+  assert.ok(back.state.US, '状态应落盘并可读回');
+});
+
+check('冷却到期才复用，次数额度内可连续复用', () => {
+  const { ClaimPool } = require('../lib/claimpool');
+  const pool = new ClaimPool(path.join(tmp, 'claims-cd.json'));
+  const orig = Math.random;
+  Math.random = () => 0; // pin prefix and host octets
+  try {
+    const first = pool.reserve('US');
+    assert.ok(first);
+    assert.strictEqual(pool.reserve('US'), null, '同址仍在冷却且额度已尽应落空');
+    // backdate past the cooldown → same address is handed out again
+    pool.state.US[first].at -= pool.cooldownMs + 1000;
+    assert.strictEqual(pool.reserve('US'), first, '冷却到期应复用同一地址');
+    assert.strictEqual(pool.state.US[first].uses, 2);
+    assert.strictEqual(pool.reserve('US'), null);
+    // raise the quota: a hot cell below maxUses is reusable right away
+    pool.maxUses = 3;
+    assert.strictEqual(pool.reserve('US'), first, '额度未满时不必等冷却');
+  } finally {
+    Math.random = orig;
+  }
+});
+
+check('prune 只删冷却且用尽的条目', () => {
+  const { ClaimPool } = require('../lib/claimpool');
+  const pool = new ClaimPool(path.join(tmp, 'claims-prune.json'));
+  const now = Date.now();
+  pool.state.US = {
+    '1.1.1.1': { at: now - pool.cooldownMs - 1000, uses: 1 }, // spent + cold → drop
+    '1.1.1.2': { at: now, uses: 1 }, // hot → keep
+    '1.1.1.3': { at: now - pool.cooldownMs - 1000, uses: 0 }, // cold but unused → keep
+  };
+  pool.state.ZZ = { '9.9.9.9': { at: now - pool.cooldownMs - 1000, uses: 1 } };
+  pool.prune();
+  assert.deepStrictEqual(Object.keys(pool.state.US).sort(), ['1.1.1.2', '1.1.1.3']);
+  assert.ok(!pool.state.ZZ, '清空的地区键应一并删掉');
+  // the unused-but-cold cell is genuinely back in circulation afterwards
+  assert.strictEqual(pool._free('US', '1.1.1.3'), true, '冷却且未用尽的条目应可再发');
+  assert.strictEqual(pool._free('US', '1.1.1.2'), false, '热条目仍在冷却');
 });
 
 /* --- 3. explicit IP wins and drags the country with it --- */
@@ -174,14 +265,36 @@ check('绑定把字段填进对应键与请求头', () => {
   assert.strictEqual(built.headers['X-Country'], 'IN');
 });
 
-/* --- 8. judgement: body and json rules --- */
+/* --- 8. judgement: body and json rules (these templates bind nothing, so
+ * they opt out of the arm's default require/bound) --- */
+const EMPTY = { require: [], bound: [], forbid: [] };
 check('成功判据按正文与字段生效', () => {
-  const t = template.normalize({ name: 'x', url: 'https://a.b', successBody: 'OK' });
+  const t = template.normalize({ name: 'x', url: 'https://a.b', successBody: 'OK', expect: EMPTY });
   assert.strictEqual(template.judge(t, { status: 200, body: 'all OK' }).ok, true);
   assert.strictEqual(template.judge(t, { status: 200, body: 'no' }).ok, false);
-  const tj = template.normalize({ name: 'x', url: 'https://a.b', successJson: { 'a.b': '7' } });
+  const tj = template.normalize({ name: 'x', url: 'https://a.b', successJson: { 'a.b': '7' }, expect: EMPTY });
   assert.strictEqual(template.judge(tj, { status: 200, body: '{"a":{"b":"7"}}' }).ok, true);
   assert.strictEqual(template.judge(tj, { status: 200, body: '{"a":{"b":"8"}}' }).ok, false);
+});
+
+/* --- 8b. cache verdict from upstream headers: hit is informational, an
+ * error page fails (unless the template opts out) --- */
+check('x-cache 判命中与错误页', () => {
+  const t = template.normalize({ name: 'x', url: 'https://a.b', expect: EMPTY });
+  const hit = template.judge(t, { status: 200, body: 'ok', headers: { 'x-cache': 'Hit from cloudfront' } });
+  assert.strictEqual(hit.ok, true, '命中不算失败');
+  assert.strictEqual(hit.cacheState, 'hit');
+  assert.deepStrictEqual(hit.problems, ['cache hit']);
+  const err = template.judge(t, { status: 200, body: 'err', headers: { 'x-cache': 'Error from cloudfront' } });
+  assert.strictEqual(err.ok, false);
+  assert.strictEqual(err.cacheState, 'error');
+  const lax = template.normalize({ name: 'x', url: 'https://a.b', rejectCacheError: false, expect: EMPTY });
+  assert.strictEqual(template.judge(lax, { status: 200, body: 'err', headers: { 'x-cache': 'Error from cloudfront' } }).ok, true);
+  // 命中叠上真问题仍要失败
+  const both = template.judge(t, { status: 500, body: 'x', headers: { 'x-cache': 'Hit from cloudfront' } });
+  assert.strictEqual(both.ok, false);
+  assert.strictEqual(template.judge(t, { status: 200, body: 'ok', headers: { 'x-cache': 'Miss from cloudfront' } }).cacheState, 'miss');
+  assert.strictEqual(template.judge(t, { status: 200, body: 'ok' }).cacheState, null);
 });
 
 /* --- 9. live send against the fixture --- */
@@ -193,6 +306,7 @@ async function liveSend() {
     headers: [['User-Agent', '{{ua}}']],
     successStatus: 200,
     successJson: { status: 'OK' },
+    expect: EMPTY,
   });
   const r = identity.makeIdentity({ cc: 'BR', seed: 77 });
   const out = await sendSignal({ tpl: t, identity: r });
@@ -209,13 +323,14 @@ async function liveSend() {
     name: 'stale', url: `http://127.0.0.1:${port}/ok`,
     headers: [['User-Agent', '{{ua}}'], ['X-Forwarded-For', '9.9.9.9']],
     successStatus: 200,
+    expect: EMPTY,
   });
   const out3 = await sendSignal({ tpl: stale, identity: r });
   const rewritten = xffOf(out3.request);
   results.push([rewritten.length === 1 && rewritten[0] === r.ip ? 'PASS' : 'FAIL', '模板写死 XFF 也会被本条 IP 覆盖', rewritten.join('|')]);
 
   // a country whose lang fails the fixture rule must be judged failed
-  const bad = template.normalize({ name: 'f', url: `http://127.0.0.1:${port}/ok`, query: [['cc', 'US'], ['lang', 'xx']] });
+  const bad = template.normalize({ name: 'f', url: `http://127.0.0.1:${port}/ok`, query: [['cc', 'US'], ['lang', 'xx']], expect: EMPTY });
   const out2 = await sendSignal({ tpl: bad, identity: identity.makeIdentity({ cc: 'US' }) });
   results.push([!out2.ok ? 'PASS' : 'FAIL', '判据拦住坏请求', '']);
 }
@@ -230,6 +345,7 @@ async function runControl() {
     url: `http://127.0.0.1:${port}/ok`,
     query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['delay', '350']],
     successStatus: 200,
+    expect: EMPTY,
   });
   const rledger = new Ledger(path.join(tmp, 'run-control.jsonl'));
   const rstore = new IdentityStore();
@@ -366,6 +482,160 @@ check('噪声为时戳微调：有界、保序、总量不变', () => {
   assert.deepStrictEqual([...zero.at], [...clean.at], '噪声 0 应与无噪一致');
 });
 
+/* --- 10e2. shells: country intersection, fallback, per-slot planning --- */
+const shellTpl = (os, kind) => template.normalize({ name: 'shell', url: 'http://127.0.0.1/ok', os, kind });
+const planRun = (def) => {
+  const { Run } = require('../lib/runner');
+  const run = new Run({
+    def: { retries: 0, days: 0, concurrency: 1, timeout: 5000, recordMode: 'none', ...def },
+    template: def._tpl,
+    identities: new IdentityStore(),
+    ledger: new Ledger(path.join(tmp, 'shell-plan.jsonl')),
+    onEvent: () => {},
+  });
+  run.prepare();
+  return run;
+};
+
+check('外壳只取国家与模板的交集', () => {
+  const tpl = shellTpl({ roku: 1 });
+  assert.strictEqual(schedule.pickShell(tpl, 'DE'), null, 'DE 无 Roku 应落空');
+  assert.ok(schedule.pickShell(tpl, 'US'), 'US 有 Roku 应命中');
+  const fb = schedule.pickShell(tpl, 'DE', true);
+  assert.ok(fb && fb.fallback === true, '探测模式应回落并标记');
+  assert.ok(['tizen', 'webos', 'fireos', 'androidtv'].includes(fb.shell), `回落外壳应在国家池内: ${fb.shell}`);
+  const any = shellTpl(null);
+  assert.ok(schedule.pickShell(any, 'DE'), '模板无 os 权重时按国家池等概率');
+});
+
+check('国家槽位按权重精确分配且外壳跟随国家', () => {
+  const run = planRun({ _tpl: shellTpl({ tizen: 1, roku: 1 }), geoList: ['US', 'DE'], geoWeights: [3, 1], count: 400 });
+  const counts = {};
+  for (let i = 0; i < run._count; i++) {
+    const cc = run._countries[run._geoIdx[i]];
+    counts[cc] = (counts[cc] || 0) + 1;
+  }
+  assert.deepStrictEqual(counts, { US: 300, DE: 100 }, `权重 3:1 应得 300/100，实得 ${JSON.stringify(counts)}`);
+  for (let i = 0; i < run._count; i++) {
+    const cc = run._countries[run._geoIdx[i]];
+    const shell = require('../lib/runner').SHELLS[run._shell[i]];
+    if (cc === 'DE') assert.strictEqual(shell, 'tizen', 'DE 槽只允许 Tizen');
+    else assert.ok(shell === 'tizen' || shell === 'roku', `US 槽外壳错: ${shell}`);
+  }
+  const bins = run.snapshot().shellBins;
+  assert.strictEqual(bins.reduce((a, b) => a + b, 0), 400, '外壳直方图应覆盖全部电视槽');
+  assert.strictEqual(bins[SHELLS_IDX.roku] + bins[SHELLS_IDX.tizen], 400);
+  run._releaseSlots();
+  assert.strictEqual(run._shell, null);
+  assert.deepStrictEqual(run._markers, []);
+});
+
+check('手机模板不分配外壳', () => {
+  const run = planRun({ _tpl: shellTpl(null, 'mobile'), geoList: ['US', 'DE'], count: 8 });
+  assert.ok([...run._shell].every((s) => s === 255), '手机槽应全为 NO_SHELL');
+  assert.deepStrictEqual(run.snapshot().shellBins, [0, 0, 0, 0, 0]);
+});
+
+check('os 权重过 normalize 校验并经抽壳生效', () => {
+  assert.throws(() => template.normalize({ name: 'x', url: 'http://127.0.0.1/ok', os: { symbian: 1 } }), /未知外壳/);
+  assert.deepStrictEqual(template.normalize({ name: 'x', url: 'http://127.0.0.1/ok', kind: 'mobile', os: { roku: 1 } }).os, {}, 'mobile 忽略 os');
+  const dflt = template.normalize({ name: 'x', url: 'http://127.0.0.1/ok' }).os;
+  assert.deepStrictEqual(dflt, { tizen: 35, webos: 30, roku: 20, fireos: 10, androidtv: 5 }, 'ctv 缺省给默认权重');
+  assert.deepStrictEqual(template.normalize({ name: 'x', url: 'http://127.0.0.1/ok', os: {} }).os, dflt, '空对象同缺省');
+  const tpl = shellTpl({ tizen: 1, roku: 9 });
+  assert.deepStrictEqual(tpl.os, { tizen: 1, roku: 9 }, 'os 应原样保留');
+  const run = planRun({ _tpl: tpl, geoList: ['US'], count: 3000 });
+  const bins = run.snapshot().shellBins;
+  const ro = bins[SHELLS_IDX.roku] / 3000;
+  assert.ok(ro > 0.85 && ro < 0.95, `roku 应约占 90%，实得 ${ro}`);
+  assert.strictEqual(bins.reduce((a, b) => a + b, 0), 3000, 'US 槽不应落空');
+});
+
+check('旧 geoMode 字符串仍可用且 all 按密度', () => {
+  const one = planRun({ _tpl: shellTpl(null), geoMode: 'de', count: 4 });
+  assert.deepStrictEqual(one._countryList, ['DE']);
+  assert.deepStrictEqual(one._countries, ['DE', 'DE', 'DE', 'DE'], '槽位表按国家展开');
+  const all = planRun({ _tpl: shellTpl(null), geoMode: 'all', count: 40 });
+  assert.ok(all._countryList.length > 3, 'all 应覆盖多个国家');
+  assert.ok(new Set(all._countries).size > 3, '槽位应铺到多个国家');
+});
+
+check('正式运行遇到无该外壳的国家即抛错', () => {
+  const tpl = shellTpl({ roku: 1 });
+  assert.strictEqual(schedule.pickShell(tpl, 'JP'), null, '日本无 Roku');
+  assert.ok(schedule.pickShell(tpl, 'JP', true).fallback === true, '探测模式仍可回退');
+  assert.throws(() => planRun({ _tpl: tpl, geoList: ['US', 'JP'], count: 4 }), /JP/, '应点名国家');
+  planRun({ _tpl: shellTpl(null), geoList: ['US', 'JP'], count: 4 });
+});
+
+check('造身份失败时把地址还回池', async () => {
+  const { Run } = require('../lib/runner');
+  const calls = [];
+  const pool = {
+    reserve: (cc) => { calls.push(['reserve', cc]); return '140.99.1.1'; },
+    release: (cc, ip) => calls.push(['release', cc, ip]),
+  };
+  const run = new Run({
+    def: { retries: 0, days: 0, concurrency: 1, timeout: 5000, recordMode: 'none', geoList: ['US'], count: 1 },
+    template: template.normalize({ name: 'x', url: 'http://127.0.0.1/ok' }),
+    identities: { mint: () => { throw new Error('boom'); } },
+    ledger: new Ledger(path.join(tmp, 'pool-release.jsonl')),
+    pool,
+    onEvent: () => {},
+  });
+  run.prepare();
+  const verdict = await run._fire(0);
+  assert.deepStrictEqual(calls, [['reserve', 'US'], ['release', 'US', '140.99.1.1']], `实际 ${JSON.stringify(calls)}`);
+  assert.strictEqual(run.stats.error, 1);
+  assert.strictEqual(verdict, 'done');
+  const row = run.ledger.ringRows(run.id)[0];
+  assert.ok(row && row.status === 'error' && row.problems.includes('boom'), '失败也要落进明细');
+});
+
+check('锚定时区取最重的国家，并列取靠前，空表回 UTC', () => {
+  assert.strictEqual(schedule.anchorTzFor(['US', 'CA'], [3, 1], null), 'America/New_York');
+  assert.strictEqual(schedule.anchorTzFor(['CA', 'US'], [3, 1], null), 'America/Toronto');
+  assert.strictEqual(schedule.anchorTzFor(['US', 'CA'], [1, 1], null), 'America/New_York', '并列取靠前');
+  assert.strictEqual(schedule.anchorTzFor([], [], null), 'UTC');
+  assert.strictEqual(schedule.anchorTzFor(['US'], [], { tz: 'Not/AZone' }), 'America/New_York');
+  assert.strictEqual(schedule.anchorTzFor(null, null, { tz: 'Europe/Berlin' }), 'Europe/Berlin', '无国家退到曲线时区');
+});
+
+check('计划权重与国家对不上即抛错（含 burst 前）', () => {
+  assert.throws(() => schedule.planTask({ countries: ['US', 'CA'], weights: [1, 2, 3], count: 10, days: 1 }), /length|长度/);
+  assert.throws(() => schedule.planTask({ countries: ['US', 'CA'], weights: [1], count: 10, days: 0 }), /length|长度/);
+  const ok = schedule.planTask({ countries: ['US', 'CA'], weights: [3, 1], count: 40, days: 1, baseMs: Date.UTC(2026, 11, 3, 5, 30) });
+  assert.strictEqual(ok.at.length, 40);
+});
+
+check('buildGroups 权重是一国一权重（不再二次除国家数）', () => {
+  const g = schedule.buildGroups(['US', 'CA'], [3, 1]);
+  const share = (cc) => g.filter((x) => x.cc === cc).reduce((a, x) => a + x.share, 0);
+  assert.ok(Math.abs(share('US') - 0.75) < 1e-9 && Math.abs(share('CA') - 0.25) < 1e-9, JSON.stringify(g));
+});
+
+check('地区解析：空/all 铺满、去重、越界与未知被拒', () => {
+  const { parseGeos } = require('../server');
+  const markets = geo.ccList();
+  for (const raw of [undefined, '', 'all', 'ALL,DE']) {
+    const out = parseGeos(raw);
+    assert.strictEqual(out.list.length, markets.length, `${raw} 应铺满`);
+    assert.ok(out.weights.every((w) => w > 0), '密度权重应为正');
+  }
+  assert.deepStrictEqual(parseGeos('de,DE:3,de'), { list: ['DE'], weights: [1] }, '大小写重复按首次出现的权重去重');
+  assert.deepStrictEqual(parseGeos('DE:3,de').weights, [3], '先给权重则保留该权重');
+  assert.deepStrictEqual(parseGeos('us:2,ca').weights, [2, 1], '缺省权重补 1');
+  assert.deepStrictEqual(parseGeos(['US', 'CA'], [0, 4]).weights, [1, 4], '显式 0 回落到默认 1');
+  assert.deepStrictEqual(parseGeos('US:0,CA:4').weights, [1, 4], '同理');
+  assert.strictEqual(parseGeos('ZZ').code, 400);
+  assert.match(parseGeos('ZZ').error, /ZZ/);
+  const many = Array.from({ length: 33 }, (_, i) => `X${String(i).padStart(2, '0')}`);
+  const over = parseGeos(many.join(','));
+  assert.strictEqual(over.code, 400, '33 条应被拒');
+  assert.match(over.error, /32/, '应先报条数上限');
+  assert.strictEqual(parseGeos(markets.join(',')).code, undefined, '全部 26 个市场通过');
+});
+
 /* --- 10f. curve math: Bezier interpolation, node model --- */
 check('节点曲线插值（贝塞尔纵向控制）', () => {
   const { curveAt, normalizeNodes, hourlyShares, nodesFromHours } = require('../lib/curve');
@@ -499,6 +769,28 @@ check('账本按任务聚合与取行', () => {
   assert.strictEqual(page.total, 1);
 });
 
+/* --- 13a. cache evidence lands on the row, clipped to the wanted headers --- */
+check('账本保留缓存证据字段', () => {
+  const file = path.join(tmp, 'l2.jsonl');
+  const l = new Ledger(file);
+  const rec = l.add({
+    run: 'k', status: 'sent', ok: true, geo: 'US', platform: 'roku', cacheState: 'hit',
+    upstreamHeaders: { 'X-Cache': 'Hit from cloudfront', 'x-amz-cf-pop': 'FRA56', server: 'x', vapid: 'y' },
+  });
+  assert.strictEqual(rec.platform, 'roku');
+  assert.strictEqual(rec.cacheState, 'hit');
+  assert.deepStrictEqual(rec.upstreamHeaders, { 'x-cache': 'Hit from cloudfront', 'x-amz-cf-pop': 'FRA56' });
+  const got = l.runScan('k').rows[0];
+  assert.strictEqual(got.cacheState, 'hit');
+  assert.strictEqual(got.platform, 'roku');
+  assert.strictEqual(got.upstreamHeaders['x-amz-cf-pop'], 'FRA56');
+  // unknown state and empty evidence are recorded as null, not garbage
+  const bare = l.add({ run: 'k', status: 'sent', ok: true, cacheState: 'weird', upstreamHeaders: { server: 'x' } });
+  assert.strictEqual(bare.cacheState, null);
+  assert.strictEqual(bare.upstreamHeaders, null);
+  assert.strictEqual(l.add({ run: 'k', status: 'sent', ok: true, upstreamHeaders: { 'x-cache': 'a'.repeat(400) } }).upstreamHeaders['x-cache'].length, 200);
+});
+
 /* --- 13b. ephemeral rows stay in memory, show in the task view, never hit
  * the file; clearing one task leaves the others untouched --- */
 check('未落盘行只进内存，任务间互不影响', () => {
@@ -577,6 +869,7 @@ check('磁盘水位保护阻止落盘', () => {
 /* --- 13d-legacy. curve store: save, edit in place, remove (removed; see 10h/11) --- */
 
 (async () => {
+  await Promise.all(pendingChecks);
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
   await liveSend();
   try {
