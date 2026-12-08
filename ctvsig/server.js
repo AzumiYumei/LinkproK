@@ -436,7 +436,7 @@ async function route(req, res, url) {
     const t = templates.find((x) => x.id === id);
     if (!t) return bad(res, 404, '模板不存在');
     const body = await readBody(req);
-    const cc = body.cc && body.cc !== 'all' ? String(body.cc) : undefined;
+    const cc = body.cc && String(body.cc).toLowerCase() !== 'all' ? String(body.cc) : undefined;
     const identity = sdk.generate({ country: cc, kind: t.kind, seed: Date.now() });
     const built = template.build(t, identity);
     const href = new URL(built.url);

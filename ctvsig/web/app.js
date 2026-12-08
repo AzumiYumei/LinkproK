@@ -110,12 +110,37 @@ async function boot() {
   $('#live').classList.add('on');
 }
 
-/** Fill the country datalist behind the geo field. */
+/** Fill the country datalist behind the geo field and the picker next to it. */
 function fillGeos() {
   const dl = $('#geo-codes');
   dl.innerHTML = '';
   dl.append(Object.assign(el('option', '', '全部地区按密度'), { value: 'all' }));
   for (const g of meta.geos) dl.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+  // the old single-country selector, kept beside the free-form field: picking
+  // one writes it into the field, exactly like before multi-region existed
+  const sel = $('#run-geo');
+  sel.innerHTML = '';
+  sel.append(Object.assign(el('option', '', '选择地区…'), { value: '' }));
+  sel.append(Object.assign(el('option', '', '全部地区（按密度）'), { value: 'all' }));
+  for (const g of meta.geos) sel.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+  syncGeoPicker();
+}
+
+/** Quick pick → write the field, as the single selector always did. */
+function addGeo(cc) {
+  if (!cc) return;
+  $('#run-geos').value = cc;
+  syncGeoPicker();
+  loadFill();
+  refreshCurvePreview();
+}
+
+/** Keep the quick picker mirroring the field; blank while several are listed. */
+function syncGeoPicker() {
+  const list = readGeos();
+  const sel = $('#run-geo');
+  if (list.length === 1) sel.value = list[0].cc === 'ALL' ? 'all' : list[0].cc;
+  else sel.value = '';
 }
 
 /** `US:3,DE:1` → normalized list, weight included. Junk entries are dropped. */
@@ -133,12 +158,15 @@ function readGeos() {
   return out;
 }
 
-/** Display form of a task's frozen geo pair; equal weights drop the `:1`. */
+/** Display form of a task's frozen geo pair; equal weights drop the `:1`.
+ * Tasks older than the pair carry only `geoMode` — show that as it was stored. */
 function geoLabel(def) {
   const list = def && def.geoList;
-  if (!Array.isArray(list) || !list.length) return '—';
+  if (!Array.isArray(list) || !list.length) return (def && def.geoMode) || '—';
+  if (meta.geos.length && list.length >= meta.geos.length) return '全部地区';
   const ws = Array.isArray(def.geoWeights) ? def.geoWeights : [];
-  return list.map((cc, i) => (Number(ws[i]) > 0 && Number(ws[i]) !== 1 ? `${cc}:${ws[i]}` : cc)).join(',');
+  const shown = list.slice(0, 6).map((cc, i) => (Number(ws[i]) > 0 && Number(ws[i]) !== 1 ? `${cc}:${ws[i]}` : cc));
+  return shown.join(',') + (list.length > 6 ? ` +${list.length - 6}` : '');
 }
 
 const TZ_CHOICES = ['UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
@@ -183,7 +211,8 @@ async function loadFill() {
     return;
   }
   const seq = ++fillSeq;
-  const cc = readGeos()[0]?.cc || null;
+  const first = readGeos()[0];
+  const cc = first && first.cc !== 'ALL' ? first.cc : null; // `all` previews on a random country
   box.innerHTML = '<p class="hint">预览中…</p>';
   let data;
   try {
@@ -1155,7 +1184,9 @@ $('#run-start').addEventListener('click', async () => {
 });
 
 $('#run-template').addEventListener('change', loadFill);
+$('#run-geo').addEventListener('change', () => addGeo($('#run-geo').value));
 $('#run-geos').addEventListener('change', () => {
+  syncGeoPicker();
   loadFill();
   refreshCurvePreview();
 });
