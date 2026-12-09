@@ -512,12 +512,12 @@ check('国家槽位按权重精确分配且外壳跟随国家', () => {
   const run = planRun({ _tpl: shellTpl({ tizen: 1, roku: 1 }), geoList: ['US', 'DE'], geoWeights: [3, 1], count: 400 });
   const counts = {};
   for (let i = 0; i < run._count; i++) {
-    const cc = run._countries[run._geoIdx[i]];
+    const cc = run._countryList[run._geoIdx[i]];
     counts[cc] = (counts[cc] || 0) + 1;
   }
   assert.deepStrictEqual(counts, { US: 300, DE: 100 }, `权重 3:1 应得 300/100，实得 ${JSON.stringify(counts)}`);
   for (let i = 0; i < run._count; i++) {
-    const cc = run._countries[run._geoIdx[i]];
+    const cc = run._countryList[run._geoIdx[i]];
     const shell = require('../lib/runner').SHELLS[run._shell[i]];
     if (cc === 'DE') assert.strictEqual(shell, 'tizen', 'DE 槽只允许 Tizen');
     else assert.ok(shell === 'tizen' || shell === 'roku', `US 槽外壳错: ${shell}`);
@@ -527,7 +527,7 @@ check('国家槽位按权重精确分配且外壳跟随国家', () => {
   assert.strictEqual(bins[SHELLS_IDX.roku] + bins[SHELLS_IDX.tizen], 400);
   run._releaseSlots();
   assert.strictEqual(run._shell, null);
-  assert.deepStrictEqual(run._markers, []);
+  assert.strictEqual(run._markers.size, 0, '释放后设备表应为空');
 });
 
 check('手机模板不分配外壳', () => {
@@ -554,10 +554,10 @@ check('os 权重过 normalize 校验并经抽壳生效', () => {
 check('旧 geoMode 字符串仍可用且 all 按密度', () => {
   const one = planRun({ _tpl: shellTpl(null), geoMode: 'de', count: 4 });
   assert.deepStrictEqual(one._countryList, ['DE']);
-  assert.deepStrictEqual(one._countries, ['DE', 'DE', 'DE', 'DE'], '槽位表按国家展开');
+  assert.ok([...Array(4).keys()].every((i) => one._countryList[one._geoIdx[i]] === 'DE'), '槽位表按国家展开');
   const all = planRun({ _tpl: shellTpl(null), geoMode: 'all', count: 40 });
   assert.ok(all._countryList.length > 3, 'all 应覆盖多个国家');
-  assert.ok(new Set(all._countries).size > 3, '槽位应铺到多个国家');
+  assert.ok(new Set([...Array(40).keys()].map((i) => all._countryList[all._geoIdx[i]])).size > 3, '槽位应铺到多个国家');
 });
 
 check('正式运行遇到无该外壳的国家即抛错', () => {

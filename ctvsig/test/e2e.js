@@ -330,6 +330,21 @@ const api = (base, p, method = 'GET', body) =>
   ok('UTC 平线任务可创建', flatRun.code === 200, JSON.stringify(flatRun.data).slice(0, 160));
   await api(base, `/api/runs/${flatRun.data.run?.id}/stop`, 'POST', {});
 
+  // 10h. count cap: over maxCount is turned away with a named limit before any
+  // multi-hundred-MB slot table is built
+  const metaRes = await api(base, '/api/meta');
+  ok('meta 暴露数量上限', metaRes.code === 200 && Number(metaRes.data.limits?.maxCount) > 0 && Number(metaRes.data.limits?.maxLiveSlots) > 0, JSON.stringify(metaRes.data.limits));
+  const overRun = await api(base, '/api/runs', 'POST', { templateId: tid, geoMode: 'US', count: metaRes.data.limits.maxCount + 1, days: 1 });
+  ok('超上限数量被拒且点名上限', overRun.code === 400 && /上限/.test(overRun.data.error), JSON.stringify(overRun.data));
+
+  // 10i. live-slot budget: slot tables held by this session's tasks (a stopped
+  // task keeps its table) count against one aggregate ceiling
+  const prevBudget = cfg.CONFIG.maxLiveSlots;
+  cfg.CONFIG.maxLiveSlots = 1;
+  const overLive = await api(base, '/api/runs', 'POST', { templateId: tid, geoMode: 'US', count: 2, days: 1 });
+  cfg.CONFIG.maxLiveSlots = prevBudget;
+  ok('并发槽位预算按会话累计拒绝', overLive.code === 400 && /预算/.test(overLive.data.error), JSON.stringify(overLive.data));
+
   // 11. stop → resume: a stopped task continues from where it stopped;
   // already-attempted slots are not re-fired
   const slowTpl = await api(base, '/api/templates', 'POST', {

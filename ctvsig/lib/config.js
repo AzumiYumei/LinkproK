@@ -35,6 +35,19 @@ const CONFIG = {
   maxTaskRows: 200000,
   /** Civil days one task may span (window replacement). */
   maxDays: 30,
+  /** Slot cap for one task. Slot tables are flat typed arrays (~12 B/slot:
+   * timestamp 8 B + country/shell/state/tries 1 B each), so prepare() itself
+   * stays small; the danger is the send phase, whose working set adds roughly
+   * a constant +200 MB at full-throttle burst rates. Measured on the 384 MB
+   * service: 1×10M burst peaks at ~357 MB (fits), 2×6M at ~388 MB (does not).
+   * Default 10M keeps the worst measured burst inside the cap; 50M-slot tasks
+   * (the old "if it parses, it fires") are rejected with a clear message. */
+  maxCount: num('CTVSIG_MAX_COUNT', 10000000),
+  /** Live-slot budget across all tasks that still hold a table (running or
+   * stopped-but-resumable): their tables share one process, so the session
+   * total — not any single task — is what must fit the cap. 10M ≈ 1×10M or
+   * 2×5M burst measured safe; 12M measured over the red line. */
+  maxLiveSlots: num('CTVSIG_MAX_LIVE_SLOTS', 10000000),
   /** Claim pool (residential IP ledger). `claimMaxPerDay` bounds the file
    * growth per day; each entry is ~45 B, so the default 200k ≈ 9 MB/day and
    * with the 96 h cooldown the file tops out around 36 MB. Set it below a

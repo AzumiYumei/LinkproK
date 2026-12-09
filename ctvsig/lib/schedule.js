@@ -324,29 +324,31 @@ function maxRemainder(weights, n) {
 function boundedJitter(at, strength, lower, end, rng) {
   const n = at.length;
   if (!n || !(strength > 0)) return;
-  const src = Float64Array.from(at);
   const last = end - 0.001;
-  const bounds = (i) => {
-    const s = src[i];
+  // bounds for slot i need the *original* of i-1 / i / i+1. One forward pass
+  // keeps at[i..n) pristine and carries the original of i-1 — so the table is
+  // never copied, which used to double a multi-hundred-MB Float64Array.
+  const bounds = (s, prev, next) => {
     let left = Math.max(lower, s - MAX_SHIFT_MS);
     let right = Math.min(last, s + MAX_SHIFT_MS);
-    if (i > 0) left = Math.max(left, s - (s - src[i - 1]) / 4);
-    if (i < n - 1) right = Math.min(right, s + (src[i + 1] - s) / 4);
+    if (prev != null) left = Math.max(left, s - (s - prev) / 4);
+    if (next != null) right = Math.min(right, s + (next - s) / 4);
     return [left, right];
   };
   let eligible = 0;
   for (let i = 0; i < n; i++) {
-    const [l, r] = bounds(i);
-    const s = src[i];
+    const s = at[i];
+    const [l, r] = bounds(s, i > 0 ? at[i - 1] : null, i < n - 1 ? at[i + 1] : null);
     if (s - l >= MIN_SHIFT_MS || r - s >= MIN_SHIFT_MS) eligible++;
   }
   let quota = Math.round(eligible * strength);
   if (strength && eligible) quota = Math.max(1, quota);
   if (!quota) return;
   let remain = eligible;
+  let prevOrig = null;
   for (let i = 0; i < n; i++) {
-    const s = src[i];
-    const [l, r] = bounds(i);
+    const s = at[i]; // still the original; only earlier slots were rewritten
+    const [l, r] = bounds(s, prevOrig, i < n - 1 ? at[i + 1] : null);
     const earlier = s - l >= MIN_SHIFT_MS;
     const later = r - s >= MIN_SHIFT_MS;
     if (earlier || later) {
@@ -361,6 +363,7 @@ function boundedJitter(at, strength, lower, end, rng) {
         }
       }
     }
+    prevOrig = s;
   }
 }
 

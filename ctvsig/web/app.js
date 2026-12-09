@@ -100,6 +100,7 @@ $$('#tabs button').forEach((b) => b.addEventListener('click', () => {
 async function boot() {
   meta = await api('/api/meta');
   fillGeos();
+  applyLimits();
   drawer.renderFields('');
   fillTzOptions();
   await loadTemplates();
@@ -108,6 +109,28 @@ async function boot() {
   await refreshRunOptions();
   await loadRuns();
   $('#live').classList.add('on');
+}
+
+/** Server-side limits drive the form: the count box accepts exactly what the
+ * API will take, so an over-cap number is visible before the request. */
+function applyLimits() {
+  const lim = meta.limits || {};
+  const set = (sel, k) => {
+    const v = Number(lim[k]);
+    if (!Number.isFinite(v) || v <= 0) return;
+    const inp = $(sel);
+    if (!inp) return;
+    inp.max = String(v);
+    if (Number(inp.value) > v) inp.value = String(v);
+  };
+  set('#run-count', 'maxCount');
+  set('#run-conc', 'maxConcurrency');
+  set('#run-days', 'maxDays');
+  set('#run-rows', 'maxTaskRows');
+  const c = $('#run-count');
+  if (c && lim.maxCount) c.title = `单条任务上限 ${lim.maxCount} 条（服务端限制）`;
+  const r = $('#run-rows');
+  if (r && lim.maxTaskRows) r.title = `单条任务落盘明细上限 ${lim.maxTaskRows} 条（0 = 不落盘）`;
 }
 
 /** Fill the country datalist behind the geo field and the picker next to it. */

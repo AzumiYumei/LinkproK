@@ -246,7 +246,19 @@ function parseGeos(raw, rawWeights) {
 function startRun(rawDef) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
   if (!def.templateId) return { error: '缺少 templateId', code: 400 };
-  if (!def.count || def.count < 1) return { error: 'count 必须 ≥ 1', code: 400 };
+  const count = Math.floor(Number(def.count));
+  if (!Number.isFinite(count) || count < 1) return { error: 'count 必须 ≥ 1', code: 400 };
+  if (count > CONFIG.maxCount) {
+    return { error: `数量上限 ${CONFIG.maxCount}（当前 ${count}）；超大任务会把进程内存撑爆，请拆成多条任务`, code: 400 };
+  }
+  // every live task holds its slot table (≈12 B/slot) until it ends or is
+  // deleted; sum what the session still holds so N concurrent big tasks
+  // cannot add up past the memory ceiling
+  let liveSlots = 0;
+  for (const r of runs.values()) if (typeof r.snapshot === 'function' && r._at) liveSlots += r._count || 0;
+  if (liveSlots + count > CONFIG.maxLiveSlots) {
+    return { error: `并发槽位预算 ${CONFIG.maxLiveSlots} 已占 ${liveSlots}，再开 ${count} 条超预算；先跑完或删除已停任务，或拆小数量`, code: 400 };
+  }
   const t = templates.find((x) => x.id === def.templateId);
   if (!t) return { error: '模板不存在', code: 404 };
 
@@ -368,7 +380,7 @@ async function route(req, res, url) {
         tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
         brands: Object.keys(geos[cc].model),
       })),
-      limits: { maxConcurrency: CONFIG.maxConcurrency, maxDays: CONFIG.maxDays, defaultTaskRows: CONFIG.defaultTaskRows, maxTaskRows: CONFIG.maxTaskRows },
+      limits: { maxConcurrency: CONFIG.maxConcurrency, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, defaultTaskRows: CONFIG.defaultTaskRows, maxTaskRows: CONFIG.maxTaskRows },
     });
   }
 

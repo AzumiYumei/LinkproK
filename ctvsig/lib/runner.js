@@ -6,9 +6,12 @@
  * which countries, which clock curve (a saved/preset node list or the
  * built-in local-hours shape), anchor timezone, noise, record mode, per-task
  * persist cap. Slots live in flat typed arrays — one timestamp, country
- * index, state byte and retry counter per slot — so a multi-million-slot task
- * costs ~12 bytes per slot instead of a heap object per slot and stays inside
- * the service memory cap.
+ * index (one byte), state byte, retry counter and shell byte per slot — so a
+ * multi-million-slot task costs ~12 bytes per slot and stays inside the
+ * service memory cap. A per-slot device (identity + one-shot markers) exists
+ * only while that slot is in flight or parked for a retry (`_markers`), and
+ * the slot table itself is released when a task finishes, so memory is flat
+ * through the whole life of a task.
  *
  * The timestamp table comes from `schedule.planTask`: the count is spread
  * over civil days of the anchor timezone starting at creation, densified by
@@ -89,12 +92,14 @@ class Run {
     this._geoIdx = null;
     this._state = null;
     this._retries = null;
-    this._countries = [];
     this._countryList = [];
     this._count = 0;
     this._shell = null;
     this._shellBins = Array(SHELLS.length).fill(0);
-    this._markers = [];
+    // per-slot devices (identity + one-shot markers), alive only while a slot
+    // is in flight or parked for a retry — a spent slot drops its entry, so a
+    // task of any length keeps this tiny
+    this._markers = new Map();
     this._maxRetries = 1;
     this._retryList = [];
     this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0, recorded: 0 };
@@ -154,7 +159,7 @@ class Run {
     this._count = n;
     this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
     this._retryList = [];
-    const geoIdx = new Uint16Array(n);
+    const geoIdx = quotaIndex(list.length, weights, n);
     const state = new Uint8Array(n);
     const tries = new Uint8Array(n);
     const defDays = Math.max(0, Math.floor(Number(days) || 0));
@@ -193,13 +198,12 @@ class Run {
     this._tz = plan.tz;
     this._perDay = plan.perDay;
     this.nextAt = plan.instant ? null : base;
-    // country slots by exact integer quota (max-remainder), then shuffled, so
-    // the mix matches the weights without random drift
-    this._countries = quotaSlots(list, weights, n);
-    for (let i = 0; i < n; i++) geoIdx[i] = i;
-    this._shell = buildShells(this.tpl, this._countries);
+    // per-slot one-byte country index (exact quota, shuffled — see quotaIndex)
+    // and per-slot shell drawn by the template's country shell weights; both
+    // flat typed arrays, so the table stays ~12 B per slot at any count
+    this._shell = buildShells(this.tpl, geoIdx, list);
     this._shellBins = binShells(this._shell);
-    this._markers = new Array(n);
+    this._markers = new Map();
     this._at = at;
     this._geoIdx = geoIdx;
     this._state = state;
@@ -328,11 +332,14 @@ class Run {
   }
 
   async _fire(i) {
-    const geo = this._countries[this._geoIdx[i]];
+    const geo = this._countryList[this._geoIdx[i]];
     const shell = SHELLS[this._shell[i]];
     // the device, and its one-shot markers, are made once per slot and reused
-    // by every retry of it: a retry is the same household knocking again
-    let slot = this._markers[i];
+    // by every retry of it: a retry is the same household knocking again. The
+    // entry lives in `_markers` only from here until the slot is done (or
+    // mint fails), so the map holds at most `concurrency` (+retry) devices,
+    // not one per slot of the task.
+    let slot = this._markers.get(i);
     let localHour = 0;
     let identity;
     let reserved;
@@ -349,7 +356,10 @@ class Run {
           ipSource: !this.pool ? undefined : ip ? 'pool' : 'synthetic-dup',
         });
         reserved = undefined;
-        slot = this._markers[i] = { ...newMarkers(this.tpl), identity };
+        // born here, goes when the slot settles (or when the loop folds it
+        // away on an unexpected exit) — a retry is the same household
+        slot = { ...newMarkers(this.tpl), identity };
+        this._markers.set(i, slot);
       }
       identity = slot.identity;
       localHour = schedule.localHourOf(identity.tz);
@@ -420,10 +430,14 @@ class Run {
     });
 
     if (!out.ok && this._retries[i] < this._maxRetries) {
+      // parked: the retry re-announces the same device and markers later
       this._retries[i]++;
       this._at[i] = Date.now() + 400;
       return 'retry';
     }
+    // settled for good: let the device (and its markers) go, so the map never
+    // accumulates one entry per slot of a long task
+    this._markers.delete(i);
     return 'done';
   }
 
@@ -468,6 +482,7 @@ class Run {
           this.stats.done++;
           this.stats.error++;
           this._pending--;
+          this._markers.delete(i); // an unexpected exit must not leak a device
         })
         .finally(() => {
           active.delete(i);
@@ -545,10 +560,9 @@ class Run {
     this._geoIdx = null;
     this._state = null;
     this._retries = null;
-    this._countries = [];
     this._countryList = [];
     this._shell = null;
-    this._markers = [];
+    this._markers = new Map();
     this._retryList = [];
     this._count = 0;
   }
@@ -566,31 +580,76 @@ function newMarkers(tpl) {
   };
 }
 
-/** Integer country quota of `n` slots from `weights`, shuffled in place. */
-function quotaSlots(list, weights, n) {
-  if (!n) return [];
+/** Country index of every slot: the exact integer quota of `n` slots from
+ * `weights` (max-remainder), expanded and shuffled so the mix matches the
+ * weights without random drift. One byte per slot, so a multi-million-slot
+ * task costs megabytes here instead of gigabytes of string references. */
+function quotaIndex(count, weights, n) {
+  const out = new Uint8Array(n);
+  if (!n) return out;
+  const k = Math.max(1, count | 0);
   const ws = weights.map((w) => Math.max(0, Number(w) || 0));
   const total = ws.reduce((a, b) => a + b, 0);
   const scaled = total > 0 ? ws.map((w) => (w / total) * n) : ws.map(() => n / ws.length);
   const quota = schedule.maxRemainder(scaled, n);
-  const out = [];
-  for (let i = 0; i < list.length; i++) for (let k = 0; k < quota[i]; k++) out.push(list[i]);
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
+  let p = 0;
+  for (let c = 0; c < k; c++) for (let m = 0; m < quota[c]; m++) out[p++] = c;
+  for (let a = out.length - 1; a > 0; a--) {
+    const j = Math.floor(Math.random() * (a + 1));
+    const t = out[a];
+    out[a] = out[j];
+    out[j] = t;
   }
   return out;
 }
 
-/** Per-slot shell index. mobile slots get NO_SHELL; a ctv slot whose country
- * offers no shell of the template throws, naming the country. */
-function buildShells(tpl, countries) {
-  const out = new Uint8Array(countries.length);
+/** Shell pool for one country: the intersection of the country's shells and
+ * the template's `os` weights (a plain equal draw when the template has none),
+ * or null when the country offers no shell of the template. */
+function shellPool(tpl, cc) {
+  const avail = schedule.shellsOf(cc);
+  if (!avail.length) return null;
+  const pref = tpl && tpl.os && typeof tpl.os === 'object' ? tpl.os : null;
+  if (pref && Object.keys(pref).length) {
+    const pool = avail
+      .map((shell) => [shell, Math.max(0, Number(pref[shell]) || 0)])
+      .filter(([, w]) => w > 0);
+    if (pool.length) return pool;
+    return null;
+  }
+  return avail.map((shell) => [shell, 1]);
+}
+
+/** Per-slot shell index, drawn from the slot's country and the template's os
+ * weights (a per-slot weighted draw, so a country's mix stays true). mobile
+ * slots get NO_SHELL; a ctv slot whose country offers no shell of the
+ * template throws, naming the country. The country's pool is built once and
+ * drawn per slot, so even a 50M-slot table pays O(1) per slot. */
+function buildShells(tpl, geoIdx, countries) {
+  const out = new Uint8Array(geoIdx.length);
   if ((tpl.kind || 'ctv') === 'mobile') return out.fill(NO_SHELL);
-  for (let i = 0; i < countries.length; i++) {
-    const hit = schedule.pickShell(tpl, countries[i]);
-    if (!hit) throw new Error(`${countries[i]} 没有模板要求的外壳`);
-    out[i] = SHELLS.indexOf(hit.shell);
+  const pools = new Map(); // country index -> [[shellIdx, weight], ...]
+  for (let i = 0; i < geoIdx.length; i++) {
+    const ci = geoIdx[i];
+    let pool = pools.get(ci);
+    if (!pool) {
+      const cc = countries[ci];
+      const list = shellPool(tpl, cc);
+      if (!list) throw new Error(`${cc} 没有模板要求的外壳`);
+      pool = list.map(([shell, w]) => [SHELLS.indexOf(shell), w]);
+      pools.set(ci, pool);
+    }
+    let total = 0;
+    for (const [, w] of pool) total += w;
+    let hit = Math.random() * total;
+    out[i] = pool[pool.length - 1][0];
+    for (const [si, w] of pool) {
+      hit -= w;
+      if (hit < 0) {
+        out[i] = si;
+        break;
+      }
+    }
   }
   return out;
 }
