@@ -547,11 +547,18 @@ function drawSpark(canvas, nodes) {
   const vals = Array.from({ length: 24 }, (_, x) => Math.max(0, curveAt(nodes, x)));
   const max = Math.max(...vals, 0.0001);
   const bw = w / 24;
+  // a compact curve sparkline (no bars) — matches the main charts
+  ctx.beginPath();
   vals.forEach((v, i) => {
-    const bh = (v / max) * (h - 2);
-    ctx.fillStyle = '#4ea1ff';
-    ctx.fillRect(i * bw + 0.5, h - bh, bw - 1, bh);
+    const x = (i + 0.5) * bw;
+    const y = h - 1 - (v / max) * (h - 2);
+    if (i) ctx.lineTo(x, y);
+    else ctx.moveTo(x, y);
   });
+  ctx.strokeStyle = '#4ea1ff';
+  ctx.lineWidth = 1.5;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
 }
 
 function editCurve(c) {
@@ -928,23 +935,80 @@ async function refreshCurvePreview() {
   }
 }
 
-function drawHourBins(ctx, w, h, bins, extra) {
+/**
+ * Hour-of-day line chart. `series` is an ordered list of
+ * `{ values: number[24], color, fill?, label? }`; all series share one scale so
+ * the plan/actual/failed curves are directly comparable. Drawn as smooth
+ * polylines (no bars) with a light area under the first series.
+ */
+function drawHourLines(ctx, w, h, series, opts = {}) {
   ctx.clearRect(0, 0, w, h);
-  const max = Math.max(1, ...bins, ...(extra || []));
-  const plotH = h - 18;
-  const bw = w / 24;
-  const draw = (arr, color, inset) => {
-    arr.forEach((v, i) => {
-      const bh = (v / max) * plotH;
-      ctx.fillStyle = color;
-      ctx.fillRect(i * bw + inset, 2 + plotH - bh, Math.max(1, bw - inset * 2), bh);
-    });
-  };
-  draw(bins, '#3a5677', 1);
-  if (extra && extra.some((v) => v > 0)) draw(extra, '#4ea1ff', 1);
+  const all = [];
+  for (const s of series) for (const v of s.values || []) all.push(Number(v) || 0);
+  const max = Math.max(1, ...all);
+  const padL = opts.padL ?? 6;
+  const padR = 6;
+  const padT = 8;
+  const axisH = 16;
+  const plotW = Math.max(1, w - padL - padR);
+  const plotH = Math.max(1, h - padT - axisH);
+  const xOf = (i) => padL + (i / 23) * plotW;
+  const yOf = (v) => padT + plotH - (v / max) * plotH;
+
+  // faint horizontal grid
+  ctx.strokeStyle = 'rgba(132,150,168,.16)';
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= 3; g++) {
+    const y = padT + (plotH * g) / 3;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + plotW, y);
+    ctx.stroke();
+  }
+
+  for (const s of series) {
+    const vals = s.values || [];
+    if (!vals.some((v) => v > 0)) continue;
+    if (s.fill) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(0), yOf(vals[0] || 0));
+      for (let i = 1; i < 24; i++) ctx.lineTo(xOf(i), yOf(vals[i] || 0));
+      ctx.lineTo(xOf(23), padT + plotH);
+      ctx.lineTo(xOf(0), padT + plotH);
+      ctx.closePath();
+      const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      g.addColorStop(0, s.fill);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.fill();
+    }
+    ctx.beginPath();
+    for (let i = 0; i < 24; i++) {
+      const x = xOf(i);
+      const y = yOf(vals[i] || 0);
+      if (i) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    }
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.width || 1.8;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (s.dashed) ctx.setLineDash([4, 3]);
+    ctx.stroke();
+    if (s.dashed) ctx.setLineDash([]);
+  }
+
   ctx.fillStyle = '#8496a8';
   ctx.font = '9px sans-serif';
-  for (let i = 0; i < 24; i += 3) ctx.fillText(`${i}:00`, i * bw + 1, h - 4);
+  for (let i = 0; i < 24; i += 6) ctx.fillText(`${i}:00`, xOf(i) - 6, h - 4);
+}
+
+/** Back-compat shim: (plan, extra) hour arrays → two line series. */
+function drawHourBins(ctx, w, h, bins, extra) {
+  drawHourLines(ctx, w, h, [
+    { values: bins, color: '#3a5677', fill: 'rgba(78,161,255,.18)' },
+    { values: extra || [], color: '#4ea1ff' },
+  ]);
 }
 
 /* live tasks: several may run at once, each with its own hour canvas and
@@ -1020,20 +1084,28 @@ function buildLiveCard(id) {
     kpis.append(d);
     return { b, label: d.lastChild };
   };
-  // order: 成功 判失败 异常 待发
-  const cells = [['成功', '#37c98a'], ['判失败', '#f0a33a'], ['异常', '#ee5f6d'], ['待发', '']].map(([label]) => {
+  // the three headline numbers the operator watches: planned, delivered, failed
+  const cells = [
+    ['预计发送', '', '#9fc3e8'],
+    ['已发送', '#37c98a', '#37c98a'],
+    ['发送失败', '#f0a33a', '#f0a33a'],
+  ].map(([label, cls, color]) => {
     const c = mk();
     c.label.textContent = label;
+    if (color) c.b.style.color = color;
+    void cls;
     return c;
   });
   const bar = el('div', 'bar');
   const barInner = el('i');
   bar.append(barInner);
+  const legend = el('div', 'chart-legend');
+  legend.innerHTML = '<i class="ln plan"></i>预计 <i class="ln sent"></i>已发送 <i class="ln fail"></i>失败';
   const canvas = el('canvas');
   canvas.height = 120;
   const nextLine = el('div', 'meta');
   const stream = el('ul', 'stream');
-  card.append(head, kpis, bar, canvas, nextLine, stream);
+  card.append(head, kpis, bar, legend, canvas, nextLine, stream);
   card._ui = { title, cells, barInner, canvas, nextLine, stream, meta: null };
   return card;
 }
@@ -1044,42 +1116,73 @@ function updateLiveCard(card, entry) {
   const s = run.stats || {};
   const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
   const days = run.def?.days ?? 0;
-  ui.title.textContent = `${run.name || run.templateName || run.templateId} · ${geoLabel(run.def)} · ${days > 0 ? `铺开 ${run.days || days} 天` : '尽快发'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
-  const left = Math.max(0, (s.total || 0) - (s.done || 0) - (s.skipped || 0));
-  ui.cells[0].b.textContent = s.sent ?? 0;
-  ui.cells[1].b.textContent = s.failed ?? 0;
-  ui.cells[2].b.textContent = s.error ?? 0;
-  ui.cells[3].b.textContent = left;
-  ui.barInner.style.width = `${(((s.done || 0) + (s.skipped || 0)) / Math.max(1, s.total || 1) * 100).toFixed(1)}%`;
+  const titleText = `${run.name || run.templateName || run.templateId} · ${geoLabel(run.def)} · ${days > 0 ? `铺开 ${run.days || days} 天` : '尽快发'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`;
+  if (ui.title.textContent !== titleText) ui.title.textContent = titleText;
+  const done = (s.done || 0) + (s.skipped || 0);
+  const total = s.total || 0;
+  const failed = (s.failed || 0) + (s.error || 0);
+  // cheap numeric guard: writing textContent / width on every 400 ms progress
+  // tick forces style+layout work even when nothing changed
+  if (ui._sig !== `${total}|${s.sent}|${failed}|${done}`) {
+    ui._sig = `${total}|${s.sent}|${failed}|${done}`;
+    ui.cells[0].b.textContent = total;
+    ui.cells[1].b.textContent = s.sent ?? 0;
+    ui.cells[2].b.textContent = failed;
+    ui.barInner.style.width = `${(done / Math.max(1, total) * 100).toFixed(1)}%`;
+  }
   {
-    const dpr = window.devicePixelRatio || 1;
-    const w = ui.canvas.clientWidth || 600;
-    ui.canvas.width = w * dpr;
-    ui.canvas.height = 120 * dpr;
-    const ctx = ui.canvas.getContext('2d');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawHourBins(ctx, w, 120, run.planBins || [], run.actualBins || []);
+    // only repaint when the histograms actually moved (progress events fire
+    // every ~400 ms; the canvas is the most expensive part of the card)
+    const sig = `${(run.planBins || []).join(',')}|${(run.actualBins || []).join(',')}|${(run.failBins || []).join(',')}`;
+    if (ui._chartSig !== sig) {
+      ui._chartSig = sig;
+      const dpr = window.devicePixelRatio || 1;
+      const w = ui.canvas.clientWidth || 600;
+      ui.canvas.width = w * dpr;
+      ui.canvas.height = 120 * dpr;
+      const ctx = ui.canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawHourLines(ctx, w, 120, [
+        { values: run.planBins || [], color: '#3a5677', dashed: true },
+        { values: run.actualBins || [], color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
+        { values: run.failBins || [], color: '#f0a33a' },
+      ]);
+    }
   }
   const next = entry.nextAt || run.nextAt;
-  ui.nextLine.textContent = next
+  const nextText = next
     ? `下一条信号 ${hhmm(next)}（按当地曲线等待）`
     : (isLive(run.state) ? '等待排程…' : '');
-  // stream: newest first, cheap diff via first element identity
+  if (ui.nextLine.textContent !== nextText) ui.nextLine.textContent = nextText;
+  // stream: newest first. Only rebuild when the head item changed; dropping the
+  // oldest row alone is handled by removing the tail instead of a full redraw.
   const want = entry.stream;
   if (ui.stream._n !== want.length || ui.stream._first !== want[0]) {
-    ui.stream.textContent = '';
-    for (const item of want) {
-      const li = el('li');
-      const cls = item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'fail' : 'err';
-      li.append(el('span', 't', item.at || ''), el('span', cls, STATUS_TEXT[item.status] || item.status), el('span', '', `#${item.slot}`), el('span', '', item.geo || ''));
-      if (item.localHour != null) li.append(el('span', '', `当地 ${String(item.localHour).padStart(2, '0')}:00`));
-      if (item.persisted === false) li.append(el('span', 'dimtag', '未落盘'));
-      if (item.problems && item.problems.length) li.append(el('span', 'err', item.problems[0]));
-      ui.stream.append(li);
+    const last = ui.stream.lastElementChild;
+    if (ui.stream._first !== want[0] || !last) {
+      ui.stream.textContent = '';
+      for (const item of want) ui.stream.append(streamRow(item));
+    } else {
+      // an item was prepended: build only the newest ones, drop the overflow
+      const added = want.findIndex((it) => it === ui.stream._first);
+      const fresh = added > 0 ? want.slice(0, added) : [];
+      for (let k = fresh.length - 1; k >= 0; k--) ui.stream.prepend(streamRow(fresh[k]));
+      while (ui.stream.children.length > want.length) ui.stream.lastElementChild.remove();
     }
     ui.stream._n = want.length;
     ui.stream._first = want[0];
   }
+}
+
+/** One row in a live task's signal stream. */
+function streamRow(item) {
+  const li = el('li');
+  const cls = item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'fail' : 'err';
+  li.append(el('span', 't', item.at || ''), el('span', cls, STATUS_TEXT[item.status] || item.status), el('span', '', `#${item.slot}`), el('span', '', item.geo || ''));
+  if (item.localHour != null) li.append(el('span', '', `当地 ${String(item.localHour).padStart(2, '0')}:00`));
+  if (item.persisted === false) li.append(el('span', 'dimtag', '未落盘'));
+  if (item.problems && item.problems.length) li.append(el('span', 'err', item.problems[0]));
+  return li;
 }
 
 /** Action buttons for a task row / detail panel: stop, resume (从停止处继续),
@@ -1129,11 +1232,41 @@ function runMiniButtons(r) {
   return [stop, resume, rerun];
 }
 
+let lastRuns = [];
+let lastRunsSig = '';
+let lastStatsSig = '';
+
 async function loadRuns() {
   const data = await api('/api/runs');
+  lastRuns = data.rows;
+  // skip the whole DOM rebuild when the snapshot is unchanged (the 4 s poll
+  // would otherwise reflow up to 60 rows for nothing)
+  const sig = JSON.stringify(data.rows.map((r) => [r.id, r.state, r.stats.done, r.stats.sent, r.stats.failed, r.stats.error, r.resumable, r.stats.total]));
+  if (sig === lastRunsSig) {
+    syncLiveFromRows(data.rows);
+    return;
+  }
+  lastRunsSig = sig;
+  renderRunsTable(data.rows);
+}
+
+/** Refresh live-card state from a fresh snapshot without touching the table. */
+function syncLiveFromRows(rows) {
+  const known = new Set(rows.map((r) => r.id));
+  for (const id of [...liveRuns.keys()]) if (!known.has(id)) liveRuns.delete(id);
+  for (const r of rows) {
+    const en = liveRuns.get(r.id);
+    if (en) en.run = { ...en.run, ...r };
+    else if (isLive(r.state)) upsertLive(r);
+  }
+  queueRender();
+}
+
+/** Render the "全部任务" table from a run snapshot. */
+function renderRunsTable(rows) {
   const body = $('#runs-tbl tbody');
   body.innerHTML = '';
-  for (const r of data.rows.slice(0, 60)) {
+  for (const r of rows.slice(0, 60)) {
     const tr = el('tr');
     const name = r.name || r.templateName || r.templateId;
     tr.append(
@@ -1159,9 +1292,9 @@ async function loadRuns() {
   }
   // keep the live cards in step: refresh known entries, add new live ones,
   // drop entries for tasks that no longer exist
-  const known = new Set(data.rows.map((r) => r.id));
+  const known = new Set(rows.map((r) => r.id));
   for (const id of [...liveRuns.keys()]) if (!known.has(id)) liveRuns.delete(id);
-  for (const r of data.rows) {
+  for (const r of rows) {
     const en = liveRuns.get(r.id);
     if (en) en.run = { ...en.run, ...r };
     else if (isLive(r.state)) upsertLive(r);
@@ -1220,11 +1353,24 @@ $('#run-curve').addEventListener('change', refreshCurvePreview);
 
 async function loadStatsTable() {
   const data = await api('/api/runs');
+  lastRuns = data.rows;
+  renderStatsTable(data.rows);
+}
+
+/** Render the stats table from a run snapshot (reuses the run page's fetch).
+ * A signature guard keeps the 4 s poll from rebuilding identical rows. */
+function renderStatsTable(rows) {
+  const sig = JSON.stringify(rows.map((r) => [r.id, r.state, r.stats.done, r.stats.sent, r.stats.failed, r.stats.error, r.resumable, r.stats.total]));
+  if (sig === lastStatsSig) {
+    syncDetailButtons(rows);
+    return;
+  }
+  lastStatsSig = sig;
   const body = $('#st-task-tbl tbody');
   body.innerHTML = '';
-  $('#st-count').textContent = `${data.rows.length} 条`;
-  $('#st-empty').classList.toggle('hidden', data.rows.length > 0);
-  for (const r of data.rows) {
+  $('#st-count').textContent = `${rows.length} 条`;
+  $('#st-empty').classList.toggle('hidden', rows.length > 0);
+  for (const r of rows) {
     const done = r.stats.done + r.stats.skipped;
     const tr = el('tr');
     const name = r.name || r.templateName || r.templateId;
@@ -1247,19 +1393,21 @@ async function loadStatsTable() {
     tr.dataset.run = r.id;
     body.append(tr);
   }
-  if (detailId) {
-    const me = data.rows.find((r) => r.id === detailId);
-    if (me) {
-      $('#dt-stop').disabled = !isLive(me.state);
-      const rs = $('#dt-resume');
-      if (rs) {
-        rs.disabled = !me.resumable;
-        rs.title = me.resumable ? '从停止处继续发送剩余信号' : '没有可继续的剩余槽位';
-      }
-      const rr = $('#dt-rerun');
-      if (rr) rr.disabled = isLive(me.state);
-    }
+  if (detailId) syncDetailButtons(rows);
+}
+
+/** Keep the detail pane's action buttons in step with the task's state. */
+function syncDetailButtons(rows) {
+  const me = rows.find((r) => r.id === detailId);
+  if (!me) return;
+  $('#dt-stop').disabled = !isLive(me.state);
+  const rs = $('#dt-resume');
+  if (rs) {
+    rs.disabled = !me.resumable;
+    rs.title = me.resumable ? '从停止处继续发送剩余信号' : '没有可继续的剩余槽位';
   }
+  const rr = $('#dt-rerun');
+  if (rr) rr.disabled = isLive(me.state);
 }
 
 $('#st-refresh').addEventListener('click', loadStatsTable);
@@ -1358,8 +1506,10 @@ async function refreshDetail(reset, more = false) {
   $('#dt-resume').disabled = !run.resumable;
   $('#dt-resume').title = run.resumable ? '从停止处继续发送剩余信号（已完成的不重发）' : '没有可继续的剩余槽位';
   $('#dt-rerun').disabled = isLive(run.state);
+  const s = run.stats || {};
+  $('#dt-total').textContent = s.total ?? 0;
   $('#dt-ok').textContent = sum.ok;
-  $('#dt-fail').textContent = sum.fail;
+  $('#dt-fail').textContent = sum.fail + sum.err;
   $('#dt-err').textContent = sum.err;
   $('#dt-rate').textContent = sum.total ? `${sum.rate}%` : '—';
   $('#dt-lat').textContent = `${sum.latency.avg}ms`;
@@ -1451,8 +1601,9 @@ function fillGeoTable(sel, by) {
   }
 }
 
-/* planned vs actual on the 24-hour chart (plan = what the curve scheduled,
- * actual = what the households' own clocks reported) */
+/* planned vs actual vs failed on the 24-hour chart (plan = what the curve
+ * scheduled, actual = what the households' own clocks reported, fail = the
+ * subset that was judged failed) — three curves on one shared scale */
 function drawTaskCurve(canvas, run, height = 120) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 600;
@@ -1463,27 +1614,18 @@ function drawTaskCurve(canvas, run, height = 120) {
   ctx.clearRect(0, 0, w, height);
   const plan = run.planBins && run.planBins.length ? run.planBins : Array(24).fill(0);
   const actual = run.actualBins && run.actualBins.length ? run.actualBins : Array(24).fill(0);
+  const fail = run.failBins && run.failBins.length ? run.failBins : Array(24).fill(0);
   if (run.instant || (!plan.some((v) => v > 0) && !actual.some((v) => v > 0))) {
     ctx.fillStyle = '#8496a8';
     ctx.font = '11px sans-serif';
     ctx.fillText(run.instant ? '尽快发模式（未按曲线铺开）' : '等待开始…', 8, height / 2);
     return;
   }
-  const max = Math.max(1, ...plan, ...actual);
-  const plotH = height - 18;
-  const bw = w / 24;
-  const draw = (arr, color, inset) => {
-    arr.forEach((v, i) => {
-      const bh = (v / max) * plotH;
-      ctx.fillStyle = color;
-      ctx.fillRect(i * bw + inset, 2 + plotH - bh, Math.max(1, bw - inset * 2), bh);
-    });
-  };
-  draw(plan, '#3a5677', 1);
-  draw(actual, '#4ea1ff', 1);
-  ctx.fillStyle = '#8496a8';
-  ctx.font = '9px sans-serif';
-  for (let i = 0; i < 24; i += 3) ctx.fillText(`${i}:00`, i * bw + 1, height - 4);
+  drawHourLines(ctx, w, height, [
+    { values: plan, color: '#3a5677', dashed: true },
+    { values: actual, color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
+    { values: fail, color: '#f0a33a' },
+  ]);
 }
 
 /* ---------------- SSE ---------------- */
@@ -1507,6 +1649,9 @@ es.onmessage = (ev) => {
     if (en && en.run) {
       en.run.stats = e.stats || en.run.stats;
       if (e.pending != null) en.run.pending = e.pending;
+      if (e.actualBins) en.run.actualBins = e.actualBins;
+      if (e.failBins) en.run.failBins = e.failBins;
+      if (e.planBins && !(en.run.planBins || []).some((v) => v > 0)) en.run.planBins = e.planBins;
       queueRender();
     }
   }
@@ -1546,15 +1691,25 @@ es.onerror = () => $('#live').classList.remove('on');
 
 boot().catch((err) => toast(`启动失败：${err.message}`, true));
 
+// 后台轮询：只在对应页签可见时拉取，避免隐藏页签白跑网络与重绘；SSE 已连上
+// 时实时数据由事件推送，这里的 4s 轮询只做兜底对账。
+let pollTick = 0;
 setInterval(() => {
-  if ($('#tab-run').classList.contains('on')) {
-    loadRuns();
-  }
-  if ($('#tab-stats').classList.contains('on')) {
-    loadStatsTable();
+  if (document.hidden) return;
+  pollTick++;
+  const onRun = $('#tab-run').classList.contains('on');
+  const onStats = $('#tab-stats').classList.contains('on');
+  if (onRun) loadRuns();
+  // the stats table only needs the same snapshot the run page just fetched, so
+  // when both pages could be live we render it from cache instead of a second
+  // request (the two tabs are never visible at once, but the poll may tick
+  // across a tab switch)
+  if (onStats) {
+    if (lastRuns.length) renderStatsTable(lastRuns);
+    else loadStatsTable();
     if (detailId && !$('#task-detail').classList.contains('hidden')) {
       const firstPage = ($('#dt-log-tbl tbody').children.length || 0) <= 100;
-      if (firstPage) refreshDetail(false);
+      if (firstPage && pollTick % 2 === 0) refreshDetail(false);
     }
   }
 }, 4000);

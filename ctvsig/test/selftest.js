@@ -277,9 +277,9 @@ check('成功判据按正文与字段生效', () => {
   assert.strictEqual(template.judge(tj, { status: 200, body: '{"a":{"b":"8"}}' }).ok, false);
 });
 
-/* --- 8b. cache verdict from upstream headers: hit is informational, an
- * error page fails (unless the template opts out) --- */
-check('x-cache 判命中与错误页', () => {
+/* --- 8b. cache verdict from upstream headers: hit is informational, any
+ * x-cache error page is a hard failure (200 + OK body is not enough) --- */
+check('x-cache 判命中与错误页（错误页一律判失败）', () => {
   const t = template.normalize({ name: 'x', url: 'https://a.b', expect: EMPTY });
   const hit = template.judge(t, { status: 200, body: 'ok', headers: { 'x-cache': 'Hit from cloudfront' } });
   assert.strictEqual(hit.ok, true, '命中不算失败');
@@ -288,8 +288,17 @@ check('x-cache 判命中与错误页', () => {
   const err = template.judge(t, { status: 200, body: 'err', headers: { 'x-cache': 'Error from cloudfront' } });
   assert.strictEqual(err.ok, false);
   assert.strictEqual(err.cacheState, 'error');
+  // 200 + OK body must still fail when the CDN says error
+  const errOk = template.judge(t, { status: 200, body: 'OK', headers: { 'x-cache': 'Error from cloudfront' } });
+  assert.strictEqual(errOk.ok, false, 'x-cache error 即使 200 + OK 也判失败');
+  assert.match(errOk.problems.join(' '), /缓存错误页/);
+  // 这是硬规则：模板不能通过 rejectCacheError:false 放行错误页
   const lax = template.normalize({ name: 'x', url: 'https://a.b', rejectCacheError: false, expect: EMPTY });
-  assert.strictEqual(template.judge(lax, { status: 200, body: 'err', headers: { 'x-cache': 'Error from cloudfront' } }).ok, true);
+  assert.strictEqual(template.judge(lax, { status: 200, body: 'OK', headers: { 'x-cache': 'Error from cloudfront' } }).ok, false);
+  // 大小写与措辞变体同样拦截
+  for (const v of ['ERROR', 'error', 'Error from CloudFront', 'Cache Error']) {
+    assert.strictEqual(template.judge(t, { status: 200, body: 'OK', headers: { 'x-cache': v } }).ok, false, v);
+  }
   // 命中叠上真问题仍要失败
   const both = template.judge(t, { status: 500, body: 'x', headers: { 'x-cache': 'Hit from cloudfront' } });
   assert.strictEqual(both.ok, false);

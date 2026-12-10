@@ -404,16 +404,21 @@ function judge(t, res, ctx) {
   }
   const problems = [...top];
   const hdr = res.headers || {};
-  const xcache = String(hdr['x-cache'] || '');
+  const xcache = String(hdr['x-cache'] ?? hdr['X-Cache'] ?? '');
   let cacheState = null;
   if (xcache) {
-    cacheState = 'miss';
-    if (/Error from cloudfront/i.test(xcache)) {
+    // A CDN error page is never a delivered signal, even when it answers 200
+    // with the right body: the request never reached the business endpoint.
+    // This is a hard rule (not a per-template opt-out) — `x-cache: Error…`
+    // always fails the row so a cached error cannot inflate the success count.
+    if (/\berror\b/i.test(xcache)) {
       cacheState = 'error';
-      if (t.rejectCacheError) problems.push('cache error page');
-    } else if (/\bHit\b/i.test(xcache)) {
+      problems.push(`缓存错误页（x-cache: ${xcache.slice(0, 60)}）`);
+    } else if (/\bhit\b/i.test(xcache)) {
       cacheState = 'hit';
       problems.push('cache hit');
+    } else {
+      cacheState = 'miss';
     }
   }
   if (res.error) problems.push(res.error);

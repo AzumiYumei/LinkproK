@@ -250,17 +250,18 @@
           </div>
         </div>
         <div class="kpis">
-          <div><b id="dt-ok">0</b><span>成功</span></div>
-          <div><b id="dt-fail">0</b><span>判失败</span></div>
-          <div><b id="dt-err">0</b><span>异常</span></div>
+          <div><b id="dt-total">0</b><span>预计发送</span></div>
+          <div><b id="dt-ok" class="s-ok">0</b><span>已发送</span></div>
+          <div><b id="dt-fail" class="s-fail">0</b><span>发送失败</span></div>
+          <div><b id="dt-err" class="s-err">0</b><span>其中异常</span></div>
           <div><b id="dt-rate">—</b><span>成功率</span></div>
           <div><b id="dt-lat">0ms</b><span>平均延迟</span></div>
           <div><b id="dt-progress">0/0</b><span>进度</span></div>
         </div>
         <div class="meta" id="dt-meta"></div>
         <div class="row between">
-          <h3>计划 vs 实际（按当地小时）</h3>
-          <span class="hint"><i class="swatch plan"></i>计划 <i class="swatch act"></i>实际 · 横轴＝涉入地区的当地 0–23 时</span>
+          <h3>计划 vs 已发送 vs 失败（按当地小时）</h3>
+          <span class="hint"><i class="swatch plan"></i>预计 <i class="swatch act"></i>已发送 <i class="swatch fail"></i>失败 · 横轴＝涉入地区的当地 0–23 时</span>
         </div>
         <canvas id="dt-curve" height="130"></canvas>
         <div class="meta" id="dt-plan-meta"></div>

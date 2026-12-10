@@ -130,6 +130,8 @@ class Run {
     // are directly comparable on the 24-hour chart
     this.planBins = Array(24).fill(0);
     this.actualBins = Array(24).fill(0);
+    /** failed + errored sends by the household's local hour (subset of actual) */
+    this.failBins = Array(24).fill(0);
     this._rangeStart = 0;
     this._rangeEnd = 0;
     this._instant = false;
@@ -287,6 +289,7 @@ class Run {
       planBins: this.planBins.slice(),
       shellBins: this._shellBins.slice(),
       actualBins: this.actualBins.slice(),
+      failBins: this.failBins.slice(),
       rangeStart: this._rangeStart ? new Date(this._rangeStart).toISOString() : null,
       rangeEnd: this._rangeEnd ? new Date(this._rangeEnd).toISOString() : null,
       tz: this._tz,
@@ -349,7 +352,15 @@ class Run {
     const now = Date.now();
     if (!force && now - this._lastProgress < PROGRESS_MS) return;
     this._lastProgress = now;
-    this._event('progress', { stats: { ...this.stats }, pending: this._pending });
+    // carry the hour histograms so a live card's chart updates with progress
+    // instead of waiting for the 4 s /api/runs poll (3 × 24 small numbers)
+    this._event('progress', {
+      stats: { ...this.stats },
+      pending: this._pending,
+      planBins: this.planBins,
+      actualBins: this.actualBins,
+      failBins: this.failBins,
+    });
   }
 
   /** Queue a signal row for the next stream batch (never one event per row). */
@@ -469,8 +480,10 @@ class Run {
       if (identity) localHour = schedule.localHourOf(identity.tz);
     }
 
-    // actual histogram over the household's own clock
+    // actual histogram over the household's own clock; failures split out so
+    // the panel can plot sent vs failed over the day
     this.actualBins[localHour]++;
+    if (!out.ok) this.failBins[localHour]++;
 
     // recording policy:
     //   'all'  → every row to disk (up to the task's own cap);

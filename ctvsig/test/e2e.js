@@ -228,6 +228,28 @@ const api = (base, p, method = 'GET', body) =>
   const diskLines2 = fs.readFileSync(cfg.CONFIG.ledgerFile, 'utf8').trim().split('\n').filter(Boolean);
   ok('失败行确实写进文件', diskLines2.some((line) => line.includes(brid)), `文件 ${diskLines2.length} 行`);
 
+  // 6c. a 200 + "OK" answer that carries x-cache: Error is a failure, not a send.
+  // Proves the CDN error page cannot inflate the success count end to end.
+  const cacheTpl = await api(base, '/api/templates', 'POST', {
+    name: 'e2e-xcache-error',
+    url: `http://127.0.0.1:${fxPort}/ok?xcache=error`,
+    query: [['cc', '{{geo}}'], ['lang', '{{lang}}']],
+    successStatus: 200,
+    successJson: { status: 'OK' },
+    expect: EMPTY,
+  });
+  const ctid = cacheTpl.data.row?.id;
+  const cacheRun = await api(base, '/api/runs', 'POST', {
+    name: '缓存错误页', templateId: ctid, geoMode: 'US', count: 6, concurrency: 3, retries: 0, days: 0, recordMode: 'all',
+  });
+  const crid = cacheRun.data.run?.id;
+  await waitState(crid, ['finished', 'stopped']);
+  const cDetail = await api(base, `/api/runs/${crid}?limit=50`);
+  ok('x-cache error：200+OK 仍全判失败', cDetail.data.summary.ok === 0 && cDetail.data.summary.fail === 6, JSON.stringify(cDetail.data.summary));
+  ok('x-cache error：明细标缓存错误', cDetail.data.ledger.rows.every((r) => r.cacheState === 'error' && r.status === 'failed'), JSON.stringify(cDetail.data.ledger.rows.map((r) => [r.status, r.cacheState])).slice(0, 200));
+  const cRun = cDetail.data.run;
+  ok('x-cache error：失败直方图与该任务一致', (cRun.failBins || []).reduce((a, b) => a + b, 0) === 6 && (cRun.actualBins || []).reduce((a, b) => a + b, 0) === 6, JSON.stringify({ fail: cRun.failBins, act: cRun.actualBins }));
+
   // 7 clear one task's ledger: rows go, other tasks and the task record stay
   const cleared = await api(base, `/api/runs/${fastId}/ledger`, 'DELETE');
   ok('清空单任务明细', cleared.code === 200 && cleared.data.removed === 20, JSON.stringify(cleared.data));

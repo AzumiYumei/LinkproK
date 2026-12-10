@@ -43,6 +43,8 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 
 **事件节流**：面板信号流按批推送（约每 500ms 一批、每批最多 30 条最新信号），进度事件约每 400ms 才更新一次——200 万条的任务每秒只发少量事件，而不是每信号一条消息，日志与 SSE 都不会被刷爆。
 
+**面板（PC / 手机）**：同一套页面自适应。桌面为双栏布局，窄屏（≤820px）自动单栏、表格在自身容器内横向滚动而不撑破页面，手机（≤520px）下主要按钮通栏、导航可横滑。为降低占用：画布只在直方图变化时重绘、数值只在变化时写 DOM、信号流只增量插入新行、隐藏页签不轮询、系统开启「减少动态效果」时关闭动画。进行中任务卡片固定显示**预计发送 / 已发送 / 发送失败**三个数字，24 小时分布用**曲线图**（预计虚线、已发送实线带浅填充、失败橙色线），任务详情同样三条曲线。
+
 **数量与内存上限**：单条任务数量上限 1.5 亿（`CTVSIG_MAX_COUNT`），超限在创建时即被拒（不会先建表再 OOM）。超过 `CTVSIG_STREAM_FROM`（默认 200 万）槽位的任务自动切换**流式规划器**（`lib/stream.js`）：每次只物化一个 `CTVSIG_STREAM_CHUNK`（默认 200 万，约 24 MB）的时戳块，按各国配额分流后做多路归并，全局仍按时间有序——槽位表不再随任务规模增长，1 亿槽位与 100 槽位的常驻内存同量级。会话内所有在世任务按「物化任务计数量、流式任务计块量」合计，受 `CTVSIG_MAX_LIVE_SLOTS`（默认 1000 万）约束，防止多条大任务叠加。实测（`node --expose-gc test/scale.js`）：规划 1 亿槽位时 prepare 堆增量与全块拉取峰值均在几十 MB 量级，远低于 384 MB 上限；面板数量框的服务端上限经 `/api/meta` 下发，创建前就能看到。
 
 **地址容量与去重**：每个国家的配额先按该国可枚举的住址容量（`geoidentity` 的 `capacity(cc)`，前缀段 × 64516 主机位）钳制，再把溢出量按权重分给仍有余量的国家（`schedule.clampQuota`）。各国用各自的顺序序号做 `index` 取唯一 IP，设备号/家庭号用全局槽位序号做 `deviceSeed` 取唯一 UUID——因此「IP / 设备 / 家庭」在同一任务内都两两不同，即便跨多国混合。26 个市场合计约 3.609 亿个不重复家庭地址，单任务请求 1000 万（乃至 1 亿）都在容量内、零重复；只有请求总量超过总容量时才会回绕并标记 `capped`。
@@ -67,11 +69,11 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 
 判据是写死值比对而不只是「字段在不在」：`af_ip` 必须等于本条的声明 IP（头后面追加 `X-Forwarded-For` 会被同值覆写），`af_ua` 必须等于本条 UA，`af_source_platform`/`af_source_device_category` 也必须等于本条平台/类别。发出去的不一致就直接判失败，并在 `problems` 里点名字段和两侧值。
 
-全部都是 200 + 正文精确 `OK` 判定（模板还带 `rejectCacheError`，正文出现 CloudFront Error 即判失败）。`af_sub1` 每条新生成；`clickid` 每条都带。
+全部都是 200 + 正文精确 `OK` 判定，**且响应头 `x-cache` 含 error 时一律判失败**（不论状态码与正文，也不受模板开关影响）：CDN 错误页根本没到业务端点，200 + `OK` 也不能算发出去。该判定是硬规则，同时拦 `Error from cloudfront`、`ERROR`、`Cache Error` 等写法（大小写不敏感）。`af_sub1` 每条新生成；`clickid` 每条都带。
 
 注意事项：
 
-- 正文出现 CloudFront Error 时即使 200 也算没发出去，看正文而非只看状态码。
+- 响应头 `x-cache` 含 error（如 `Error from cloudfront`）时即使 200、正文是 `OK` 也算没发出去；这是硬判据，模板不能关掉。
 - 每条信号的 `af_sub1`、`clickid` 唯一，别复用已消费的。
 - 旧模板缺 `arm` 时按 `kind` 回填（`mobile→vta`、`ctv→ctv`）并在备注里提示；存一次就补齐了。
 
@@ -102,7 +104,7 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 
 ```
 node test/selftest.js   # 51 项：SDK、电视 UA 识别、时区、调度、流式规划、容量钳制、曲线、账本上限、续跑控制、领取池
-node test/e2e.js        # 78 项：离线起假端点与临时 API 的完整 HTTP 面
+node test/e2e.js        # 81 项：离线起假端点与临时 API 的完整 HTTP 面（含 x-cache error 判失败）
 node --expose-gc test/scale.js   # 规模核验：1 亿槽位流式规划（堆平坦）+ 1000 万唯一身份 + NG 全空间穷举去重
 ```
 

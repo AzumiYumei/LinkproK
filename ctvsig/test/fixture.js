@@ -26,6 +26,9 @@ const server = http.createServer((req, res) => {
     const ip = req.headers['x-forwarded-for'] || '';
     // `delay` (ms, capped): a slow answer for exercising stop/resume paths
     const delay = Math.min(5000, Math.max(0, Number(url.searchParams.get('delay') || 0)));
+    // `xcache=error` answers 200 + OK but with an error page header, so a test
+    // can prove the sender judges it failed rather than counting a 200 as sent
+    const xcache = url.searchParams.get('xcache') || 'Miss from cloudfront';
     const respond = () => {
       // the endpoint behaves like an ad server: rejects an incoherent pair
       if (cc && lang && !lang.includes('-')) {
@@ -34,7 +37,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       seen.push({ cc, lang, ua, ip, at: Date.now() });
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, { 'content-type': 'application/json', 'x-cache': xcache });
       res.end(JSON.stringify({ status: 'OK', cc, lang, ua_ok: ua.startsWith('Mozilla/5.0'), ip_ok: Boolean(ip) }));
     };
     if (delay) setTimeout(respond, delay);
