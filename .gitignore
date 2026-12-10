@@ -3,6 +3,9 @@ node_modules/
 *.tmp
 *.log
 
+# scratch / throwaway artifacts (probes, backups, one-off scripts live here)
+/temp/
+
 # ctvsig runtime state (the tracked starter template set stays in templates.json)
 ctvsig/data/*
 !ctvsig/data/templates.json
