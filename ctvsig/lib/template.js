@@ -94,6 +94,7 @@ function normalize(input = {}) {
     headers: Array.isArray(input.headers) ? input.headers.map(pair) : [],
     bodyType: BODY_TYPES.has(input.bodyType) ? input.bodyType : 'none',
     body: String(input.body || ''),
+    promotions: normPromotions(input.promotions, bad),
     successStatus: input.successStatus == null || input.successStatus === '' ? 200 : Number(input.successStatus),
     successBody: String(input.successBody ?? ''),
     successJson: input.successJson && typeof input.successJson === 'object' ? input.successJson : {},
@@ -183,6 +184,10 @@ function normPlatforms(input, os, bad) {
 }
 
 const CATEGORIES = new Set(['tv', 'set_top_box', 'mobile_phone']);
+
+/** Promotion-pool binding names. A template that declares `promotions` may bind
+ * these; each send resolves to the one promotion the slot drew (see `build`). */
+const PROMO_FIELDS = new Set(['promo_id', 'promo_c', 'promo_deep_link', 'promo_url']);
 /** `category` is only an assertion; the rendered value always comes from the
  * identity. A mobile arm must say mobile_phone (or say nothing). */
 function normCategory(input, kind, bad) {
@@ -192,6 +197,47 @@ function normCategory(input, kind, bad) {
   if (kind === 'mobile' && c === 'set_top_box') bad.push('mobile 臂的 category 不能是 set_top_box');
   if (kind === 'ctv' && c === 'mobile_phone') bad.push('ctv 臂的 category 不能是 mobile_phone');
   return c;
+}
+
+/**
+ * A template's optional promotion pool: a named list of landing links the send
+ * picks from, so one channel signal mixes several dramas instead of a single
+ * hard-coded one. Each row is `{ id, name, c, deep_link_value, url, weight }`:
+ * `c` and `deep_link_value` are the query values that vary per drama, `url` is
+ * the landing page (for the panel/preview), `weight` is the draw share
+ * (default 1; a plain list is an equal draw). A pool with any malformed row is
+ * rejected rather than silently narrowed.
+ */
+function normPromotions(input, bad) {
+  if (input == null) return [];
+  if (!Array.isArray(input)) {
+    bad.push('promotions 必须是数组');
+    return [];
+  }
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < input.length; i++) {
+    const p = input[i];
+    if (!p || typeof p !== 'object') { bad.push(`promotions[${i}] 不是对象`); continue; }
+    const id = String(p.id || '').trim();
+    const c = String(p.c || '').trim();
+    const deep = String(p.deep_link_value ?? p.deepLink ?? '').trim();
+    if (!id) { bad.push(`promotions[${i}] 缺 id`); continue; }
+    if (seen.has(id)) { bad.push(`promotions 重复 id ${id}`); continue; }
+    if (!c || !deep) { bad.push(`promotions ${id} 缺 c 或 deep_link_value`); continue; }
+    seen.add(id);
+    const w = Number(p.weight);
+    out.push({
+      id,
+      name: String(p.name || id).slice(0, 120),
+      c,
+      deep_link_value: deep,
+      url: String(p.url || p.promotionUrl || '').trim(),
+      weight: Number.isFinite(w) && w > 0 ? w : 1,
+    });
+  }
+  if (input.length && !out.length) bad.push('promotions 全部无效');
+  return out;
 }
 
 /** Explicit `expect` replaces the arm default as a whole (no merge); absent
@@ -233,9 +279,46 @@ const CATALOG = new Set(
       Object.keys(HEADER_MAP).map((k) => k.toLowerCase()),
       Object.values(HEADER_MAP).map((k) => k.toLowerCase()),
       Object.keys(sdk.ALIAS).map((k) => k.toLowerCase()),
+      [...PROMO_FIELDS],
     ),
 );
 const isBindable = (name) => CATALOG.has(String(name).toLowerCase());
+
+/**
+ * Draw one promotion from a template's pool for a slot. `index` is the slot's
+ * position (task-stable) and `key` is the task key, so the same slot always
+ * draws the same drama (a retry re-announces one event) while different tasks
+ * mix differently. The draw is weighted by each row's `weight`, so the share of
+ * a drama over a long run follows its weight ("按比例分配"): a large task lands
+ * each row in proportion. With no pool this is `null`.
+ */
+function pickPromotion(t, index = 0, key = 0) {
+  const pool = t && Array.isArray(t.promotions) ? t.promotions : null;
+  if (!pool || !pool.length) return null;
+  if (pool.length === 1) return pool[0];
+  let total = 0;
+  for (const p of pool) total += Number(p.weight) > 0 ? Number(p.weight) : 1;
+  // a 32-bit hash of (index, key) gives a stable, well-spread uniform draw;
+  // scaling it by the total weight then walking the cumulative sum selects a row
+  const h = (Number(index) || 0) ^ (Math.imul(Number(key) | 0, 0x9e3779b1) >>> 0);
+  const u = (Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0) / 4294967296;
+  let x = u * total;
+  for (const p of pool) {
+    x -= Number(p.weight) > 0 ? Number(p.weight) : 1;
+    if (x <= 0) return p;
+  }
+  return pool[pool.length - 1];
+}
+
+/** Bind the drawn promotion's fields onto a record so `{{promo_*}}` resolves. */
+function applyPromotion(rec, promo) {
+  if (!promo) return rec;
+  rec.promo_id = promo.id;
+  rec.promo_c = promo.c;
+  rec.promo_deep_link = promo.deep_link_value;
+  rec.promo_url = promo.url;
+  return rec;
+}
 
 /** Names used by this template, in first-seen order. */
 function usedFields(t) {
@@ -361,11 +444,15 @@ function judge(t, res, ctx) {
   return { ok: problems.length === 0 || problems.every((p) => p === 'cache hit'), problems, cacheState };
 }
 
-/** Sample request rendered with a throwaway identity, for the UI preview. */
+/** Sample request rendered with a throwaway identity, for the UI preview. When
+ * the template has a promotion pool, the first row is bound so the preview
+ * shows a real `/…` (and the pool is echoed for the panel). */
 function preview(t) {
   const identity = sdk.generate({ seed: 12345, kind: t.kind });
+  const promo = pickPromotion(t, 0, 0);
+  if (promo) applyPromotion(identity, promo);
   const req = build(t, identity);
-  return { identity, request: req };
+  return { identity, request: req, promotion: promo || null, promotions: (t.promotions || []).length };
 }
 
 /** Bindable key catalog paired with a sample value, for the binding picker. */
@@ -374,4 +461,4 @@ function keyCatalogSample() {
   return sdk.keys(sdk.generate({ seed: 7 }));
 }
 
-module.exports = { TemplateError, normalize, build, judge, preview, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample, DEFAULT_OS, DEFAULT_EXPECT, BOUND, ARM_KIND, ARMS, PLATFORMS };
+module.exports = { TemplateError, normalize, build, judge, preview, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample, DEFAULT_OS, DEFAULT_EXPECT, BOUND, ARM_KIND, ARMS, PLATFORMS, PROMO_FIELDS, pickPromotion, applyPromotion, normPromotions };

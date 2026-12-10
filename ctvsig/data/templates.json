@@ -410,11 +410,11 @@
       ],
       [
         "c",
-        "linkpro-fb{zshi_2267338}"
+        "{{promo_c}}"
       ],
       [
         "deep_link_value",
-        "home_2267338_0_0_"
+        "{{promo_deep_link}}"
       ],
       [
         "af_dp",
@@ -453,6 +453,64 @@
         "{{clickid}}"
       ]
     ],
+    "promotions": [
+      {
+        "id": "zshi_2267338",
+        "name": "Little Cowgirl and the Rejects · 2267338",
+        "c": "linkpro-fb{zshi_2267338}",
+        "deep_link_value": "home_2267338_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2267338",
+        "weight": 1
+      },
+      {
+        "id": "zshi_2504448",
+        "name": "Dumped at the Altar, Crowned by My Billionaire Sister · 2504448",
+        "c": "linkpro-fb{zshi_2504448}",
+        "deep_link_value": "home_2504448_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2504448",
+        "weight": 1
+      },
+      {
+        "id": "zshi_2504460",
+        "name": "The Aloof Wolf King's Secret Thoughts · 2504460",
+        "c": "linkpro-fb{zshi_2504460}",
+        "deep_link_value": "home_2504460_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2504460",
+        "weight": 1
+      },
+      {
+        "id": "zshi_2504461",
+        "name": "His Plus-Size Ex Is the Don's Wife Now · 2504461",
+        "c": "linkpro-fb{zshi_2504461}",
+        "deep_link_value": "home_2504461_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2504461",
+        "weight": 1
+      },
+      {
+        "id": "zshi_2504465",
+        "name": "Third Wedding, Last Goodbye · 2504465",
+        "c": "linkpro-fb{zshi_2504465}",
+        "deep_link_value": "home_2504465_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2504465",
+        "weight": 1
+      },
+      {
+        "id": "zshi_2504472",
+        "name": "Bully My Brother? Face His Three Powerful Protectors · 2504472",
+        "c": "linkpro-fb{zshi_2504472}",
+        "deep_link_value": "home_2504472_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2504472",
+        "weight": 1
+      },
+      {
+        "id": "zshi_2504477",
+        "name": "My Son Helped My Husband Cheat—with His Teacher · 2504477",
+        "c": "linkpro-fb{zshi_2504477}",
+        "deep_link_value": "home_2504477_0_0_",
+        "url": "https://www.flickreels.net/app-landing_page/2504477",
+        "weight": 1
+      }
+    ],
     "headers": [
       [
         "User-Agent",
@@ -482,7 +540,7 @@
     "successJson": {},
     "successJsonMode": "any",
     "rejectCacheError": true,
-    "notes": "与 flickreels-ctv 只差 pid/c/deep_link_value（Facebook 链路 2267338）。",
+    "notes": "与 flickreels-ctv 只差 pid/c/deep_link_value：Facebook 链路 pid=Social_facebook_linkpro_10448，c/deep_link_value 由 promotions 池按权重逐条抽取（7 部剧：2267338/2504448/2504460/2504461/2504465/2504472/2504477，来自 SignalHub 退场前模板池）。同一槽位恒定抽同一部剧，换任务键整批重打散。权重相同=等概率；导出时改 weight 即按比例分配。",
     "createdAt": "2026-11-30T00:00:00.000Z"
   },
   {

@@ -53,19 +53,35 @@ const TV_PLATFORM = { tizen: 'tizen', webos: 'webos', roku: 'roku', fireos: 'and
 /* ---------- 生成 ---------- */
 
 function makeIdentity(opts = {}) {
-  const r = _.rng(opts.seed);
+  const enumOn = opts.index != null;
+  const runKey = opts.key | 0;
+  const idx = enumOn ? Math.floor(Number(opts.index) || 0) : 0;
+  // 枚举模式的非身份字段用 (index,key) 散列出种子：同序号同键恒定复现，
+  // 换任务键整批重打散；不给 index 时行为与旧版一致（seed 或 Math.random）
+  const seed = opts.seed != null ? opts.seed : enumOn ? _.hash32(`enum:${idx}`, runKey) : null;
+  const r = _.rng(seed);
   const ccIn = opts.country || opts.cc;
   const [cc, p] = geo.weightedCountry(r, ccIn, opts.only);
 
   const cityRow = geo.city(p, r);
   const [cityName, tz, postalPattern, area] = cityRow;
   const lang = geo.locale(p, r);
-  // 段与运营商名取自同一条 ISP 记录，IP 与 isp 字段因此不会不一致
-  const [ispPrefix, ispName] = _.pick(r, p.isp);
-
-  // IP：真实出口优先；否则在该 ISP 段里合成
-  const ip = opts.ip || opts.proxy || _.addressIn(ispPrefix, r);
-  const ipSource = opts.ipSource || (_.isIPv4(opts.ip || opts.proxy) ? 'real' : 'synthetic');
+  // 段与运营商名取自同一条 ISP 记录，IP 与 isp 字段因此不会不一致。
+  // 枚举模式：第 index 个家庭 → 段表里的唯一地址（含运营商名），同任务不重复
+  let ip;
+  let ipSource;
+  let ispName;
+  if (enumOn && !opts.ip && !opts.proxy) {
+    const hit = _.enumerateAddress(p.isp, idx, runKey);
+    ip = hit.ip;
+    ispName = p.isp[hit.row][1];
+    ipSource = opts.ipSource || 'enum';
+  } else {
+    const [ispPrefix, name] = _.pick(r, p.isp);
+    ispName = name;
+    ip = opts.ip || opts.proxy || _.addressIn(ispPrefix, r);
+    ipSource = opts.ipSource || (_.isIPv4(opts.ip || opts.proxy) ? 'real' : 'synthetic');
+  }
 
   let isMobile = (opts.kind || 'ctv') === 'mobile';
   if (opts.kind && opts.kind !== 'mobile' && opts.kind !== 'ctv') throw new Error(`kind 只能是 ctv/mobile，收到 ${opts.kind}`);
@@ -109,7 +125,11 @@ function makeIdentity(opts = {}) {
   category = isMobile ? 'mobile_phone' : opts.category || category || 'tv';
 
   const offset = _.TZ_OFFSET_MIN[tz];
-  const deviceId = _.uuid(r);
+  // 枚举模式：设备/家庭号由「全局唯一序号」(deviceSeed 优先，否则 index) 双射
+  // 推得——同任务不重复、跨任务不重样；IP 用每国序号，设备号用全局序号，避免
+  // 不同国家同一序号撞号
+  const uid = enumOn ? _.uidFromSeed(opts.deviceSeed != null ? opts.deviceSeed : idx, runKey) : null;
+  const deviceId = uid ? uid.device : _.uuid(r);
   const [w, h] = isMobile
     ? _.pick(r, [[360, 800], [360, 780], [393, 873], [412, 915], [720, 1600]])
     : _.pick(r, [[1280, 720], [1366, 768], [1920, 1080], [1920, 1080], [1920, 1080], [2560, 1440], [3840, 2160]]);
@@ -161,12 +181,14 @@ function makeIdentity(opts = {}) {
     ciphers: 'AES-128-GCM',
     display: isMobile ? _.pick(r, ['touch', 'touch', 'none']) : 'none',
     dpr: isMobile ? _.pick(r, [2, 2.5, 3, 3.5]) : 1,
-    household_id: `hh_${_.hex(r, 10)}`,
+    household_id: uid ? uid.household : `hh_${_.hex(r, 10)}`,
     sub1: opts.sub1 || `LNK-${_.hex(r, 12)}`,
     clickid: opts.clickid || _.uuid(r),
     created_at: new Date().toISOString(),
     label: `${cc} ${brand} ${model}`,
     _seed: opts.seed ?? null,
+    _index: enumOn ? idx : null,
+    _key: enumOn ? runKey : null,
   };
 
   // 派生字段同时镜像到它的线上 header 拼写

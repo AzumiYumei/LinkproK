@@ -33,6 +33,9 @@
 const crypto = require('crypto');
 const { sendSignal } = require('./sender');
 const schedule = require('./schedule');
+const template = require('./template');
+const streamLib = require('./stream');
+const { CONFIG } = require('./config');
 
 /** Shells in a fixed order: a slot stores the index, so `shellBins` can count
  * directly. mobile slots use 255. */
@@ -80,6 +83,9 @@ class Run {
     this.id = `run_${Date.now().toString(36)}_${(seq++).toString(36)}`;
     this.def = def;
     this.tpl = template;
+    // a per-task key so a promotion pool mixes dramas differently in each task
+    // while staying slot-stable within one (a retry re-announces the same link)
+    this._key = schedule.sdk.util.hash32(this.id, 0x5f3a) | 0;
     this.identities = identities;
     this.ledger = ledger;
     this.pool = pool || null;
@@ -106,6 +112,13 @@ class Run {
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
+    // streaming mode (count > streamFrom): the slot table is materialized one
+    // block at a time into a sliding window, so a 100M-slot task holds only
+    // ~chunk rows. `_stream` is the plan; `_base` is the absolute index of
+    // window slot 0; `_win` flags a slot parked for retry from a loaded block.
+    this._stream = null;
+    this._base = 0;
+    this._win = null;
     // in-flight slot indices live on the instance so a loop generation
     // resumed after a stop still counts pre-stop signals against the
     // concurrency limit; the cursor survives the seam too, so a resumed loop
@@ -151,18 +164,61 @@ class Run {
    *     next task's.
    */
   prepare() {
-    const { count, retries, days } = this.def;
+    const { retries } = this.def;
     const { list, weights } = geoPlan(this.def);
-    const n = Math.max(0, Math.floor(Number(count) || 0));
+    const n = Math.max(0, Math.floor(Number(this.def.count) || 0));
     const base = Date.now() + 1500;
     this._countryList = list;
-    this._count = n;
     this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
     this._retryList = [];
+    const defDays = Math.max(0, Math.floor(Number(this.def.days) || 0));
+    const streamFrom = Math.max(1, Number(CONFIG.streamFrom) || Infinity);
+
+    // streaming mode: a task too large for a flat table is planned block by
+    // block, so prepare() itself is O(1) in `n` (only the span skeleton and
+    // per-country quotas are built, all tiny)
+    if (n > streamFrom && defDays > 0) {
+      const curve = this.def.curve || {};
+      const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
+      const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
+      const plan = streamLib.planStream({
+        countries: list,
+        weights,
+        count: n,
+        days: defDays,
+        baseMs: base,
+        curve: mode === 'local' ? { mode: 'local' } : { mode, tz: curve.tz || null, nodes },
+        tpl: this.tpl,
+        noise: Math.max(0, Math.min(1, Number(this.def.noise) || 0)),
+      });
+      this._stream = plan;
+      this._base = 0;
+      this._win = null;
+      this._count = plan.n;
+      this._at = null;
+      this._geoIdx = null;
+      this._state = null;
+      this._retries = null;
+      this._shell = null;
+      this.planBins = plan.bins;
+      this._instant = false;
+      this._rangeStart = plan.startMs;
+      this._rangeEnd = plan.endMs;
+      this._tz = plan.tz;
+      this._perDay = plan.bounds.slice(0, -1).map((s, i) => ({ start: s, end: plan.bounds[i + 1], count: null }));
+      this._shellBins = Array(SHELLS.length).fill(0);
+      this.nextAt = base;
+      this._markers = new Map();
+      this.stats.total = plan.n;
+      this._pending = plan.n;
+      this._capped = plan.capped;
+      this._requested = plan.requested;
+      return this;
+    }
+
     const geoIdx = quotaIndex(list.length, weights, n);
     const state = new Uint8Array(n);
     const tries = new Uint8Array(n);
-    const defDays = Math.max(0, Math.floor(Number(days) || 0));
 
     let plan;
     if (defDays <= 0) {
@@ -208,6 +264,7 @@ class Run {
     this._geoIdx = geoIdx;
     this._state = state;
     this._retries = tries;
+    this._count = n;
     this.stats.total = n;
     this._pending = n;
     return this;
@@ -238,6 +295,10 @@ class Run {
       instant: this._instant,
       progress: this.stats.total ? +(done / this.stats.total * 100).toFixed(2) : 0,
       nextAt: this.state === 'running' ? this.nextAt : null,
+      // streaming tasks report the address-space clamp instead of holding a table
+      streaming: Boolean(this._stream),
+      capped: Boolean(this._capped),
+      requested: this._requested != null ? this._requested : this.stats.total,
       // a stopped task keeps its slot table, so it can continue from where it
       // stopped; a released (finished) one cannot
       resumable: this.canResume(),
@@ -259,7 +320,7 @@ class Run {
    * slot table (only a fully drained one releases it), so the remaining slots
    * — parked retries and undispatched ones — can be re-dispatched as-is. */
   canResume() {
-    return this.state === 'stopped' && Boolean(this._at) && this._pending > 0;
+    return this.state === 'stopped' && (Boolean(this._at) || Boolean(this._stream)) && this._pending > 0;
   }
 
   /** Continue a stopped task: re-arm the abort controller and let `run()`
@@ -331,9 +392,37 @@ class Run {
     });
   }
 
-  async _fire(i) {
-    const geo = this._countryList[this._geoIdx[i]];
-    const shell = SHELLS[this._shell[i]];
+  /** Resolve one slot's country + shell + enumeration seed. In streaming mode
+   * the values come from the current block window (materialized on demand);
+   * in flat mode from the parallel tables. */
+  _slotData(i) {
+    if (this._stream) {
+      this._ensureWindow(i);
+      const w = this._win;
+      const j = i - w.start;
+      return { geo: this._countryList[w.geo[j]], shell: SHELLS[w.shell[j]], idx: w.uidx[j], seed: i };
+    }
+    return {
+      geo: this._countryList[this._geoIdx[i]],
+      shell: SHELLS[this._shell[i]],
+      idx: null,
+      seed: i,
+    };
+  }
+
+  /** Ensure the block containing absolute slot `i` is materialized. */
+  _ensureWindow(i) {
+    if (this._win && i >= this._win.start && i < this._win.start + this._win.len) return;
+    const n = this._count;
+    const chunk = Math.max(1, Number(CONFIG.streamChunk) || 2000000);
+    const start = Math.floor(i / chunk) * chunk;
+    const len = Math.min(chunk, n - start);
+    const b = this._stream.block(start, len);
+    this._win = { start, len, at: b.at, geo: b.geo, shell: b.shell, uidx: b.uidx };
+  }
+
+  async _fire(i, data) {
+    const { geo, shell, idx, seed } = data || this._slotData(i);
     // the device, and its one-shot markers, are made once per slot and reused
     // by every retry of it: a retry is the same household knocking again. The
     // entry lives in `_markers` only from here until the slot is done (or
@@ -354,11 +443,14 @@ class Run {
           os: shell,
           ip,
           ipSource: !this.pool ? undefined : ip ? 'pool' : 'synthetic-dup',
+          index: idx,
+          deviceSeed: this._stream ? seed : undefined,
+          key: this._key,
         });
         reserved = undefined;
         // born here, goes when the slot settles (or when the loop folds it
         // away on an unexpected exit) — a retry is the same household
-        slot = { ...newMarkers(this.tpl), identity };
+        slot = { ...newMarkers(this.tpl, i, this._key), identity };
         this._markers.set(i, slot);
       }
       identity = slot.identity;
@@ -429,11 +521,20 @@ class Run {
       localHour,
     });
 
-    if (!out.ok && this._retries[i] < this._maxRetries) {
+    if (!out.ok && !this._stream && this._retries[i] < this._maxRetries) {
       // parked: the retry re-announces the same device and markers later
       this._retries[i]++;
       this._at[i] = Date.now() + 400;
       return 'retry';
+    }
+    // streaming retry: count the attempt and re-park (the loop owns the timing)
+    if (!out.ok && this._stream) {
+      const n = (this._retryCount && this._retryCount.get(i)) || 0;
+      if (n < this._maxRetries) {
+        if (!this._retryCount) this._retryCount = new Map();
+        this._retryCount.set(i, n + 1);
+        return 'retry';
+      }
     }
     // settled for good: let the device (and its markers) go, so the map never
     // accumulates one entry per slot of a long task
@@ -451,6 +552,10 @@ class Run {
     const controller = this.abort;
     this.state = 'running';
     this._event('start', { total: this.stats.total, snapshot: this.snapshot() });
+    if (this._stream) {
+      await this._runStream(controller);
+      return this._finish(controller);
+    }
     const limit = Math.max(1, Math.min(this.def.concurrency || 16, 400));
     const active = this._active; // instance-level: survives the stop/resume seam
     const at = this._at;
@@ -539,6 +644,12 @@ class Run {
     };
 
     await loop();
+    return this._finish(controller);
+  }
+
+  /** Shared tail: record the terminal state and release the table unless the
+   * task stopped (a stopped task keeps its plan so it can resume). */
+  _finish(controller) {
     // a superseded generation (stop landed, resume already started the next
     // loop) must not overwrite the newest state — but the very first
     // generation still reports `finished` for a naturally drained task
@@ -555,6 +666,103 @@ class Run {
     return this.snapshot();
   }
 
+  /**
+   * Streaming dispatcher. A sliding block of `streamChunk` slots is materialized
+   * into `_win` as the cursor advances, so memory stays flat (< one block) no
+   * matter how many slots the task holds. Dispatch order is still a single
+   * ascending cursor over the (globally sorted) merged timeline; a slot parked
+   * for retry remembers its own block data so a retry never reloads a block.
+   */
+  async _runStream(controller) {
+    const limit = Math.max(1, Math.min(this.def.concurrency || 16, 400));
+    const active = this._active;
+    const n = this._count;
+    // parked retries carry their own resolved slot data (they are few — at most
+    // concurrency + 1 — and a retry re-announces the same device)
+    const parked = new Map(); // absolute index -> { data, atMs }
+    let cursor = this._cursor;
+    const inFlight = new Map(); // absolute index -> data (for retries)
+    // a completion wake: when a slot settles the loop is nudged immediately
+    // instead of waiting out the poll interval, so throughput tracks the
+    // send rate rather than the timer
+    let wake = null;
+    const nudge = () => { if (wake) { const w = wake; wake = null; w(); } };
+
+    const launch = (i, data) => {
+      active.add(i);
+      inFlight.set(i, data);
+      this._fire(i, data)
+        .then((outcome) => {
+          if (outcome === 'retry') {
+            parked.set(i, { data, atMs: Date.now() + 400 });
+          } else {
+            this.stats.done++;
+            this._pending--;
+            this._markers.delete(i);
+          }
+        })
+        .catch(() => {
+          this.stats.done++;
+          this.stats.error++;
+          this._pending--;
+          this._markers.delete(i);
+        })
+        .finally(() => {
+          active.delete(i);
+          inFlight.delete(i);
+          this._progress();
+          nudge();
+        });
+    };
+
+    const loop = async () => {
+      for (;;) {
+        if (controller.signal.aborted) return;
+        const now = Date.now();
+        // due retries first — they are few and usually overdue
+        for (const [i, rec] of parked) {
+          if (active.size >= limit) break;
+          if (rec.atMs > now) continue;
+          parked.delete(i);
+          launch(i, rec.data);
+        }
+        // then the sorted timeline
+        while (cursor < n && active.size < limit) {
+          this._ensureWindow(cursor);
+          const t = this._win.at[cursor - this._win.start];
+          if (t > now) break;
+          const data = this._slotData(cursor);
+          cursor++;
+          launch(cursor - 1, data);
+        }
+        this._cursor = cursor;
+        if (!this._pending && active.size === 0 && parked.size === 0) return;
+        // next wake: earliest of the next due slot or a parked retry
+        let next = Infinity;
+        if (cursor < n) {
+          this._ensureWindow(cursor);
+          next = this._win.at[cursor - this._win.start];
+        }
+        for (const rec of parked.values()) if (rec.atMs < next) next = rec.atMs;
+        this.nextAt = next === Infinity ? null : next;
+        const gap = next === Infinity ? 400 : next - Date.now();
+        if (active.size >= limit) {
+          // at the ceiling: wake as soon as a slot settles (or on a short
+          // timer as a safety net), so dispatch tracks the send rate
+          await Promise.race([
+            new Promise((r) => { wake = r; }),
+            this._wait(50),
+          ]);
+        } else {
+          const cap = active.size ? 800 : gap > 60000 ? 30000 : 15000;
+          await this._wait(Math.min(Math.max(120, gap), cap));
+        }
+      }
+    };
+
+    await loop();
+  }
+
   _releaseSlots() {
     this._at = null;
     this._geoIdx = null;
@@ -564,6 +772,8 @@ class Run {
     this._shell = null;
     this._markers = new Map();
     this._retryList = [];
+    this._stream = null;
+    this._win = null;
     this._count = 0;
   }
 }
@@ -572,11 +782,14 @@ class Run {
 const armTag = (arm) => (arm === 'cta_gaid' ? 'ctag' : String(arm || 'ctv').slice(0, 4));
 
 /** One-shot markers for an identity: stable for the whole slot, so a retry
- * re-announces the same event instead of minting a second one. */
-function newMarkers(tpl) {
+ * re-announces the same event instead of minting a second one. When the
+ * template declares a promotion pool, the slot's drama is drawn here too (same
+ * slot → same drama), so one channel signal mixes several landing links. */
+function newMarkers(tpl, slotIndex = 0, key = 0) {
   return {
     sub1: `flk-${armTag(tpl.arm)}-${crypto.randomBytes(5).toString('hex').slice(0, 8)}`,
     clickid: crypto.randomUUID(),
+    promo: template.pickPromotion(tpl, slotIndex, key),
   };
 }
 

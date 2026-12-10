@@ -15,8 +15,13 @@ const https = require('https');
 
 const OUT = path.join(__dirname, '..', 'src', 'prefixes.json');
 const DELAY_MS = 400;
-const PER_COUNTRY = { min: 40, max: 80 };
-const PER_ISP_CAP = 15;
+/** Capacity sizing: one /16 folds to 254×254 host addresses for the enumerator.
+ * A single-country task needs >10M unique households, so the heavy markets must
+ * carry enough prefixes: US 360 × 64516 ≈ 23.2M, and the whole set ≈ 330M.
+ * `PER_ISP_CAP` bounds per-ASN noise; `PER_COUNTRY.max` caps the file size for
+ * the fat markets. Cross-country duplicates are resolved at load (data.js). */
+const PER_COUNTRY = { min: 60, max: 360 };
+const PER_ISP_CAP = 120;
 const ISP_TARGET = 6;
 
 /** 市场 → { 运营商名: ASN }。名字沿用 data.js 里既有的住宅 ISP。 */

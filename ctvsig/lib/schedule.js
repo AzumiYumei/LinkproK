@@ -106,7 +106,7 @@ function tzParts(tz, ms) {
 
 /** Local hour [0..24) of `ms` in `tz` — DST aware. */
 function localHourOf(tz, ms = Date.now()) {
-  return tzParts(tz, ms).h;
+  return clockOf(tz, ms).h;
 }
 
 // micro-cache: planners ask the same zone repeatedly for nearby instants
@@ -493,8 +493,66 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
   return { at, bins, instant: false, startMs: start, endMs: end, tz: tzAnchor, days: bounds.length - 1, perDay };
 }
 
+/** Unique households the SDK can enumerate for `cc` (0 when unknown). */
+function capacityOf(cc) {
+  if (!cc) return 0;
+  try {
+    return sdk.capacity ? sdk.capacity(cc) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Country weights clamped to owned capacity and redistributed to countries with
+ * room. Returns integer quotas (sum = n when total capacity permits, else the
+ * total capacity). `capped` flags a request the address space cannot satisfy. */
+function clampQuota(weights, caps, n) {
+  const k = weights.length;
+  const out = new Array(k).fill(0);
+  const room = caps.map((c) => Math.max(0, Number(c) || 0));
+  let ws = weights.map((w) => Math.max(0, Number(w) || 0));
+  if (!ws.some((w) => w > 0)) ws = ws.map(() => 1);
+  let want = Math.max(0, Math.floor(Number(n) || 0));
+  const totalCap = room.reduce((a, b) => a + b, 0);
+  const capped = want > totalCap;
+  if (capped) want = totalCap;
+  let live = ws.map((w, i) => (room[i] > 0 ? w : 0));
+  // iterative proportional fill: hand each live country its share of what is
+  // still wanted, drop any that hits its cap, repeat until it settles
+  let remaining = want;
+  for (let guard = 0; guard < k + 2 && remaining > 0; guard++) {
+    const totalW = live.reduce((a, b) => a + b, 0);
+    if (!(totalW > 0)) break;
+    let assigned = 0;
+    const next = live.slice();
+    for (let i = 0; i < k; i++) {
+      if (!(next[i] > 0)) continue;
+      const share = (next[i] / totalW) * remaining;
+      const give = Math.min(Math.ceil(share), room[i] - out[i]);
+      if (give > 0) {
+        out[i] += give;
+        assigned += give;
+      }
+      if (out[i] >= room[i]) next[i] = 0;
+    }
+    if (!assigned) break;
+    remaining -= assigned;
+    live = next;
+  }
+  // fix rounding drift (ceil can overshoot): trim the largest holders
+  let over = out.reduce((a, b) => a + b, 0) - want;
+  while (over > 0) {
+    let at = -1;
+    for (let i = 0; i < k; i++) if (out[i] > 0 && (at < 0 || out[i] > out[at])) at = i;
+    if (at < 0) break;
+    out[at]--;
+    over--;
+  }
+  return { quota: out, capped, totalCap };
+}
+
 module.exports = {
   planTask, localHourOf, isValidTz, civilMidnight, dayBounds, addCivilDays,
   anchorTzFor, boundedJitter, buildGroups, primaryZone, maxRemainder, HOUR_MS,
-  pickShell, shellsOf, sdk,
+  pickShell, shellsOf, capacityOf, clampQuota, MIN_SPAN_MS, sdk,
 };

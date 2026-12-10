@@ -41,7 +41,13 @@ function country(cc) {
 
 /**
  * 生成一份身份。
- * @param {object} opts { country, kind, os, ip, seed, only, withFingerprint }
+ *
+ * 枚举模式（index/key）：给每个槽位一个序号，把「序号 × 任务键」经双射映射成
+ * 唯一家庭地址与设备号——大任务里同键不重复、跨任务不重样。index 超出该国
+ * 容量时按模回绕（不再保证唯一，调用方应先比对 `capacity(cc)`）。
+ *
+ * @param {object} opts { country, kind, os, ip, seed, only, withFingerprint,
+ *                        index, key, deviceSeed }
  */
 function generate(opts = {}) {
   return core.makeIdentity(normalizeOpts(opts));
@@ -97,6 +103,12 @@ function prefixes(cc) {
   return p && Array.isArray(p.isp) ? p.isp : [];
 }
 
+/** A country's enumerable household capacity: prefix rows × 64516 usable
+ * hosts per /16. This is the ceiling on non-repeating `index` values. */
+function capacity(cc) {
+  return _.addressSpace(prefixes(cc));
+}
+
 function isKey(name, sample) {
   return keys(sample).some((k) => k.key === String(name).toLowerCase());
 }
@@ -122,6 +134,17 @@ function normalizeOpts(opts = {}) {
   if (opts.category != null) out.category = opts.category;
   if (opts.ipSource != null) out.ipSource = opts.ipSource;
   if (opts.seed != null) out.seed = opts.seed;
+  if (opts.index != null) {
+    const idx = Number(opts.index);
+    if (!Number.isFinite(idx)) throw new Error(`index 必须是数字: ${opts.index}`);
+    out.index = Math.floor(idx);
+  }
+  if (opts.key != null) out.key = Number(opts.key) | 0;
+  if (opts.deviceSeed != null) {
+    const d = Number(opts.deviceSeed);
+    if (!Number.isFinite(d)) throw new Error(`deviceSeed 必须是数字: ${opts.deviceSeed}`);
+    out.deviceSeed = Math.floor(d);
+  }
   if (opts.ip != null) {
     _.isIPv4(opts.ip) || (() => { throw new Error(`不是合法 IPv4: ${opts.ip}`); })();
     out.ip = opts.ip;
@@ -150,6 +173,7 @@ module.exports = {
   countries,
   country,
   prefixes,
+  capacity,
   isRecipeId,
   AVAILABLE,
   HEADER_MAP: core.HEADER_MAP,

@@ -43,7 +43,9 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 
 **事件节流**：面板信号流按批推送（约每 500ms 一批、每批最多 30 条最新信号），进度事件约每 400ms 才更新一次——200 万条的任务每秒只发少量事件，而不是每信号一条消息，日志与 SSE 都不会被刷爆。
 
-**数量与内存上限**：单条任务数量上限 1000 万（`CTVSIG_MAX_COUNT`），超限在创建时即被拒（不会先建表再 OOM）；会话内所有在世任务的槽位合计上限也是 1000 万（`CTVSIG_MAX_LIVE_SLOTS`，含已停可续跑的任务），防止多条大任务叠加。槽位表按 ~12 B/槽位计（时戳 8 B + 国别/外壳/状态/重试各 1 B），1000 万约 120 MB；单任务收尾后整表释放。实测口径：384 MB 上限下 1×1000 万满速峰值 ~357 MB（安全）、2×600 万 ~388 MB（超线），所以会话预算取合计 1000 万这一保守线。面板数量框的服务端上限经 `/api/meta` 下发，创建前就能看到。
+**数量与内存上限**：单条任务数量上限 1.5 亿（`CTVSIG_MAX_COUNT`），超限在创建时即被拒（不会先建表再 OOM）。超过 `CTVSIG_STREAM_FROM`（默认 200 万）槽位的任务自动切换**流式规划器**（`lib/stream.js`）：每次只物化一个 `CTVSIG_STREAM_CHUNK`（默认 200 万，约 24 MB）的时戳块，按各国配额分流后做多路归并，全局仍按时间有序——槽位表不再随任务规模增长，1 亿槽位与 100 槽位的常驻内存同量级。会话内所有在世任务按「物化任务计数量、流式任务计块量」合计，受 `CTVSIG_MAX_LIVE_SLOTS`（默认 1000 万）约束，防止多条大任务叠加。实测（`node --expose-gc test/scale.js`）：规划 1 亿槽位时 prepare 堆增量与全块拉取峰值均在几十 MB 量级，远低于 384 MB 上限；面板数量框的服务端上限经 `/api/meta` 下发，创建前就能看到。
+
+**地址容量与去重**：每个国家的配额先按该国可枚举的住址容量（`geoidentity` 的 `capacity(cc)`，前缀段 × 64516 主机位）钳制，再把溢出量按权重分给仍有余量的国家（`schedule.clampQuota`）。各国用各自的顺序序号做 `index` 取唯一 IP，设备号/家庭号用全局槽位序号做 `deviceSeed` 取唯一 UUID——因此「IP / 设备 / 家庭」在同一任务内都两两不同，即便跨多国混合。26 个市场合计约 3.609 亿个不重复家庭地址，单任务请求 1000 万（乃至 1 亿）都在容量内、零重复；只有请求总量超过总容量时才会回绕并标记 `capped`。
 
 ## FlickReels 模板
 
@@ -55,7 +57,7 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 | `flickreels-cta` | `cta` | mobile UA、点击（`clickid`），不带 `advertising_id` |
 | `flickreels-cta-gaid` | `cta_gaid` | 同 `cta`，另带 `advertising_id={{gaid}}` |
 | `flickreels-ctv` | `ctv` | 电视 UA、`af_xplatform=true` + 72h 回看、`af_source_platform`/`af_source_device_category` |
-| `flickreels-ctv-fb` | `ctv` | 同 CTV，但 `pid`/`c`/`deep_link_value` 走 Facebook 链路（`linkpro-fb` · 2267338） |
+| `flickreels-ctv-fb` | `ctv` | 同 CTV，但 `pid` 走 Facebook 链路（`linkpro-fb`）；`c`/`deep_link_value` 由 `promotions` 池逐条抽取（见下） |
 | `flickreels-ctv-yt` | `ctv` | 同 CTV-Facebook 形态，走 YouTube 链路（`linkpro-yt` · 2268959） |
 
 **臂决定 `kind`**（三个 mobile 臂 → `mobile`，`ctv` → `ctv`）与默认判据，不再手填：
@@ -73,6 +75,16 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 - 每条信号的 `af_sub1`、`clickid` 唯一，别复用已消费的。
 - 旧模板缺 `arm` 时按 `kind` 回填（`mobile→vta`、`ctv→ctv`）并在备注里提示；存一次就补齐了。
 
+### Facebook CTV 剧集推广池（`promotions`）
+
+`flickreels-ctv-fb` 模板带一个 `promotions` 池：SignalHub 退场前模板里的 7 部 FlickReels 短剧（`2267338 / 2504448 / 2504460 / 2504461 / 2504465 / 2504472 / 2504477`），每部含 `id`、`name`、`c`（`linkpro-fb{剧集号}`）、`deep_link_value`（`home_<号>_0_0_`）、落地页 `url` 与 `weight`。发信号时**逐条**从池里抽一部剧，把 `{{promo_c}}` / `{{promo_deep_link}}` 绑进 `c` / `deep_link_value`：
+
+- **确定性**：抽取由 `(槽位序号, 任务键)` 散列决定——同一槽位（含重试）恒定抽同一部剧，换任务整批重打散，不会两条信号串剧；
+- **按比例**：抽取按 `weight` 加权。权重相同=等概率；把某部剧的 `weight` 调大，长任务里它的占比就按比例升高（`template.pickPromotion`）；
+- 模板不写死 `c`/`deep_link_value` 常量，而是绑定 `{{promo_c}}` / `{{promo_deep_link}}`；没有 `promotions` 的模板行为不变（这两键解析为空，等价于旧模板）。
+
+池在 `data/templates.json` 的 `flickreels-ctv-fb.promotions` 里维护；面板保存模板时原样保留，`/api/templates/:id/preview` 与 `/fill` 会渲染出当前抽取到的剧集，方便核对。
+
 ## 字段
 
 | 类别 | 键 |
@@ -89,9 +101,12 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 ## 自测
 
 ```
-node test/selftest.js   # 49 项：SDK、电视 UA 识别、时区、调度、曲线、账本上限、续跑控制、领取池
+node test/selftest.js   # 51 项：SDK、电视 UA 识别、时区、调度、流式规划、容量钳制、曲线、账本上限、续跑控制、领取池
 node test/e2e.js        # 78 项：离线起假端点与临时 API 的完整 HTTP 面
+node --expose-gc test/scale.js   # 规模核验：1 亿槽位流式规划（堆平坦）+ 1000 万唯一身份 + NG 全空间穷举去重
 ```
+
+`scale.js` 分三段给出权威证据：① **流式规划** 1 亿槽位、逐块拉取，堆峰值 < 100MB（与槽位数无关）；② **多地区唯一身份** 1000 万条、每国 20 万抽样精确 Set 零碰撞；③ **穷举去重** 对最小国家 NG 的**全部 2,387,092 个序号**做精确 Set，IP/设备号/家庭号零重复（无抽样）。`feistel32`/`feistel254x254` 的逆置换 10 万次往返验证注入性。运行时调度态的界（`_markers`/`_active` ≤ 并发）由 `test/selftest.js` 的流式用例断言。
 
 `e2e` 离线驱动完整 HTTP 面：保存曲线 → 存模板 → 探针 → 同时开两条任务并断言并存 → 铺开任务不抢跑 → 任务详情统计与明细隔离 → 记录模式 → 内置策略目录（SignalHub 预设）与快照 → 噪声任务 → 落盘上限 → 停止→继续（不重发）→ 重来（按原参数新任务）→ 清空/删除任务。全程不发真实业务信号。
 

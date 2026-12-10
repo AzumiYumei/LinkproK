@@ -19,6 +19,9 @@ async function sendSignal({ tpl, identity, markers, timeout = 25000 }) {
     sub1: (markers && markers.sub1) || `LNK-${require('crypto').randomBytes(6).toString('hex')}`,
     clickid: (markers && markers.clickid) || require('crypto').randomUUID(),
   };
+  // a template with a promotion pool binds the drama this slot drew, so
+  // `{{promo_c}}`/`{{promo_deep_link}}` resolve to one landing link per signal
+  if (markers && markers.promo) template.applyPromotion(fresh, markers.promo);
   const req = template.build(tpl, fresh);
   const headers = { ...req.headers };
   // the chain head must be this signal's own IP: if a stale literal is left in

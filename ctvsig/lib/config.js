@@ -35,18 +35,28 @@ const CONFIG = {
   maxTaskRows: 200000,
   /** Civil days one task may span (window replacement). */
   maxDays: 30,
-  /** Slot cap for one task. Slot tables are flat typed arrays (~12 B/slot:
-   * timestamp 8 B + country/shell/state/tries 1 B each), so prepare() itself
-   * stays small; the danger is the send phase, whose working set adds roughly
-   * a constant +200 MB at full-throttle burst rates. Measured on the 384 MB
-   * service: 1×10M burst peaks at ~357 MB (fits), 2×6M at ~388 MB (does not).
-   * Default 10M keeps the worst measured burst inside the cap; 50M-slot tasks
-   * (the old "if it parses, it fires") are rejected with a clear message. */
-  maxCount: num('CTVSIG_MAX_COUNT', 10000000),
-  /** Live-slot budget across all tasks that still hold a table (running or
-   * stopped-but-resumable): their tables share one process, so the session
-   * total — not any single task — is what must fit the cap. 10M ≈ 1×10M or
-   * 2×5M burst measured safe; 12M measured over the red line. */
+  /** Slot cap for one task. Beyond `streamFrom` slots a task switches to the
+   * span-block streaming planner (lib/stream.js): only one block (`streamChunk`)
+   * of slot rows is materialized at a time, so a 100M-slot task holds the same
+   * ~tens of MB working set as a small one — the flat ~12 B/slot table is what
+   * forced the old 10M cap and cannot be raised by itself (100M × 12 B ≈ 1.2 GB
+   * against a 384 MB envelope). Per-country quotas are also clamped to each
+   * country's enumerable address capacity and the shortfall redistributed, so a
+   * task up to the total owned capacity (≈360.9M across 26 markets) never
+   * repeats an IP; 150M leaves headroom below that ceiling. */
+  maxCount: num('CTVSIG_MAX_COUNT', 150000000),
+  /** Task count at which the runner stops materializing the whole slot table
+   * and starts streaming span blocks. Kept below the old hard cap so every
+   * task above it is memory-flat; smaller tasks keep the classic path. */
+  streamFrom: num('CTVSIG_STREAM_FROM', 2000000),
+  /** Slots per burst-mode stream block (8 B timestamp + 3×1 B geo/shell/state
+   * rows ≈ 11 B/slot, so 2M ≈ 22 MB per block). */
+  streamChunk: num('CTVSIG_STREAM_CHUNK', 2000000),
+  /** Live-slot budget across all tasks that still hold a table or a stream
+   * plan (running or stopped-but-resumable): their tables share one process,
+   * so the session total — not any single task — is what must fit the cap.
+   * A materialized task counts by its count; a streaming task counts by its
+   * block footprint (`streamChunk`), since that is all it can hold. */
   maxLiveSlots: num('CTVSIG_MAX_LIVE_SLOTS', 10000000),
   /** Claim pool (residential IP ledger). `claimMaxPerDay` bounds the file
    * growth per day; each entry is ~45 B, so the default 200k ≈ 9 MB/day and

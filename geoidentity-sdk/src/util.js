@@ -141,7 +141,203 @@ function gmt(offsetMinutes) {
 /** 本机/浏览器 polyfill 用的小对象打散。 */
 const SHADER_HINTS = ['ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)', 'ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)'];
 
+/* ---------- 确定性枚举（无重复家庭地址分配） ---------- */
+
+/**
+ * 稳定的 32 位字符串散列（FNV-1a + 尾部混合），带 salt 出互不相关的种子。
+ * 用作枚举的最小随机性来源：同 (str, salt) 恒定，跨进程一致。
+ */
+function hash32(str, salt = 0) {
+  let h = (2166136261 ^ (salt | 0)) | 0;
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+/** 16 位 Feistel 网络（4 轮 8 位半块）：与 [0, 65536) 一一映射，用于前缀内打散。 */
+function feistel16(i, key = 0) {
+  let L = (i >> 8) & 0xff;
+  let R = i & 0xff;
+  let k = key | 0;
+  for (let round = 0; round < 4; round++) {
+    const f = (Math.imul(R + k + round * 0x9e37, 0x85ebca6b) >>> 11) & 0xff;
+    const t = L ^ f;
+    L = R;
+    R = t;
+    k = (Math.imul(k, 0x9e3779b9) + 0x7f4a7c15 + round) | 0;
+  }
+  return ((L << 8) | R) & 0xffff;
+}
+
+/** feistel16 的逆置换（测试与反查用）。 */
+function unfeistel16(out, key = 0) {
+  const ks = [];
+  let k = key | 0;
+  for (let round = 0; round < 4; round++) {
+    ks.push(k);
+    k = (Math.imul(k, 0x9e3779b9) + 0x7f4a7c15 + round) | 0;
+  }
+  let L = (out >> 8) & 0xff;
+  let R = out & 0xff;
+  for (let round = 3; round >= 0; round--) {
+    const f = (Math.imul(L + ks[round] + round * 0x9e37, 0x85ebca6b) >>> 11) & 0xff;
+    const t = R ^ f;
+    R = L;
+    L = t;
+  }
+  return ((L << 8) | R) & 0xffff;
+}
+
+const gcd = (a, b) => {
+  while (b) {
+    const t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+};
+
+/** 与 n 互质的步进 [1, n-1]，由 key 决定：n 元行置换 `(a*i+b) mod n` 的斜率。 */
+function coprimeStride(n, key) {
+  if (n <= 2) return 1;
+  let a = 1 + (hash32(`stride:${key}`, n) % (n - 1));
+  for (let k = 0; k < n && gcd(a, n) !== 1; k++) a = (a % (n - 1)) + 1;
+  return a;
+}
+
+/**
+ * 把一个 /16（`a.b`）折叠成 254×254 个可用主机位（/24 的 .0/.255 不用）。
+ */
+const HOSTS_PER_PREFIX = 254 * 254;
+
+/** 该前缀表的地址空间大小。 */
+function addressSpace(prefixes) {
+  return (prefixes ? prefixes.length : 0) * HOSTS_PER_PREFIX;
+}
+
+/** 254×254 域上的 4 轮 Feistel（纯整型）：与 [0, 64516) 一一映射。
+ * 不必是做 65536 域的 cycle-walk：域恰好等于主机位数量，双射由结构保证，
+ * 无重试、无保底分支。 */
+function feistel254x254(i, key = 0) {
+  let L = Math.floor(i / 254);
+  let R = i % 254;
+  let k = key | 0;
+  for (let round = 0; round < 4; round++) {
+    const f = ((Math.imul(R + k + round * 0x9e37, 0x85ebca6b) >>> 11) & 0xff) % 254;
+    const t = (L + f) % 254;
+    L = R;
+    R = t;
+    k = (Math.imul(k, 0x9e3779b9) + 0x7f4a7c15 + round) | 0;
+  }
+  return L * 254 + R;
+}
+
+/** feistel254x254 的逆置换（测试与反查用）。 */
+function unfeistel254x254(out, key = 0) {
+  const ks = [];
+  let k = key | 0;
+  for (let round = 0; round < 4; round++) {
+    ks.push(k);
+    k = (Math.imul(k, 0x9e3779b9) + 0x7f4a7c15 + round) | 0;
+  }
+  let L = Math.floor(out / 254);
+  let R = out % 254;
+  for (let round = 3; round >= 0; round--) {
+    const f = ((Math.imul(L + ks[round] + round * 0x9e37, 0x85ebca6b) >>> 11) & 0xff) % 254;
+    const t = (R - f + 254) % 254;
+    R = L;
+    L = t;
+  }
+  return L * 254 + R;
+}
+
+/**
+ * 确定性无重复地址枚举：第 `index` 个家庭 → 前缀表里的一个唯一地址。
+ *
+ * - `[0, space)` 内的不同 index 必得不同地址（行置换、主机位置换都是双射）；
+ * - index ≥ space 时按模回绕（超出物理空间后无法再保证唯一，调用方应先比较容量）；
+ * - 同一 (index, key) 恒定复现，key 不同则整张地址表重新打散（不同任务不重样）。
+ *
+ * 返回 `{ ip, row }`：row 是前缀行号，调用方把运营商名与地址对齐时用它。
+ */
+function enumerateAddress(prefixes, index, key = 0) {
+  const n = prefixes ? prefixes.length : 0;
+  if (!n) throw new Error('前缀表为空，无法枚举地址');
+  const space = n * HOSTS_PER_PREFIX;
+  let idx = Math.floor(Number(index) || 0) % space;
+  if (idx < 0) idx += space;
+  const row0 = idx % n;
+  const off0 = (idx - row0) / n;
+  const row = (coprimeStride(n, key) * row0 + (n === 1 ? 0 : hash32(`row:${key}`, 1) % n)) % n;
+  const o = feistel254x254(off0, key);
+  const c = 1 + Math.floor(o / 254);
+  const d = 1 + (o % 254);
+  return { ip: `${prefixes[row][0]}.${c}.${d}`, row };
+}
+
+/** 32 位域上的 6 轮 Feistel（16 位半块，纯整型）：与 [0, 2^32) 一一映射。 */
+function feistel32(x, key = 0) {
+  let L = (Math.floor((Number(x) || 0) >>> 0) / 65536) >>> 0;
+  let R = (Number(x) || 0) >>> 0 & 0xffff;
+  let k = key | 0;
+  for (let round = 0; round < 6; round++) {
+    const f = (Math.imul((R ^ k) >>> 0, 0x85ebca6b) >>> 16) & 0xffff;
+    const t = (L ^ f) & 0xffff;
+    L = R;
+    R = t;
+    k = (Math.imul(k, 0x9e3779b9) + 0x7f4a7c15 + round) | 0;
+  }
+  return ((L & 0xffff) * 65536 + (R & 0xffff)) >>> 0;
+}
+
+/** feistel32 的逆置换（测试与反查用）。 */
+function unfeistel32(out, key = 0) {
+  const ks = [];
+  let k = key | 0;
+  for (let round = 0; round < 6; round++) {
+    ks.push(k);
+    k = (Math.imul(k, 0x9e3779b9) + 0x7f4a7c15 + round) | 0;
+  }
+  let L = (Math.floor((Number(out) || 0) >>> 0) / 65536) >>> 0 & 0xffff;
+  let R = (Number(out) || 0) >>> 0 & 0xffff;
+  for (let round = 5; round >= 0; round--) {
+    const f = (Math.imul((L ^ ks[round]) >>> 0, 0x85ebca6b) >>> 16) & 0xffff;
+    const t = R ^ f;
+    R = L;
+    L = t;
+  }
+  return ((L & 0xffff) * 65536 + (R & 0xffff)) >>> 0;
+}
+
+/**
+ * 由槽位序号确定地推出一户设备的 device_id 与 household_id：
+ *
+ * - `seed` 是任务内的槽位序号（< 2^32），`key` 是任务键（不同任务 key 不同）；
+ * - 同一 (seed, key) 恒定复现——重试复用同一台设备；不同 seed 必得不同 id，
+ *   因为 device 的前 8 位十六进制来自一个 32 位双射（feistel32），household 同理；
+ * - 版本/变体位按 UUID 规范覆写（只动第 12、16 位十六进制，不破坏注入性）。
+ */
+function uidFromSeed(seed, key = 0) {
+  const s = (Math.floor(Number(seed) || 0) >>> 0);
+  const k = key | 0;
+  const w = [0, 1, 2, 3].map((i) => feistel32(s, k + ((i + 1) * 0x9e37) | 0));
+  const hex8 = (v) => (v >>> 0).toString(16).padStart(8, '0');
+  let h = hex8(w[0]) + hex8(w[1]) + hex8(w[2]) + hex8(w[3]);
+  h = h.slice(0, 12) + '4' + h.slice(13);
+  h = h.slice(0, 16) + '89ab'[(w[0] >>> 28) & 3] + h.slice(17);
+  const device = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  const hh = hex8(feistel32(s, k ^ 0x5bd1e995)) + hex8(feistel32(s, k ^ 0x27d4eb2f)).slice(0, 2);
+  return { device, household: `hh_${hh.slice(0, 10)}` };
+}
+
 module.exports = {
   rng, pick, int, hex, digit, uuid, weighted, fromPattern, addressIn,
   isIPv4, isCC, isIanaTz, TZ_OFFSET_MIN, TZ_ALIAS_APPLE, gmt, SHADER_HINTS,
+  hash32, feistel16, unfeistel16, feistel254x254, unfeistel254x254, feistel32, unfeistel32, uidFromSeed,
+  addressSpace, enumerateAddress, HOSTS_PER_PREFIX, coprimeStride,
 };

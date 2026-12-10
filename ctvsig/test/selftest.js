@@ -608,6 +608,84 @@ check('计划权重与国家对不上即抛错（含 burst 前）', () => {
   assert.strictEqual(ok.at.length, 40);
 });
 
+/* --- 10z. streaming planner: memory-flat, sorted, conserved, clamped --- */
+check('流式规划器：分块有序、总量守恒、按容量钳制', () => {
+  const { planStream } = require('../lib/stream');
+  const tpl = shellTpl({ tizen: 35, webos: 30, roku: 20, fireos: 10, androidtv: 5 });
+  const base = Date.UTC(2026, 11, 3, 5, 30, 0);
+  const p = planStream({ countries: ['US', 'DE'], weights: [3, 1], count: 2400, days: 2, baseMs: base, curve: { mode: 'local' }, tpl, noise: 0.3 });
+  // no giant table: prepare only holds the span skeleton
+  assert.ok(!p.at, '流式计划不应持有整表');
+  assert.strictEqual(p.n, 2400);
+  assert.deepStrictEqual(p.quota, [1800, 600]);
+  // blocks are globally non-decreasing and cover every slot exactly once
+  const times = [];
+  let idx = 0;
+  for (let s = 0; s < p.n; s += 377) {
+    const b = p.block(s, 377);
+    for (let j = 0; j < b.at.length; j++) times.push(b.at[j]);
+    // per-country sequential index must be unique within its country
+  }
+  assert.strictEqual(times.length, 2400);
+  for (let i = 1; i < times.length; i++) assert.ok(times[i] >= times[i - 1], `第 ${i} 个时戳乱序`);
+  assert.strictEqual(p.bins.reduce((a, b) => a + b, 0), 2400, '当地小时直方图守恒');
+  // a country's quota never exceeds its own address capacity
+  const clamped = require('../lib/schedule').clampQuota([1, 1], [100, 50], 400);
+  assert.strictEqual(clamped.quota.reduce((a, b) => a + b, 0), 150);
+  assert.strictEqual(clamped.capped, true, '超出总容量应标记 capped');
+});
+
+check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复', async () => {
+  const { Run } = require('../lib/runner');
+  const { CONFIG } = require('../lib/config');
+  const prevFrom = CONFIG.streamFrom;
+  const prevChunk = CONFIG.streamChunk;
+  CONFIG.streamFrom = 50;
+  CONFIG.streamChunk = 40;
+  try {
+    // unreachable endpoint: every send errors, but the dispatch/counting path
+    // (the thing streaming changes) is exercised end to end
+    const t = template.normalize({
+      name: 'stream', url: 'http://127.0.0.1:1/ok',
+      query: [['cc', '{{geo}}'], ['lang', '{{lang}}']],
+      successStatus: 200, expect: EMPTY,
+    });
+    const l = new Ledger(path.join(tmp, 'stream.jsonl'));
+    const run = new Run({
+      def: { name: 'stream', count: 200, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'all', taskRows: 5000 },
+      template: t, identities: new IdentityStore(), ledger: l, onEvent: () => {},
+    });
+    run.prepare();
+    assert.ok(run._stream, '应进入流式模式');
+    assert.strictEqual(run._count, 200);
+    // compress the plan into the past so the loop drains immediately
+    const plan = run._stream;
+    const orig = plan.block;
+    plan.block = (start, len) => {
+      const b = orig(start, len);
+      for (let i = 0; i < b.at.length; i++) b.at[i] -= 2 * 86400000;
+      return b;
+    };
+    await run.run();
+    assert.strictEqual(run.state, 'finished');
+    assert.strictEqual(run.stats.done, 200, '每槽恰好完成一次');
+    const attempts = run.stats.sent + run.stats.failed + run.stats.error;
+    assert.strictEqual(attempts, 200, `每槽恰好一次尝试，实得 ${attempts}`);
+    // every slot's IP is unique (per-country enumeration, no cross-country reuse)
+    const ips = new Set(l.ringRows(run.id).filter((r) => r.ip).map((r) => r.ip));
+    assert.strictEqual(ips.size, 200, `IP 应全部不同，实得唯一 ${ips.size}`);
+    const devices = new Set(l.ringRows(run.id).filter((r) => r.identity).map((r) => r.identity));
+    assert.strictEqual(devices.size, 200, `设备应全部不同，实得唯一 ${devices.size}`);
+    // per-slot state never accumulates: the device map and in-flight set are
+    // bounded by concurrency, not by slot count (the memory guarantee)
+    assert.ok(run._markers.size <= 8, `设备表应有界，实得 ${run._markers.size}`);
+    assert.ok(run._active.size === 0, `收尾后不应有在飞槽位，实得 ${run._active.size}`);
+  } finally {
+    CONFIG.streamFrom = prevFrom;
+    CONFIG.streamChunk = prevChunk;
+  }
+});
+
 check('buildGroups 权重是一国一权重（不再二次除国家数）', () => {
   const g = schedule.buildGroups(['US', 'CA'], [3, 1]);
   const share = (cc) => g.filter((x) => x.cc === cc).reduce((a, x) => a + x.share, 0);

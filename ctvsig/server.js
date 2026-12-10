@@ -251,12 +251,19 @@ function startRun(rawDef) {
   if (count > CONFIG.maxCount) {
     return { error: `数量上限 ${CONFIG.maxCount}（当前 ${count}）；超大任务会把进程内存撑爆，请拆成多条任务`, code: 400 };
   }
-  // every live task holds its slot table (≈12 B/slot) until it ends or is
-  // deleted; sum what the session still holds so N concurrent big tasks
-  // cannot add up past the memory ceiling
+  // every live task holds either a flat slot table (≈12 B/slot) or, for a
+  // streaming task, one block window (`streamChunk`); sum what the session
+  // still holds so N concurrent big tasks cannot add up past the memory
+  // ceiling. A streaming task counts by its block footprint, not its count.
+  const willStream = count > CONFIG.streamFrom;
+  const footprint = (c) => (willStream ? Math.min(c, CONFIG.streamChunk) : c);
   let liveSlots = 0;
-  for (const r of runs.values()) if (typeof r.snapshot === 'function' && r._at) liveSlots += r._count || 0;
-  if (liveSlots + count > CONFIG.maxLiveSlots) {
+  for (const r of runs.values()) {
+    if (typeof r.snapshot !== 'function') continue;
+    if (r._stream) liveSlots += Math.min(r._count || 0, CONFIG.streamChunk);
+    else if (r._at) liveSlots += r._count || 0;
+  }
+  if (liveSlots + footprint(count) > CONFIG.maxLiveSlots) {
     return { error: `并发槽位预算 ${CONFIG.maxLiveSlots} 已占 ${liveSlots}，再开 ${count} 条超预算；先跑完或删除已停任务，或拆小数量`, code: 400 };
   }
   const t = templates.find((x) => x.id === def.templateId);
@@ -450,6 +457,9 @@ async function route(req, res, url) {
     const body = await readBody(req);
     const cc = body.cc && String(body.cc).toLowerCase() !== 'all' ? String(body.cc) : undefined;
     const identity = sdk.generate({ country: cc, kind: t.kind, seed: Date.now() });
+    // show a real promotion draw so `{{promo_*}}` bindings render in the panel
+    const promo = template.pickPromotion(t, 0, 0);
+    if (promo) template.applyPromotion(identity, promo);
     const built = template.build(t, identity);
     const href = new URL(built.url);
     // values in order, since a template may repeat a key

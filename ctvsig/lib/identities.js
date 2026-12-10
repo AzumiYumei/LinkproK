@@ -36,11 +36,17 @@ class IdentityStore {
       os: opts.os,
       ip: opts.ip,
       ipSource: opts.ipSource,
+      index: opts.index,
+      deviceSeed: opts.deviceSeed,
+      key: opts.key,
     });
-    let rec = null;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      rec = gen();
-      if (!this._seen.has(`${rec.ip}|${rec.ua}`)) break;
+    // enum mode (index/deviceSeed) is a bijection over the address space, so
+    // the IP is unique by construction — no dedup retries, no per-slot Set
+    // churn. Synthetic mode keeps the recent ip|ua guard.
+    const enumMode = opts.index != null || opts.deviceSeed != null;
+    let rec = gen();
+    if (!enumMode) {
+      for (let attempt = 0; attempt < 6 && this._seen.has(`${rec.ip}|${rec.ua}`); attempt++) rec = gen();
     }
     this.remember(rec, opts.used !== false);
     return rec;

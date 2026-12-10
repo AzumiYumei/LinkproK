@@ -435,13 +435,20 @@ const PACKS = MARKETS;
 
 // The generated table is the real announced set, so it leads; a country the
 // generator under-filled is topped up from the hand-written rows until the
-// header has enough entries to make distinct egress look natural.
+// header has enough entries to make distinct egress look natural. A prefix
+// repeated inside one country keeps its first row (the fresh operator name);
+// country populations come out of this pass ready for the ownership pass below.
 const PREFIX_FLOOR = 40;
 for (const [cc, rows] of Object.entries(PREFIXES)) {
   const market = MARKETS[cc];
   if (!market || !Array.isArray(rows) || !rows.length) continue;
-  const seen = new Set(rows.map((r) => r[0]));
-  const merged = rows.slice();
+  const seen = new Set();
+  const merged = [];
+  for (const r of rows) {
+    if (seen.has(r[0])) continue;
+    seen.add(r[0]);
+    merged.push(r);
+  }
   for (const r of market.isp) {
     if (merged.length >= PREFIX_FLOOR) break;
     if (seen.has(r[0])) continue;
@@ -450,6 +457,19 @@ for (const [cc, rows] of Object.entries(PREFIXES)) {
   }
   market.isp = merged;
 }
+
+// A /16 announces in exactly one place: shared prefixes are assigned to their
+// smallest claimant first, then removed from the others, so every address has
+// one owner country (`enumerateAddress` then cannot mint a twin for another
+// country in the same task). Deterministic: length ties break by country code.
+(function assignPrefixOwners() {
+  const order = Object.keys(MARKETS).sort(
+    (a, b) => (MARKETS[a].isp.length - MARKETS[b].isp.length) || (a < b ? -1 : 1),
+  );
+  const owner = new Map();
+  for (const cc of order) for (const r of MARKETS[cc].isp) if (!owner.has(r[0])) owner.set(r[0], cc);
+  for (const cc of order) MARKETS[cc].isp = MARKETS[cc].isp.filter((r) => owner.get(r[0]) === cc);
+})();
 
 /** 城市 → 州/省/大区。城市与 region 必须同源，否则"柏林 + NRW"一眼假。 */
 const CITY_REGION = {
