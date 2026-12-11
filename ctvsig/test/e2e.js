@@ -37,6 +37,7 @@ const api = (base, p, method = 'GET', body) =>
   cfg.CONFIG.ledgerFile = path.join(tmp, 'ledger.jsonl');
   cfg.CONFIG.runsFile = path.join(tmp, 'runs.json');
   cfg.CONFIG.claimIpsFile = path.join(tmp, 'claim-ips.json');
+  cfg.CONFIG.appTemplatesFile = path.join(tmp, 'app-templates.json');
   cfg.CONFIG.port = 0;
 
   const app = require('../server');
@@ -407,6 +408,127 @@ const api = (base, p, method = 'GET', body) =>
   const rerunLive = await api(base, `/api/runs/${srId}/rerun`, 'POST', {});
   ok('进行中拒绝重来', rerunLive.code === 400, JSON.stringify(rerunLive.data));
   await api(base, `/api/runs/${srId}/stop`, 'POST', {});
+
+  // 11c. app templates: one app, arms with their own device shapes, one drama
+  // pool; a run mixes arms and dramas by exact quota and freezes the result
+  const appsRes = await api(base, '/api/app-templates');
+  const seededApp = (appsRes.data.rows || []).find((a) => a.id === 'flickreels');
+  ok('应用模板开机自带 FlickReels', appsRes.code === 200 && Boolean(seededApp), JSON.stringify(appsRes.data).slice(0, 160));
+  ok('FlickReels 含三臂与七部剧', seededApp?.armList?.join('/') === 'ctv/vta/cta' && seededApp.poolSize === 7, JSON.stringify({ arms: seededApp?.armList, pool: seededApp?.poolSize }));
+  const profileOf = (arm) => (seededApp?.armProfiles || []).find((p) => p.arm === arm) || {};
+  ok('三臂形状：CTV 跨平台+电视，VTA 手机，CTA 带 GAID',
+    profileOf('ctv').tv === true && profileOf('ctv').xplatform === true && profileOf('ctv').gaid === false
+    && profileOf('vta').kind === 'mobile' && profileOf('vta').model === true && profileOf('vta').gaid === false
+    && profileOf('cta').gaid === true && profileOf('cta').model === true,
+    JSON.stringify(seededApp?.armProfiles));
+
+  // a fixture-backed app, so a run below hits the local endpoint and no
+  // outside network: CTV (TV device) + VTA (handset), three dramas
+  const fxArm = (kind) => ({
+    enabled: true,
+    method: 'GET',
+    url: `http://127.0.0.1:${fxPort}/ok`,
+    query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}'], ['c', '{{promo_c}}'], ['dl', '{{promo_deep_link}}'], ['pid', 'p_' + kind], ['plat', '{{platform}}'], ['cat', '{{category}}']],
+    headers: [['User-Agent', '{{ua}}']],
+    successStatus: 200,
+    successBody: 'OK',
+    expect: EMPTY,
+    ...(kind === 'ctv' ? { os: { tizen: 1 } } : {}),
+  });
+  const testApp = {
+    id: 'e2e-app',
+    name: 'e2e 应用',
+    app: { name: 'e2e', package: 'com.example.e2e', platform: 'android' },
+    arms: { ctv: fxArm('ctv'), vta: fxArm('mobile') },
+    promotions: [
+      { id: 'zshi_11', number: '11', name: '剧 11', c: 'linkpro-fb{zshi_11}', deep_link_value: 'home_11_0_0_', weight: 1 },
+      { id: 'zshi_12', number: '12', name: '剧 12', c: 'linkpro-fb{zshi_12}', deep_link_value: 'home_12_0_0_', weight: 1 },
+      { id: 'zshi_13', number: '13', name: '剧 13', c: 'linkpro-fb{zshi_13}', deep_link_value: 'home_13_0_0_', weight: 1 },
+    ],
+  };
+  const savedApp = await api(base, '/api/app-templates', 'POST', testApp);
+  ok('保存应用模板', savedApp.code === 200 && savedApp.data.row?.id === 'e2e-app', JSON.stringify(savedApp.data).slice(0, 200));
+
+  const appPrev = await api(base, '/api/app-templates/e2e-app/app-preview', 'POST', { cc: 'us' });
+  ok('三臂预览一次给出各自请求', appPrev.code === 200 && appPrev.data.arms?.length === 2 && appPrev.data.arms.every((a) => a.url.includes('/ok')), JSON.stringify(appPrev.data).slice(0, 240));
+  ok('预览的 CTV 臂带电视 UA、VTA 臂带手机 UA',
+    appPrev.data.arms.find((a) => a.arm === 'ctv')?.headers['User-Agent'] !== appPrev.data.arms.find((a) => a.arm === 'vta')?.headers['User-Agent'],
+    JSON.stringify(appPrev.data.arms.map((a) => [a.arm, a.headers['User-Agent']])));
+
+  const mixPrev = await api(base, '/api/app-templates/e2e-app/mix', 'POST', {
+    count: 40, armWeights: { ctv: 3, vta: 1 }, promotionMix: { zshi_11: 3, zshi_13: 1 },
+  });
+  ok('混合预览给出精确配额',
+    mixPrev.code === 200 && mixPrev.data.arms.find((a) => a.arm === 'ctv').planned === 30
+    && mixPrev.data.arms.find((a) => a.arm === 'vta').planned === 10
+    && mixPrev.data.promotions.length === 2
+    && mixPrev.data.promotions.find((p) => p.id === 'zshi_11').planned === 30,
+    JSON.stringify(mixPrev.data).slice(0, 240));
+  const badMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, promotionMix: { zshi_nope: 1 } });
+  ok('未知剧集被点名拒绝', badMix.code === 400 && /zshi_nope/.test(badMix.data.error), JSON.stringify(badMix.data));
+  // an arm that binds `{{promo_c}}` cannot run on an empty pool: the task must
+  // be refused, not created with `c=` on every row
+  const emptyApp = await api(base, '/api/app-templates', 'POST', {
+    id: 'e2e-empty', name: 'e2e 空池', arms: { ctv: fxArm('ctv') }, promotions: [],
+  });
+  const emptyRun = await api(base, '/api/runs', 'POST', {
+    appTemplateId: 'e2e-empty', geoList: ['US'], geoWeights: [1], count: 2, days: 0,
+  });
+  ok('空剧集池拒绝建任务并点名臂', emptyApp.code === 200 && emptyRun.code === 400 && /剧集池为空/.test(emptyRun.data.error) && /CTV/.test(emptyRun.data.error), JSON.stringify(emptyRun.data));
+  const emptyMix = await api(base, '/api/app-templates/e2e-empty/mix', 'POST', { count: 40, armWeights: { ctv: 1 } });
+  ok('空剧集池的配额预览仍可用', emptyMix.code === 200 && emptyMix.data.promotions.length === 0 && emptyMix.data.arms[0].planned === 40, JSON.stringify(emptyMix.data).slice(0, 200));
+  const emptyProbe = await api(base, '/api/app-templates/e2e-empty/probe', 'POST', { arm: 'ctv' });
+  ok('空剧集池拒绝试发（不发空 c）', emptyProbe.code === 400 && /剧集池为空/.test(emptyProbe.data.error), JSON.stringify(emptyProbe.data));
+  const ghostRun = await api(base, '/api/runs', 'POST', { appTemplateId: 'nope-app', geoList: ['US'], geoWeights: [1], count: 2, days: 0 });
+  ok('未知应用被拒 404', ghostRun.code === 404, JSON.stringify(ghostRun.data));
+  await api(base, '/api/app-templates/e2e-empty', 'DELETE');
+
+  const appRun = await api(base, '/api/runs', 'POST', {
+    name: '应用混合任务', appTemplateId: 'e2e-app', geoList: ['US'], geoWeights: [1], count: 40, concurrency: 10, retries: 0, days: 0,
+    armWeights: { ctv: 3, vta: 1 }, promotionMix: { zshi_11: 3, zshi_13: 1 },
+  });
+  ok('应用任务可创建', appRun.code === 200 && appRun.data.run?.stats.total === 40, JSON.stringify(appRun.data).slice(0, 240));
+  const appRunId = appRun.data.run?.id;
+  ok('任务冻结信号比例与剧集比例',
+    JSON.stringify(appRun.data.run?.def?.armWeights) === '{"ctv":3,"vta":1}'
+    && appRun.data.run?.def?.promotionMix?.length === 2,
+    JSON.stringify({ armWeights: appRun.data.run?.def?.armWeights, promotionMix: appRun.data.run?.def?.promotionMix }));
+  const appFinal = await waitState(appRunId, ['finished', 'stopped'], 120);
+  ok('应用任务跑完', appFinal && appFinal.state === 'finished' && appFinal.stats.done === 40, JSON.stringify(appFinal?.stats));
+  ok('应用任务按比例分臂', appFinal && appFinal.arms.find((a) => a.arm === 'ctv')?.sent === 30 && appFinal.arms.find((a) => a.arm === 'vta')?.sent === 10, JSON.stringify(appFinal?.arms));
+  ok('应用任务按比例分剧', appFinal && appFinal.promotions.find((p) => p.id === 'zshi_11')?.actual === 30, JSON.stringify(appFinal?.promotions));
+  const appDetail = await api(base, `/api/runs/${appRunId}`);
+  const ctvRows = appDetail.data.ledger.rows.filter((r) => r.arm === 'ctv');
+  const vtaRows = appDetail.data.ledger.rows.filter((r) => r.arm === 'vta');
+  ok('明细逐行带臂与剧集', appDetail.data.ledger.total === 40 && ctvRows.length === 30 && vtaRows.length === 10, JSON.stringify({ total: appDetail.data.ledger.total, ctv: ctvRows.length, vta: vtaRows.length }));
+  ok('明细每行 c 参数就是该行剧集的 c', appDetail.data.ledger.rows.every((r) => {
+    const c = new URL(r.request.url).searchParams.get('c');
+    return c === `linkpro-fb{${r.promotion}}`;
+  }), JSON.stringify(appDetail.data.ledger.rows[0]?.request?.url || '').slice(0, 200));
+  ok('明细汇总额外给出按臂与按剧集', appDetail.data.summary.byArm?.ctv?.total === 30 && appDetail.data.summary.byPromotion?.zshi_11?.total === 30, JSON.stringify({ byArm: appDetail.data.summary.byArm, byPromo: appDetail.data.summary.byPromotion }).slice(0, 240));
+  // a TV arm pinned to Tizen must never emit another platform context: the
+  // measured recipe is `af_source_platform=tizen` + `category=tv`, and that is
+  // the whole reason the shell list is locked
+  ok('CTV 槽位只发 Tizen/tv 上下文',
+    ctvRows.length === 30 && ctvRows.every((r) => {
+      const q = new URL(r.request.url).searchParams;
+      return q.get('plat') === 'tizen' && q.get('cat') === 'tv';
+    }) && vtaRows.every((r) => new URL(r.request.url).searchParams.get('cat') === 'mobile_phone'),
+    JSON.stringify(ctvRows.slice(0, 2).map((r) => new URL(r.request.url).searchParams.toString())).slice(0, 240));
+
+  // the app can be deleted; its task must still be rerunnable from the frozen
+  // arm templates + drama mix (no library lookup)
+  await api(base, '/api/app-templates/e2e-app', 'DELETE');
+  const rerunApp = await api(base, `/api/runs/${appRunId}/rerun`, 'POST', {});
+  ok('应用任务可重来（应用已删除也不受影响）', rerunApp.code === 200 && rerunApp.data.run?.stats.total === 40, JSON.stringify(rerunApp.data).slice(0, 240));
+  ok('重来保持原臂与剧集', rerunApp.data.run?.arms?.find((a) => a.arm === 'ctv')?.planned === 30 && rerunApp.data.run?.promotions?.find((p) => p.id === 'zshi_11')?.planned === 30, JSON.stringify(rerunApp.data.run?.arms));
+  await waitState(rerunApp.data.run?.id, ['finished', 'stopped'], 120);
+
+  // app probe: the arm must be named; an unknown arm is refused before sending
+  const pNoArm = await api(base, '/api/app-templates/flickreels/probe', 'POST', {});
+  ok('应用试发必须点名臂', pNoArm.code === 400 && /ctv/.test(pNoArm.data.error), JSON.stringify(pNoArm.data));
+  const pBadArm = await api(base, '/api/app-templates/flickreels/probe', 'POST', { arm: 'banner' });
+  ok('未知臂被拒', pBadArm.code === 400, JSON.stringify(pBadArm.data));
 
   // 12. restart persistence: task records survive, live tasks come back as
   // interrupted, ledger rows of finished tasks remain readable

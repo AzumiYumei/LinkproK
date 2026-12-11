@@ -136,7 +136,7 @@ function take(zone) {
  * so the runner's single-cursor dispatch works unchanged. `geo` indexes the
  * frozen country list; `shell` indexes `SHELLS` (or NO_SHELL for mobile).
  */
-function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise = 0 }) {
+function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise = 0, mobileSlot = null }) {
   const n = Math.max(0, Math.floor(Number(count) || 0));
   const list = (countries && countries.length ? countries : ['US']).map((c) => String(c).toUpperCase());
   const ws = Array.isArray(weights) && weights.length === list.length
@@ -192,6 +192,7 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
   const shellFor = (ccIdx, i) => {
     const cc = list[ccIdx];
     if ((tpl.kind || 'ctv') === 'mobile') return NO_SHELL;
+    if (mobileSlot && mobileSlot(i)) return NO_SHELL;
     let pool = shellPools.get(ccIdx);
     if (pool === undefined) {
       const avail = schedule.shellsOf(cc);

@@ -28,7 +28,26 @@
       <div class="card">
         <h2>新建任务</h2>
         <label>任务名（可选）<input id="run-name" placeholder="如 US 晚间补量"></label>
-        <label>模板<select id="run-template"></select></label>
+        <label>信号来源<select id="run-template"></select></label>
+        <div id="run-mix" class="mix-box hidden">
+          <div class="row between">
+            <h4>信号比例</h4>
+            <span class="row" style="margin:0">
+              <button type="button" class="mini" id="mix-arm-even">均分</button>
+            </span>
+          </div>
+          <div class="row mix-arms" id="run-mix-arms"></div>
+          <div class="row between">
+            <h4>剧集比例</h4>
+            <span class="row" style="margin:0">
+              <button type="button" class="mini" id="mix-even">均分</button>
+              <button type="button" class="mini" id="mix-all">全选</button>
+              <button type="button" class="mini" id="mix-pool-weight">按池权重</button>
+            </span>
+          </div>
+          <div id="run-mix-pool" class="mix-pool"></div>
+          <p class="hint" id="run-mix-hint"></p>
+        </div>
         <div id="run-fill" class="fill-box"></div>
         <div class="row">
           <label>地区<select id="run-geo" title="快速选择；选中即写入右侧的「地区 / 权重」字段，多地区直接在字段里用逗号写"></select></label>
@@ -155,10 +174,44 @@
 
   <!-- ============ 模板 ============ -->
   <section id="tab-tpl" class="tab">
+    <div class="card">
+      <div class="row between">
+        <h2>应用模板 <span class="pill" id="app-count">0 个应用</span></h2>
+        <div class="row" style="margin:0">
+          <select id="app-list" class="narrow" style="min-width:180px"></select>
+          <button id="app-new" class="mini">新建应用</button>
+          <button id="app-del" class="mini danger">删除应用</button>
+        </div>
+      </div>
+      <p class="hint">一个应用 = 一个模板：内置 CTV / VTA / CTA 三种信号臂，共用同一批剧集参数；任务里分配信号比例与剧集比例。</p>
+      <div class="row">
+        <label>应用名<input id="a-name" placeholder="如 FlickReels"></label>
+        <label>包名<input id="a-package" placeholder="com.example.app" spellcheck="false"></label>
+        <label>平台<select id="a-platform"><option>android</option><option>ios</option></select></label>
+      </div>
+      <div class="grid3 arm-cards" id="app-arms"></div>
+      <div class="row between" style="margin-top:10px">
+        <h3 style="margin:0">剧集池（CTV/VTA/CTA 共用）</h3>
+        <button id="app-pool-add" class="mini">+ 剧集</button>
+      </div>
+      <div id="app-pool" class="pool-editor"></div>
+      <div class="row" style="margin-top:10px">
+        <button id="app-save" class="primary">保存应用模板</button>
+        <button id="app-preview" class="mini">预览三臂请求</button>
+      </div>
+      <div class="row">
+        <span class="hint" style="margin:0">实发一次（每个臂各发一条）：</span>
+        <button class="mini app-probe" data-arm="ctv">试发 CTV</button>
+        <button class="mini app-probe" data-arm="vta">试发 VTA</button>
+        <button class="mini app-probe" data-arm="cta">试发 CTA</button>
+      </div>
+      <p id="app-msg" class="msg"></p>
+      <pre id="app-preview-out" class="preview hidden"></pre>
+    </div>
     <div class="grid2 wide-left">
       <div class="card">
         <div class="row between">
-          <h2>模板</h2>
+          <h2>单臂模板（旧版）</h2>
           <select id="tpl-list"></select>
         </div>
         <div id="tpl-form">
@@ -270,7 +323,13 @@
             <h3>按地区</h3>
             <table class="tbl" id="dt-geo"><thead><tr><th>地区</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
           </div>
+          <div>
+            <h3>按信号臂</h3>
+            <table class="tbl" id="dt-arm"><thead><tr><th>信号</th><th>预计</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
+          </div>
         </div>
+        <h3>按剧集</h3>
+        <table class="tbl" id="dt-promo"><thead><tr><th>剧集</th><th>预计</th><th>已发</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
       </div>
       <div class="card">
         <div class="row between">
@@ -278,7 +337,7 @@
           <span class="hint" id="dt-scope"></span>
         </div>
         <table class="tbl" id="dt-log-tbl">
-          <thead><tr><th>时间</th><th>状态</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
+          <thead><tr><th>时间</th><th>状态</th><th>信号</th><th>剧集</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="row"><button id="dt-more">更多</button></div>

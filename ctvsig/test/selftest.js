@@ -955,6 +955,319 @@ check('磁盘水位保护阻止落盘', () => {
 
 /* --- 13d-legacy. curve store: save, edit in place, remove (removed; see 10h/11) --- */
 
+/* --- 14. app templates: one app, several arms, one drama pool --- */
+const appTemplate = require('../lib/apptemplate');
+const seedApps = require('../lib/seed-apps');
+const mixLib = require('../lib/mix');
+
+const seedApp = () => appTemplate.normalizeApp(seedApps.flickreels());
+
+check('应用模板：三条臂各自带正确的设备形状与判定', () => {
+  const app = seedApp();
+  assert.deepStrictEqual(appTemplate.availableArms(app), ['ctv', 'vta', 'cta']);
+  const ctv = appTemplate.armToTemplate(app, 'ctv');
+  const vta = appTemplate.armToTemplate(app, 'vta');
+  const cta = appTemplate.armToTemplate(app, 'cta');
+  assert.strictEqual(ctv.kind, 'ctv', 'CTV 臂必须是电视');
+  assert.strictEqual(vta.kind, 'mobile');
+  assert.strictEqual(cta.kind, 'mobile');
+  // CTV: cross-platform + TV fields, no device ids
+  const cq = new Map(ctv.query);
+  assert.strictEqual(cq.get('af_xplatform'), 'true');
+  assert.strictEqual(cq.get('af_xplatform_vt_lookback'), '72h');
+  assert.ok(!cq.has('advertising_id') && !cq.has('af_model'), 'CTV 不应带设备 ID / 机型');
+  assert.deepStrictEqual(ctv.expect.forbid.sort(), ['advertising_id', 'af_model', 'af_os_version', 'af_uid', 'gps_adid']);
+  // VTA: handset UA + model/os, no cross-platform
+  const vq = new Map(vta.query);
+  assert.ok(vq.has('af_model') && vq.has('af_os_version'));
+  assert.ok(!vq.has('af_xplatform') && !vq.has('advertising_id'));
+  // CTA: GAID + handset fields + redirect=false
+  const aq = new Map(cta.query);
+  assert.strictEqual(aq.get('advertising_id'), '{{gaid}}');
+  assert.strictEqual(aq.get('redirect'), 'false');
+  assert.ok(cta.expect.require.includes('advertising_id'), 'CTA 判定必须要求 GAID');
+  assert.ok(cta.expect.bound.includes('advertising_id'));
+  // the seed pool is the seven Facebook dramas
+  assert.strictEqual(app.promotions.length, 7);
+  assert.ok(app.promotions.every((p) => p.c.startsWith('linkpro-fb{zshi_')));
+});
+
+check('应用模板：CTV 臂与 SignalHub 已验证配方逐参数一致（Tizen 上下文、无 clickid）', () => {
+  const app = seedApp();
+  const t = appTemplate.armToTemplate(app, 'ctv');
+  // the exact parameter names/order of the measured recipe (after the three
+  // values the task fills: c, deep link, af_sub1/af_ip/af_ua)
+  assert.deepStrictEqual(
+    t.query.map(([k]) => k),
+    ['af_xp', 'pid', 'c', 'deep_link_value', 'af_dp', 'af_sub1',
+      'af_viewthrough_lookback', 'af_ip', 'af_ua', 'af_xplatform',
+      'af_xplatform_vt_lookback', 'af_source_platform', 'af_source_device_category'],
+  );
+  const q = new Map(t.query);
+  assert.strictEqual(q.get('pid'), 'Social_facebook_linkpro_10448');
+  assert.strictEqual(q.get('af_dp'), 'playletszyhw://');
+  assert.strictEqual(q.get('af_viewthrough_lookback'), '24h');
+  assert.strictEqual(q.get('af_xplatform'), 'true');
+  assert.strictEqual(q.get('af_xplatform_vt_lookback'), '72h');
+  // the recipe's only other substitutions are af_sub1, af_ip and af_ua
+  assert.strictEqual(q.get('af_sub1'), '{{sub1}}');
+  assert.strictEqual(q.get('af_ip'), '{{ip}}');
+  assert.strictEqual(q.get('af_ua'), '{{ua}}');
+  // a click id belongs to the click arm, not this measured impression
+  assert.ok(!q.has('clickid'), 'CTV 已验证配方里没有 clickid');
+  // headers match the recipe: UA + Accept + language + XFF synced to af_ip
+  assert.deepStrictEqual(t.headers.map(([k]) => k), ['User-Agent', 'Accept', 'Accept-Language', 'X-Forwarded-For']);
+  assert.strictEqual(new Map(t.headers).get('Accept'), 'text/html');
+  assert.strictEqual(new Map(t.headers).get('X-Forwarded-For'), '{{ip}}');
+  // the measured context is Tizen: every country must only draw that shell,
+  // or af_source_platform/category would no longer match what was verified
+  assert.deepStrictEqual(t.os, { tizen: 1 });
+  for (const cc of sdk.geo.ccList()) {
+    for (let k = 0; k < 6; k++) {
+      const pick = schedule.pickShell(t, cc, false, () => k / 6 + 0.01);
+      assert.strictEqual(pick && pick.shell, 'tizen', `${cc} 只应抽到 Tizen`);
+    }
+  }
+  // …and a Tizen identity renders the platform/category the recipe expects
+  const id = sdk.generate({ country: 'US', kind: 'ctv', os: 'tizen', seed: 4 });
+  assert.strictEqual(id.platform, 'tizen');
+  assert.strictEqual(id.category, 'tv');
+});
+
+check('应用模板：剧集池按任务比例裁剪，未列出的不发送', () => {
+  const app = seedApp();
+  const arm = appTemplate.poolWithMix(app, 'ctv', [
+    { id: 'zshi_2504460', weight: 3 },
+    { id: 'zshi_2504472', weight: 1 },
+  ]);
+  assert.deepStrictEqual(arm.map((p) => p.id), ['zshi_2504460', 'zshi_2504472'], '未列出的剧集应从本任务池里消失');
+  assert.deepStrictEqual(arm.map((p) => p.weight), [3, 1]);
+  assert.strictEqual(appTemplate.poolWithMix(app, 'ctv', []).length, 7, '空比例沿用池内权重');
+  const bad = [];
+  const mix = appTemplate.normalizePromotionMix({ zshi_2504460: 2, zshi_nope: 1 }, app, bad);
+  assert.deepStrictEqual(mix, [{ id: 'zshi_2504460', weight: 2 }]);
+  assert.ok(bad.some((m) => m.includes('zshi_nope')), '未知剧集必须被点名');
+  const badZero = [];
+  appTemplate.normalizePromotionMix({ zshi_2504460: 0 }, app, badZero);
+  assert.ok(badZero.some((m) => m.includes('0')), '权重 0 应提示直接删除而不是静默不发');
+  // no explicit mix → the pool's own weights, never an empty task pool
+  assert.strictEqual(appTemplate.normalizePromotionMix(null, app).length, 7);
+});
+
+check('应用模板：信号比例精确配额（长任务误差 < 1 条）', () => {
+  const app = seedApp();
+  const plan = appTemplate.mixPlan(app, 240, { ctv: 2, vta: 1, cta: 1 });
+  assert.deepStrictEqual(plan.counts, { ctv: 120, vta: 60, cta: 60 });
+  const odd = appTemplate.mixPlan(app, 10, { ctv: 1, vta: 1, cta: 1 });
+  assert.deepStrictEqual(Object.values(odd.counts).reduce((a, b) => a + b, 0), 10, '配额之和必须等于总量');
+  assert.deepStrictEqual(Object.values(odd.counts).sort(), [3, 3, 4]);
+  const single = appTemplate.mixPlan(app, 7, { vta: 1 });
+  assert.deepStrictEqual(single.counts, { ctv: 0, vta: 7, cta: 0 }, '只选一条臂时全部槽位归它');
+  // no weights at all → every available arm at 1
+  const dflt = appTemplate.normalizeArmMix(null, app);
+  assert.deepStrictEqual(dflt, { ctv: 1, vta: 1, cta: 1 });
+  const bad = [];
+  appTemplate.normalizeArmMix({ ctv: 1, nope: 2 }, app, bad);
+  assert.ok(bad.some((m) => m.includes('nope')), '未知臂必须被点名');
+});
+
+async function appRunMix() {
+  const { Run } = require('../lib/runner');
+  const port = fixture.address().port;
+  const app = appTemplate.normalizeApp({
+    id: 'mixapp',
+    name: '混合应用',
+    arms: {
+      ctv: { url: `http://127.0.0.1:${port}/ok`, kind: 'ctv', query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}'], ['c', '{{promo_c}}']], headers: [['User-Agent', '{{ua}}']], os: { tizen: 1, roku: 1 }, expect: EMPTY },
+      vta: { url: `http://127.0.0.1:${port}/ok`, kind: 'mobile', query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}'], ['c', '{{promo_c}}']], headers: [['User-Agent', '{{ua}}']], expect: EMPTY },
+    },
+    promotions: [
+      { id: 'zshi_1', number: '1', name: '剧一', c: 'linkpro-fb{zshi_1}', deep_link_value: 'home_1_0_0_', weight: 1 },
+      { id: 'zshi_2', number: '2', name: '剧二', c: 'linkpro-fb{zshi_2}', deep_link_value: 'home_2_0_0_', weight: 1 },
+      { id: 'zshi_3', number: '3', name: '剧三', c: 'linkpro-fb{zshi_3}', deep_link_value: 'home_3_0_0_', weight: 2 },
+    ],
+  });
+  const mixRows = [
+    { id: 'zshi_1', weight: 1 },
+    { id: 'zshi_3', weight: 1 },
+  ];
+  const arms = ['ctv', 'vta'].map((a) => appTemplate.armRunnerTemplate(app, a, appTemplate.poolWithMix(app, a, mixRows)));
+  const armWeights = { ctv: 3, vta: 1 };
+  const l = new Ledger(path.join(tmp, 'mixapp.jsonl'));
+  const run = new Run({
+    def: { name: '混合', appTemplateId: 'mixapp', count: 40, geoList: ['US'], geoWeights: [1], retries: 0, days: 0, concurrency: 8, timeout: 5000, recordMode: 'all' },
+    template: arms[0],
+    arms,
+    armWeights,
+    identities: new IdentityStore(),
+    ledger: l,
+    onEvent: () => {},
+  });
+  run.prepare();
+  assert.deepStrictEqual(run._armQuota, [30, 10], '3:1 臂配额 = 30/10');
+  assert.deepStrictEqual(run._promoQuota, [20, 20], '两条剧集 1:1 = 20/20');
+  // per-slot shells: CTV slots get a TV shell, VTA slots must not
+  let ctvShells = 0;
+  let vtaShells = 0;
+  for (let i = 0; i < 40; i++) {
+    const isCtv = run.armTpls[run._armOf(i)].arm === 'ctv';
+    if (isCtv && run._shell[i] < 255) ctvShells++;
+    if (!isCtv && run._shell[i] === 255) vtaShells++;
+  }
+  assert.strictEqual(ctvShells, 30, '每个 CTV 槽都要有电视外壳');
+  assert.strictEqual(vtaShells, 10, '手机槽一律 NO_SHELL');
+
+  await run.run();
+  const rows = l.ringRows(run.id);
+  assert.strictEqual(rows.length, 40, '每槽恰一行');
+  const byArm = {};
+  const byPromo = {};
+  let mismatch = 0;
+  for (const r of rows) {
+    byArm[r.arm] = (byArm[r.arm] || 0) + 1;
+    byPromo[r.promotion] = (byPromo[r.promotion] || 0) + 1;
+    // the sent URL must carry the drama the row reports
+    const c = new URL(r.request.url).searchParams.get('c');
+    if (c !== app.promotions.find((p) => p.id === r.promotion).c) mismatch++;
+  }
+  assert.deepStrictEqual(byArm, { ctv: 30, vta: 10 }, `臂分布应精确：${JSON.stringify(byArm)}`);
+  assert.deepStrictEqual(byPromo, { zshi_1: 20, zshi_3: 20 }, `剧集分布应精确：${JSON.stringify(byPromo)}`);
+  assert.strictEqual(mismatch, 0, 'c 参数必须等于该槽剧集的 c');
+  const snap = run.snapshot();
+  assert.deepStrictEqual(snap.arms.map((a) => a.planned), [30, 10]);
+  assert.deepStrictEqual(snap.promotions.map((p) => p.planned), [20, 20]);
+  const sum = l.summaryFor(run.id);
+  assert.deepStrictEqual(Object.keys(sum.byArm).sort(), ['ctv', 'vta']);
+  assert.deepStrictEqual(Object.keys(sum.byPromotion).sort(), ['zshi_1', 'zshi_3']);
+  assert.strictEqual(sum.byArm.ctv.total, 30);
+}
+
+check('应用模板：空剧集池时绑定剧集的臂会被拒绝，不绑定剧集的臂照旧', () => {
+  const withField = appTemplate.normalizeApp({
+    id: 'empty-pool', name: '空池',
+    arms: { ctv: { url: 'http://127.0.0.1:1/ok', query: [['c', '{{promo_c}}']], expect: EMPTY } },
+    promotions: [],
+  });
+  assert.strictEqual(appTemplate.usesPromo(appTemplate.armToTemplate(withField, 'ctv')), true);
+  const withoutField = appTemplate.normalizeApp({
+    id: 'no-field', name: '不带剧集',
+    arms: { ctv: { url: 'http://127.0.0.1:1/ok', query: [['cc', '{{geo}}']], expect: EMPTY } },
+    promotions: [],
+  });
+  assert.strictEqual(appTemplate.usesPromo(appTemplate.armToTemplate(withoutField, 'ctv')), false);
+  // the seed app binds the drama on every arm
+  const seeded = seedApp();
+  for (const arm of appTemplate.availableArms(seeded)) {
+    assert.strictEqual(appTemplate.usesPromo(appTemplate.armToTemplate(seeded, arm)), true, `${arm} 应绑定剧集`);
+  }
+});
+
+check('应用模板：剧集“已发”按槽位结算，重试不重复计数', async () => {
+  const { Run } = require('../lib/runner');
+  const app = appTemplate.normalizeApp({
+    id: 'retryapp', name: '重试应用',
+    arms: { ctv: { url: 'http://127.0.0.1:1/ok', kind: 'ctv', query: [['c', '{{promo_c}}']], expect: EMPTY } },
+    promotions: [
+      { id: 'r1', c: 'linkpro-fb{r1}', deep_link_value: 'home_1_0_0_', weight: 1 },
+      { id: 'r2', c: 'linkpro-fb{r2}', deep_link_value: 'home_2_0_0_', weight: 1 },
+    ],
+  });
+  const pool = appTemplate.poolWithMix(app, 'ctv', [
+    { id: 'r1', weight: 1 },
+    { id: 'r2', weight: 1 },
+  ]);
+  const run = new Run({
+    def: { name: 'retry', appTemplateId: 'retryapp', count: 6, geoList: ['US'], geoWeights: [1], retries: 1, days: 0, concurrency: 6, timeout: 1000, recordMode: 'none' },
+    template: appTemplate.armRunnerTemplate(app, 'ctv', pool),
+    arms: [appTemplate.armRunnerTemplate(app, 'ctv', pool)],
+    armWeights: { ctv: 1 },
+    identities: new IdentityStore(),
+    ledger: new Ledger(path.join(tmp, 'retryapp.jsonl')),
+    onEvent: () => {},
+  });
+  run.prepare();
+  await run.run();
+  const snap = run.snapshot();
+  const attempts = snap.stats.sent + snap.stats.failed + snap.stats.error;
+  assert.ok(attempts > 6, `应发生重试：attempts=${attempts}`);
+  const actual = snap.promotions.reduce((a, p) => a + p.actual, 0);
+  assert.strictEqual(actual, 6, `已发按槽位结算，重试不翻倍：actual=${actual}`);
+  assert.deepStrictEqual(snap.promotions.map((p) => p.planned), [3, 3]);
+});
+
+check('种子升级：未改动的 v1 应用升级到现有配方，改过的不动', () => {
+  const v1 = {
+    id: 'flickreels', name: 'FlickReels',
+    app: { name: 'FlickReels', package: 'com.zyhwplatform.shortplay', platform: 'android' },
+    arms: {
+      ctv: {
+        enabled: true, verified: true, url: 'https://impressions.onelink.me/9hSQ',
+        query: [['pid', 'Social_facebook_linkpro_10448'], ['c', '{{promo_c}}'], ['clickid', '{{clickid}}'], ['af_ip', '{{ip}}']],
+        headers: [['User-Agent', '{{ua}}']], os: { tizen: 35, webos: 30, roku: 20, fireos: 10, androidtv: 5 },
+      },
+      vta: { enabled: true, url: 'https://impressions.onelink.me/9hSQ', query: [['c', '{{promo_c}}']], headers: [['User-Agent', '{{ua}}']] },
+      cta: { enabled: true, url: 'https://flickreelsapp.onelink.me/9hSQ', query: [['advertising_id', '{{gaid}}']], headers: [['User-Agent', '{{ua}}']] },
+    },
+    // the v1 seed carried the seven Facebook dramas unchanged
+    promotions: seedApps.flickreelsPromotions(),
+    createdAt: '2026-12-10T00:00:00.000Z',
+  };
+  assert.strictEqual(seedApps.isUntouchedV1(v1), true, 'v1 指纹应被识别');
+  // any hand edit flips `verified` off in the panel → keep the operator's copy
+  const edited = JSON.parse(JSON.stringify(v1));
+  edited.arms.ctv.verified = false;
+  assert.strictEqual(seedApps.isUntouchedV1(edited), false, '改过的应用不应被覆盖');
+  // an edited drama pool is an edit too: the upgrade rebuilds the whole app, so
+  // a custom c (or a changed weight) must keep the operator's version
+  const poolEdit = JSON.parse(JSON.stringify(seedApps.flickreels()));
+  poolEdit.promotions[0].c = 'linkpro-fb{custom}';
+  assert.strictEqual(seedApps.isUntouchedV1(poolEdit), false, '改过的剧集池不应被覆盖');
+  const weightEdit = JSON.parse(JSON.stringify(seedApps.flickreels()));
+  delete weightEdit.seedVersion;
+  weightEdit.promotions[1].weight = 5;
+  assert.strictEqual(seedApps.isUntouchedV1(weightEdit), false, '改过权重的剧集池不应被覆盖');
+  // a different app id is never touched
+  const other = JSON.parse(JSON.stringify(v1));
+  other.id = 'my-app';
+  assert.strictEqual(seedApps.isUntouchedV1(other), false);
+  // the current seed is not a v1 candidate
+  assert.strictEqual(seedApps.isUntouchedV1(appTemplate.normalizeApp(seedApps.flickreels())), false);
+  // …and it does reproduce the measured recipe (checked in the test above)
+  assert.strictEqual(appTemplate.normalizeApp(seedApps.flickreels()).seedVersion, 2);
+});
+
+check('单臂模板的剧集抽取保持旧的散列方式', () => {
+  const { Run } = require('../lib/runner');
+  const tpl = template.normalize({
+    name: 'legacy-pool', url: 'http://127.0.0.1:1/ok', kind: 'ctv',
+    query: [['c', '{{promo_c}}']],
+    expect: EMPTY,
+    promotions: [
+      { id: 'p1', c: 'c1', deep_link_value: 'd1', weight: 1 },
+      { id: 'p2', c: 'c2', deep_link_value: 'd2', weight: 3 },
+    ],
+  });
+  const run = new Run({
+    def: { name: 'legacy', count: 20, geoList: ['US'], geoWeights: [1], retries: 0, days: 0, recordMode: 'none' },
+    template: tpl,
+    identities: new IdentityStore(),
+    ledger: new Ledger(path.join(tmp, 'legacy-pool.jsonl')),
+    onEvent: () => {},
+  });
+  run.prepare();
+  assert.strictEqual(run._promoLayout, null, '单臂模板不建立精确剧集布局');
+  // the draw is still deterministic per slot and still weighted by the pool
+  for (let i = 0; i < 20; i++) {
+    assert.strictEqual(run._promoPick(i, tpl).id, run._promoPick(i, tpl).id);
+  }
+  const counts = {};
+  for (let i = 0; i < 4000; i++) {
+    const p = run._promoPick(i, tpl);
+    counts[p.id] = (counts[p.id] || 0) + 1;
+  }
+  assert.ok(counts.p2 > counts.p1 * 2, `权重 3:1 应偏向 p2：${JSON.stringify(counts)}`);
+});
+
 (async () => {
   await Promise.all(pendingChecks);
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
@@ -964,6 +1277,8 @@ check('磁盘水位保护阻止落盘', () => {
   } catch (err) {
     results.push(['FAIL', '续跑控制集', err.message]);
   }
+  check('应用运行：臂与剧集按配额落到每个槽位，电视槽才有外壳', appRunMix);
+  await Promise.all(pendingChecks.splice(0));
   fixture.close();
 
   const fail = results.filter((r) => r[0] === 'FAIL');

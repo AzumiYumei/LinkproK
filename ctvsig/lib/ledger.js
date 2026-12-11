@@ -123,6 +123,9 @@ class Ledger {
       run: runId,
       template: row.template || null,
       templateName: row.templateName || null,
+      arm: row.arm || null,
+      promotion: row.promotion || null,
+      promotionName: row.promotionName || null,
       identity: row.identity || null,
       geo: row.geo || null,
       ip: row.ip || null,
@@ -255,7 +258,7 @@ class Ledger {
   _blank() {
     return {
       total: 0, ok: 0, fail: 0, err: 0,
-      byGeo: {}, byHour: Array(24).fill(0), byStatus: {},
+      byGeo: {}, byArm: {}, byPromotion: {}, byHour: Array(24).fill(0), byStatus: {},
       latency: { n: 0, sum: 0, max: 0 },
     };
   }
@@ -269,6 +272,16 @@ class Ledger {
     s.byGeo[g] = s.byGeo[g] || { ok: 0, fail: 0, err: 0, total: 0 };
     s.byGeo[g][key]++;
     s.byGeo[g].total++;
+    if (r.arm) {
+      s.byArm[r.arm] = s.byArm[r.arm] || { ok: 0, fail: 0, err: 0, total: 0 };
+      s.byArm[r.arm][key]++;
+      s.byArm[r.arm].total++;
+    }
+    if (r.promotion) {
+      s.byPromotion[r.promotion] = s.byPromotion[r.promotion] || { ok: 0, fail: 0, err: 0, total: 0 };
+      s.byPromotion[r.promotion][key]++;
+      s.byPromotion[r.promotion].total++;
+    }
     // prefer the household's own clock (recorded at send time); older rows
     // fall back to the sender's local hour
     const h = Number.isInteger(r.localHour) ? r.localHour : new Date(r.ts).getHours();
@@ -290,6 +303,8 @@ class Ledger {
       rate: s.total ? +(s.ok / s.total * 100).toFixed(2) : 0,
       latency: { n: s.latency.n, avg: s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0, max: s.latency.max },
       byGeo: s.byGeo,
+      byArm: s.byArm,
+      byPromotion: s.byPromotion,
       byHour: s.byHour,
       byStatus: s.byStatus,
     };
@@ -308,7 +323,7 @@ class Ledger {
     const rows = [];
     const s = {
       total: 0, ok: 0, fail: 0, err: 0,
-      byGeo: {}, byHour: Array(24).fill(0), byStatus: {},
+      byGeo: {}, byArm: {}, byPromotion: {}, byHour: Array(24).fill(0), byStatus: {},
       latency: { n: 0, sum: 0, max: 0 },
     };
     let total = 0;

@@ -13,6 +13,14 @@
  * the slot table itself is released when a task finishes, so memory is flat
  * through the whole life of a task.
  *
+ * An application template runs several signal arms on one task. `arms` is a
+ * list of per-arm templates (CTV / VTA / CTA); `armWeights` is the app's
+ * `{ ctv: 3, vta: 1 }` map. Every slot's arm and drama come from two exact
+ * quota layouts (`lib/mix.js`) evaluated by slot index, so a 3:1 arm mix lands
+ * that share within ±1 slot, the same slot keeps its arm and drama across
+ * retries and a resume, and a streaming task never holds a table for either
+ * mix.
+ *
  * The timestamp table comes from `schedule.planTask`: the count is spread
  * over civil days of the anchor timezone starting at creation, densified by
  * the curve at each household zone's own wall clock. The table is sorted, so
@@ -35,6 +43,7 @@ const { sendSignal } = require('./sender');
 const schedule = require('./schedule');
 const template = require('./template');
 const streamLib = require('./stream');
+const mix = require('./mix');
 const { CONFIG } = require('./config');
 
 /** Shells in a fixed order: a slot stores the index, so `shellBins` can count
@@ -79,10 +88,26 @@ function geoPlan(def) {
 }
 
 class Run {
-  constructor({ def, template, identities, ledger, pool, onEvent }) {
-    this.id = `run_${Date.now().toString(36)}_${(seq++).toString(36)}`;
+  /**
+   * `arms` is the application template's runnable arm list (one `template`
+   * shape per CTV/VTA/CTA arm). A legacy single-arm task passes one template
+   * (or nothing but `template`), so the old call sites keep working.
+   */
+  constructor({ def, template: tpl, arms, armWeights, identities, ledger, pool, onEvent }) {
+    // the *task's* history starts here: re-announcing a slot across retries is
+    // the point, re-announcing it across a rerun is not. A random tail gives
+    // the drama draw and the one-shot markers a fresh seed; the arm layout is
+    // indexed by slot only, so it stays identical for the same weights.
+    this.id = `run_${Date.now().toString(36)}_${(seq++).toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     this.def = def;
-    this.tpl = template;
+    this.armTpls = Array.isArray(arms) && arms.length ? arms : [tpl];
+    this.tpl = this.armTpls[0];
+    // arm weights may arrive as a parallel array (a legacy single-arm task), a
+    // positional array parallel to `arms`, or the app's `{ ctv: 3, cta: 1 }`
+    // map (the frozen def of an app run, create and rerun alike)
+    this._armWeights = armWeights || null;
+    // first-running arm names the task; an app run overrides both fields in
+    // `snapshot` with the app id/name it was started from
     // a per-task key so a promotion pool mixes dramas differently in each task
     // while staying slot-stable within one (a retry re-announces the same link)
     this._key = schedule.sdk.util.hash32(this.id, 0x5f3a) | 0;
@@ -112,6 +137,16 @@ class Run {
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
+    // arm / drama mixes: exact quotas + slot-index bijections (lib/mix)
+    this._armOf = () => 0;
+    this._armQuota = this.armTpls.map(() => 0);
+    this._armSent = this.armTpls.map(() => 0);
+    this._armFailed = this.armTpls.map(() => 0);
+    this._armError = this.armTpls.map(() => 0);
+    this._promoLayout = null;
+    this._promoPool = null;
+    this._promoQuota = [];
+    this._promoActual = [];
     // streaming mode (count > streamFrom): the slot table is materialized one
     // block at a time into a sliding window, so a 100M-slot task holds only
     // ~chunk rows. `_stream` is the plan; `_base` is the absolute index of
@@ -175,6 +210,8 @@ class Run {
     this._retryList = [];
     const defDays = Math.max(0, Math.floor(Number(this.def.days) || 0));
     const streamFrom = Math.max(1, Number(CONFIG.streamFrom) || Infinity);
+    const hasCtv = this.armTpls.some((t) => (t.kind || 'ctv') !== 'mobile');
+    const shellTpl = this.armTpls.find((t) => (t.kind || 'ctv') !== 'mobile') || this.tpl;
 
     // streaming mode: a task too large for a flat table is planned block by
     // block, so prepare() itself is O(1) in `n` (only the span skeleton and
@@ -183,6 +220,10 @@ class Run {
       const curve = this.def.curve || {};
       const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
       const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
+      // the arm layout is index-only, so it can be asked about a slot before
+      // the streaming plan clamps the total; mobile arms must skip TV shells
+      this._makeMixes(n);
+      const mobileSlot = hasCtv ? (i) => (this.armTpls[this._armOf(i)].kind || 'ctv') === 'mobile' : null;
       const plan = streamLib.planStream({
         countries: list,
         weights,
@@ -190,8 +231,9 @@ class Run {
         days: defDays,
         baseMs: base,
         curve: mode === 'local' ? { mode: 'local' } : { mode, tz: curve.tz || null, nodes },
-        tpl: this.tpl,
+        tpl: shellTpl,
         noise: Math.max(0, Math.min(1, Number(this.def.noise) || 0)),
+        mobileSlot,
       });
       this._stream = plan;
       this._base = 0;
@@ -209,6 +251,9 @@ class Run {
       this._tz = plan.tz;
       this._perDay = plan.bounds.slice(0, -1).map((s, i) => ({ start: s, end: plan.bounds[i + 1], count: null }));
       this._shellBins = Array(SHELLS.length).fill(0);
+      // the address-space clamp may shrink the total; re-cut both mixes so the
+      // reported quotas match what will actually fire
+      this._makeMixes(plan.n);
       this.nextAt = base;
       this._markers = new Map();
       this.stats.total = plan.n;
@@ -256,10 +301,15 @@ class Run {
     this._tz = plan.tz;
     this._perDay = plan.perDay;
     this.nextAt = plan.instant ? null : base;
+    this._makeMixes(n);
     // per-slot one-byte country index (exact quota, shuffled — see quotaIndex)
     // and per-slot shell drawn by the template's country shell weights; both
-    // flat typed arrays, so the table stays ~12 B per slot at any count
-    this._shell = buildShells(this.tpl, geoIdx, list);
+    // flat typed arrays, so the table stays ~12 B per slot at any count.
+    // Mobile-arm slots keep NO_SHELL even when the task also has a CTV arm.
+    const mobileSlot = hasCtv
+      ? (i) => (this.armTpls[this._armOf(i)].kind || 'ctv') === 'mobile'
+      : null;
+    this._shell = buildShells(shellTpl, geoIdx, list, !hasCtv, mobileSlot);
     this._shellBins = binShells(this._shell);
     this._markers = new Map();
     this._at = at;
@@ -272,13 +322,83 @@ class Run {
     return this;
   }
 
+  /** Exact arm and drama quotas for a task of `total` slots, plus the two
+   * slot-index lookups.
+   *
+   * An app run (`def.appTemplateId`) always gets the exact drama layout: its
+   * arms carry one shared, already-mixed pool, so the task's drama quota is
+   * the pool's own quota. A legacy single-arm task keeps the hash-based draw
+   * `template.pickPromotion` has always used, so existing recipes and their
+   * reruns behave exactly as before. */
+  _makeMixes(total) {
+    const n = Math.max(0, Math.floor(Number(total) || 0));
+    const src = this._armWeights;
+    const weights = this.armTpls.map((t, i) => {
+      let w = 1;
+      if (Array.isArray(src)) w = src.length === this.armTpls.length ? Number(src[i]) : 0;
+      else if (src && typeof src === 'object') w = Number(src[t.arm || '']) || 0;
+      return Number.isFinite(w) && w > 0 ? w : 0;
+    });
+    const armLayout = mix.layout(weights.some((w) => w > 0) ? weights : this.armTpls.map(() => 1), n);
+    this._armQuota = armLayout.quota;
+    this._armOf = n ? armLayout.at : () => 0;
+    // drama layout: `tpl.promotions` carries only the dramas this task sends,
+    // so its own order and weights are already the task's mix
+    const pool = Array.isArray(this.tpl.promotions) ? this.tpl.promotions : [];
+    const aligned = Boolean(this.def.appTemplateId) && pool.length > 0
+      && this.armTpls.every((t) => Array.isArray(t.promotions) && t.promotions.length === pool.length);
+    if (aligned) {
+      const promoLayout = mix.layout(pool.map((p) => Math.max(0, Number(p.weight) || 0)), n);
+      this._promoLayout = promoLayout;
+      this._promoPool = pool;
+      this._promoQuota = promoLayout.quota;
+      this._promoActual = pool.map(() => 0);
+    } else {
+      this._promoLayout = null;
+      this._promoPool = null;
+      this._promoQuota = [];
+      this._promoActual = [];
+    }
+  }
+
+  /** The drama this slot announces, from the arm's own pool row (the app pool
+   * may override `c`/deep link per channel). */
+  _promoPick(i, tpl) {
+    const pool = tpl && Array.isArray(tpl.promotions) ? tpl.promotions : null;
+    if (!pool || !pool.length) return null;
+    if (this._promoLayout && this._promoPool && pool.length === this._promoPool.length) {
+      return pool[this._promoLayout.at(i)] || null;
+    }
+    return template.pickPromotion(tpl, i, this._key);
+  }
+
   snapshot() {
     const done = this.stats.done + this.stats.skipped;
+    const app = this.def.appTemplateId
+      ? { id: this.def.appTemplateId, name: this.def.appName || this.def.templateName || null }
+      : null;
     return {
       id: this.id,
       name: this.def.name || null,
-      templateId: this.tpl.id,
-      templateName: this.tpl.name,
+      templateId: this.def.appTemplateId || this.tpl.id,
+      templateName: this.def.appName || this.tpl.name,
+      app,
+      arms: this.armTpls.map((t, i) => ({
+        arm: t.arm || `arm${i}`,
+        name: t.name,
+        kind: t.kind || 'ctv',
+        planned: this._armQuota[i] || 0,
+        sent: this._armSent[i] || 0,
+        failed: this._armFailed[i] || 0,
+        error: this._armError[i] || 0,
+      })),
+      promotions: (this._promoPool || []).map((p, i) => ({
+        id: p.id,
+        name: p.name,
+        weight: p.weight,
+        planned: this._promoQuota[i] || 0,
+        actual: this._promoActual[i] || 0,
+      })),
       state: this.state,
       startedAt: this.startedAt,
       endedAt: this.endedAt,
@@ -360,6 +480,13 @@ class Run {
       planBins: this.planBins,
       actualBins: this.actualBins,
       failBins: this.failBins,
+      arms: this.armTpls.map((t, i) => ({
+        arm: t.arm || `arm${i}`,
+        planned: this._armQuota[i] || 0,
+        sent: this._armSent[i] || 0,
+        failed: this._armFailed[i] || 0,
+        error: this._armError[i] || 0,
+      })),
     });
   }
 
@@ -407,15 +534,16 @@ class Run {
    * the values come from the current block window (materialized on demand);
    * in flat mode from the parallel tables. */
   _slotData(i) {
+    const shellOf = (si) => (si === NO_SHELL ? null : SHELLS[si]);
     if (this._stream) {
       this._ensureWindow(i);
       const w = this._win;
       const j = i - w.start;
-      return { geo: this._countryList[w.geo[j]], shell: SHELLS[w.shell[j]], idx: w.uidx[j], seed: i };
+      return { geo: this._countryList[w.geo[j]], shell: shellOf(w.shell[j]), idx: w.uidx[j], seed: i };
     }
     return {
       geo: this._countryList[this._geoIdx[i]],
-      shell: SHELLS[this._shell[i]],
+      shell: shellOf(this._shell[i]),
       idx: null,
       seed: i,
     };
@@ -434,6 +562,8 @@ class Run {
 
   async _fire(i, data) {
     const { geo, shell, idx, seed } = data || this._slotData(i);
+    const armIdx = this._armOf(i);
+    const tpl = this.armTpls[armIdx] || this.tpl;
     // the device, and its one-shot markers, are made once per slot and reused
     // by every retry of it: a retry is the same household knocking again. The
     // entry lives in `_markers` only from here until the slot is done (or
@@ -450,8 +580,9 @@ class Run {
         reserved = ip;
         identity = this.identities.mint({
           geo,
-          kind: this.tpl.kind || 'ctv',
-          os: shell,
+          kind: tpl.kind || 'ctv',
+          // a mobile slot never carries a TV shell, even in a mixed task
+          os: (tpl.kind || 'ctv') === 'mobile' ? undefined : shell,
           ip,
           ipSource: !this.pool ? undefined : ip ? 'pool' : 'synthetic-dup',
           index: idx,
@@ -461,13 +592,13 @@ class Run {
         reserved = undefined;
         // born here, goes when the slot settles (or when the loop folds it
         // away on an unexpected exit) — a retry is the same household
-        slot = { ...newMarkers(this.tpl, i, this._key), identity };
+        slot = { ...newMarkers(tpl, i, this._key, this._promoPick(i, tpl)), identity };
         this._markers.set(i, slot);
       }
       identity = slot.identity;
       localHour = schedule.localHourOf(identity.tz);
       out = await sendSignal({
-        tpl: this.tpl,
+        tpl,
         identity,
         markers: slot,
         timeout: this.def.timeout || 25000,
@@ -484,6 +615,9 @@ class Run {
     // the panel can plot sent vs failed over the day
     this.actualBins[localHour]++;
     if (!out.ok) this.failBins[localHour]++;
+    if (out.ok) this._armSent[armIdx]++;
+    else if (out.status === 'failed') this._armFailed[armIdx]++;
+    else this._armError[armIdx]++;
 
     // recording policy:
     //   'all'  → every row to disk (up to the task's own cap);
@@ -494,10 +628,14 @@ class Run {
     // marked `persisted:false` and vanish on restart. `taskRows` caps how many
     // rows this one task may persist, so a runaway batch cannot fill the disk.
     const toDisk = this.recordMode === 'all' || (this.recordMode === 'fail' && !out.ok);
+    const promo = slot && slot.promo ? slot.promo : null;
     const rec = this.ledger.add({
       run: this.id,
-      template: this.tpl.id,
-      templateName: this.tpl.name,
+      template: tpl.id,
+      templateName: tpl.name,
+      arm: tpl.arm || null,
+      promotion: promo ? promo.id : null,
+      promotionName: promo ? promo.name : null,
       identity: identity ? identity.id : null,
       geo: identity ? identity.geo : geo,
       ip: identity ? identity.ip : null,
@@ -532,6 +670,8 @@ class Run {
       label: identity ? identity.label : null,
       problems: out.problems,
       localHour,
+      arm: tpl.arm || null,
+      promotion: promo ? promo.id : null,
     });
 
     if (!out.ok && !this._stream && this._retries[i] < this._maxRetries) {
@@ -551,6 +691,11 @@ class Run {
     }
     // settled for good: let the device (and its markers) go, so the map never
     // accumulates one entry per slot of a long task
+    // the drama count is a settlement count, not an attempt count: a slot that
+    // is retried announced the same drama repeatedly, and counting each attempt
+    // would make 已发 exceed the planned quota
+    const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
+    if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
     this._markers.delete(i);
     return 'done';
   }
@@ -798,11 +943,11 @@ const armTag = (arm) => (arm === 'cta_gaid' ? 'ctag' : String(arm || 'ctv').slic
  * re-announces the same event instead of minting a second one. When the
  * template declares a promotion pool, the slot's drama is drawn here too (same
  * slot → same drama), so one channel signal mixes several landing links. */
-function newMarkers(tpl, slotIndex = 0, key = 0) {
+function newMarkers(tpl, slotIndex = 0, key = 0, promo) {
   return {
     sub1: `flk-${armTag(tpl.arm)}-${crypto.randomBytes(5).toString('hex').slice(0, 8)}`,
     clickid: crypto.randomUUID(),
-    promo: template.pickPromotion(tpl, slotIndex, key),
+    promo: promo !== undefined ? promo : template.pickPromotion(tpl, slotIndex, key),
   };
 }
 
@@ -847,15 +992,19 @@ function shellPool(tpl, cc) {
 }
 
 /** Per-slot shell index, drawn from the slot's country and the template's os
- * weights (a per-slot weighted draw, so a country's mix stays true). mobile
+ * weights (a per-slot weighted draw, so a country's mix stays true). `mobile`
  * slots get NO_SHELL; a ctv slot whose country offers no shell of the
  * template throws, naming the country. The country's pool is built once and
  * drawn per slot, so even a 50M-slot table pays O(1) per slot. */
-function buildShells(tpl, geoIdx, countries) {
+function buildShells(tpl, geoIdx, countries, mobileOnly = false, mobileSlot = null) {
   const out = new Uint8Array(geoIdx.length);
-  if ((tpl.kind || 'ctv') === 'mobile') return out.fill(NO_SHELL);
+  if (mobileOnly || (tpl.kind || 'ctv') === 'mobile') return out.fill(NO_SHELL);
   const pools = new Map(); // country index -> [[shellIdx, weight], ...]
   for (let i = 0; i < geoIdx.length; i++) {
+    if (mobileSlot && mobileSlot(i)) {
+      out[i] = NO_SHELL;
+      continue;
+    }
     const ci = geoIdx[i];
     let pool = pools.get(ci);
     if (!pool) {

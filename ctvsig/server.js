@@ -23,6 +23,9 @@ const { CurveStore } = require('./lib/curves');
 const curveLib = require('./lib/curve');
 const presets = require('./lib/presets');
 const template = require('./lib/template');
+const appTemplate = require('./lib/apptemplate');
+const mix = require('./lib/mix');
+const seedApps = require('./lib/seed-apps');
 const sdk = require('./lib/sdk');
 const schedule = require('./lib/schedule');
 const { Run, LIVE_STATES, reviveState } = require('./lib/runner');
@@ -36,6 +39,9 @@ const pool = new ClaimPool();
 const ledger = new Ledger();
 const curves = new CurveStore();
 let templates = store.readJson(CONFIG.templatesFile, []);
+/** App templates: one app, several signal arms, one shared drama pool. Seeded
+ * on first boot so the panel opens with FlickReels runnable as-is. */
+let appTemplates = loadAppTemplates();
 /** id -> Run (live) or plain snapshot (archive). */
 const runs = new Map();
 const clients = new Set();
@@ -81,6 +87,36 @@ function readBody(req) {
 
 function saveTemplates() {
   store.writeJson(CONFIG.templatesFile, templates);
+}
+
+/** Read the app template file; a missing file seeds the built-in FlickReels
+ * app once. An explicitly empty array is kept — the operator deleted it.
+ * An untouched copy of the previous seed is upgraded in place (a hand-edited
+ * app is left exactly as it is). */
+function loadAppTemplates() {
+  const file = CONFIG.appTemplatesFile;
+  const raw = store.readJson(file, null);
+  if (!Array.isArray(raw)) {
+    const seeded = [appTemplate.normalizeApp(seedApps.flickreels())];
+    store.writeJson(file, seeded);
+    return seeded;
+  }
+  let migrated = false;
+  const rows = raw.map((a) => {
+    if (!seedApps.isUntouchedV1(a)) return a;
+    migrated = true;
+    const fresh = appTemplate.normalizeApp(seedApps.flickreels());
+    // keep the operator's timestamps and any runtime tidying of the pool that
+    // did not change the arm shapes; the arms are what the migration is for
+    fresh.createdAt = a.createdAt || fresh.createdAt;
+    return fresh;
+  });
+  if (migrated) store.writeJson(file, rows);
+  return rows;
+}
+
+function saveAppTemplates() {
+  store.writeJson(CONFIG.appTemplatesFile, appTemplates);
 }
 
 /** Persist the task records (cap the archive list). Called on create/end/del
@@ -245,7 +281,8 @@ function parseGeos(raw, rawWeights) {
 
 function startRun(rawDef) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
-  if (!def.templateId) return { error: '缺少 templateId', code: 400 };
+  const appId = def.appTemplateId ? String(def.appTemplateId) : '';
+  if (!appId && !def.templateId) return { error: '缺少 templateId 或 appTemplateId', code: 400 };
   const count = Math.floor(Number(def.count));
   if (!Number.isFinite(count) || count < 1) return { error: 'count 必须 ≥ 1', code: 400 };
   if (count > CONFIG.maxCount) {
@@ -266,8 +303,82 @@ function startRun(rawDef) {
   if (liveSlots + footprint(count) > CONFIG.maxLiveSlots) {
     return { error: `并发槽位预算 ${CONFIG.maxLiveSlots} 已占 ${liveSlots}，再开 ${count} 条超预算；先跑完或删除已停任务，或拆小数量`, code: 400 };
   }
-  const t = templates.find((x) => x.id === def.templateId);
-  if (!t) return { error: '模板不存在', code: 404 };
+
+  // Resolve the source: an app template (one app, several arms, one pool) or
+  // a legacy single-arm template. An app run freezes the compiled arm
+  // templates, the arm weights and the drama mix into its definition, so a
+  // rerun reproduces exactly the same endpoints, arms and landing links even
+  // after the app library is edited or the app is deleted.
+  let t = null;
+  let appSnap = null;
+  let armTpls = null;
+  let frozenArmWeights = null;
+  let frozenPromoMix = null;
+  if (appId) {
+    let app;
+    if (def.appSnapshot && typeof def.appSnapshot === 'object') {
+      // rerun: the frozen subset of the app (chosen arms + mixed dramas)
+      app = def.appSnapshot;
+    } else {
+      app = appTemplates.find((x) => x.id === appId);
+      if (!app) return { error: `应用模板不存在：${appId}`, code: 404 };
+    }
+    try {
+      app = appTemplate.normalizeApp(app);
+    } catch (err) {
+      return { error: `应用模板无法解析：${err.message}`, code: 400 };
+    }
+    const bad = [];
+    // a rerun reads back the frozen map; a create sends `{ctv:2, vta:1, cta:1}`
+    const armMix = appTemplate.normalizeArmMix(def.armWeights, app, bad);
+    const promoMix = appTemplate.normalizePromotionMix(def.promotionMix, app, bad);
+    if (bad.length) return { error: bad.join('；'), code: 400 };
+    const chosen = appTemplate.availableArms(app).filter((a) => armMix[a] > 0);
+    if (!chosen.length) return { error: '至少选择一个已启用的信号臂', code: 400 };
+    const mixRows = promoMix.length
+      ? promoMix
+      : app.promotions.map((p) => ({ id: p.id, weight: Math.max(0, Number(p.weight) || 1) }));
+    try {
+      armTpls = chosen.map((arm) =>
+        appTemplate.armRunnerTemplate(app, arm, appTemplate.poolWithMix(app, arm, mixRows)));
+    } catch (err) {
+      return { error: `应用模板的 ${err.message}`, code: 400 };
+    }
+    // an arm that binds `{{promo_c}}` (or another drama field) has no drama
+    // left to draw from an empty pool: it would send `c=`, naming nothing.
+    // Refuse up front instead of burning slots on a request the endpoint
+    // cannot attribute.
+    if (!mixRows.length) {
+      const empty = armTpls.find((tpl) => appTemplate.usesPromo(tpl));
+      if (empty) {
+        return {
+          error: `应用「${app.name}」的剧集池为空：${String(empty.arm).toUpperCase()} 臂要发送剧集 c / deep link，请先在模板页添加剧集`,
+          code: 400,
+        };
+      }
+    }
+    t = armTpls[0];
+    // the snapshot is only the input needed to rebuild the same arms: the
+    // chosen arms plus the dramas this task sends. The whole app would bloat
+    // every archived task's record (and every /api/runs poll) with the arms
+    // and dramas this task never uses.
+    const kept = new Set(mixRows.map((r) => r.id));
+    appSnap = {
+      id: app.id,
+      name: app.name,
+      app: app.app,
+      arms: Object.fromEntries(chosen.map((a) => [a, app.arms[a]])),
+      promotions: app.promotions.filter((p) => kept.has(p.id)),
+      createdAt: app.createdAt,
+    };
+    frozenArmWeights = {};
+    for (const a of chosen) frozenArmWeights[a] = armMix[a];
+    frozenPromoMix = mixRows.filter((r) => r.weight > 0).map((r) => ({ id: r.id, weight: r.weight }));
+  } else {
+    t = templates.find((x) => x.id === def.templateId);
+    if (!t) return { error: '模板不存在', code: 404 };
+    if (Array.isArray(def.armWeights) && def.armWeights.length === 1) frozenArmWeights = def.armWeights;
+  }
 
   // curve snapshot: 'local' (built-in local-hours shape), 'preset' (a
   // built-in SignalHub strategy, resolved by id and frozen), or 'custom'
@@ -330,6 +441,12 @@ function startRun(rawDef) {
     def: {
       ...def,
       name: String(def.name || '').slice(0, 60) || null,
+      appTemplateId: appId || undefined,
+      appName: appSnap ? appSnap.name : undefined,
+      appSnapshot: appSnap || undefined,
+      armWeights: frozenArmWeights || undefined,
+      promotionMix: frozenPromoMix || undefined,
+      templateName: t.name,
       geoList: geo.list,
       geoWeights: geo.weights,
       curve,
@@ -341,6 +458,8 @@ function startRun(rawDef) {
       timeout: CONFIG.timeout,
     },
     template: t,
+    arms: armTpls || undefined,
+    armWeights: appId && frozenArmWeights ? frozenArmWeights : undefined,
     identities,
     ledger,
     pool,
@@ -420,6 +539,192 @@ async function route(req, res, url) {
   /* -- templates -- */
   if (pathname === '/api/templates' && method === 'GET') {
     return json(res, 200, { rows: templates });
+  }
+
+  /* -- app templates: one app, several arms, one drama pool -- */
+  if (pathname === '/api/app-templates' && method === 'GET') {
+    return json(res, 200, {
+      rows: appTemplates.map((a) => ({
+        ...a,
+        armList: appTemplate.availableArms(a),
+        armProfiles: appTemplate.APP_ARMS
+          .filter((arm) => a.arms && a.arms[arm])
+          .map((arm) => appTemplate.armProfile(a, arm)),
+        poolSize: a.promotions.length,
+      })),
+    });
+  }
+
+  if (pathname === '/api/app-templates' && method === 'POST') {
+    const body = await readBody(req);
+    const app = appTemplate.normalizeApp(body);
+    const i = appTemplates.findIndex((x) => x.id === app.id);
+    if (i >= 0) appTemplates[i] = app;
+    else appTemplates.push(app);
+    saveAppTemplates();
+    return json(res, 200, { row: app });
+  }
+
+  if (pathname.startsWith('/api/app-templates/') && method === 'DELETE') {
+    const id = decodeURIComponent(pathname.split('/').pop());
+    appTemplates = appTemplates.filter((a) => a.id !== id);
+    saveAppTemplates();
+    return json(res, 200, { ok: true });
+  }
+
+  /** Per-arm request preview for one promotion, so the panel can show the
+   * exact CTV/VTA/CTA URLs a task will send. `promotion` picks the row (the
+   * first by default); `cc` picks the sample country. */
+  if (pathname.endsWith('/app-preview') && pathname.startsWith('/api/app-templates/') && method === 'POST') {
+    const id = decodeURIComponent(pathname.split('/')[3]);
+    const app = appTemplates.find((x) => x.id === id);
+    if (!app) return bad(res, 404, '应用模板不存在');
+    const body = await readBody(req);
+    const cc = body.cc && String(body.cc).toLowerCase() !== 'all' ? String(body.cc) : undefined;
+    const arms = [];
+    for (const armId of appTemplate.availableArms(app)) {
+      const promo = app.promotions.find((p) => p.id === body.promotion) || app.promotions[0] || null;
+      const armPool = promo ? appTemplate.poolWithMix(app, armId, [{ id: promo.id, weight: 1 }]) : [];
+      let t;
+      try {
+        t = appTemplate.armRunnerTemplate(app, armId, armPool);
+      } catch (err) {
+        arms.push({ arm: armId, error: err.message });
+        continue;
+      }
+      // the arm renders `{{promo_*}}`; with no drama the preview would show an
+      // empty `c=` and look like a valid request, so say why
+      if (!promo && appTemplate.usesPromo(t)) {
+        arms.push({ arm: armId, error: `剧集池为空，${armId.toUpperCase()} 臂的剧集参数会渲染为空；先添加剧集` });
+        continue;
+      }
+      // A TV arm's platform/category come from the *shell* the task draws, and a
+      // CDN/attribution backend reads those as the device context. Minting a
+      // shell-less TV identity here would preview `af_source_platform=android`
+      // + `category=set_top_box` (the SDK default), which no slot of this task
+      // sends — for the verified arm that difference is exactly the measured
+      // context. Draw the same shell a slot would.
+      const pick = t.kind === 'mobile' ? null : schedule.pickShell(t, cc, true);
+      const identity = sdk.generate({ country: cc, kind: t.kind, os: pick ? pick.shell : undefined, seed: 20261211 });
+      if (promo) template.applyPromotion(identity, armPool[0] || promo);
+      const built = template.build(t, identity);
+      arms.push({
+        arm: armId,
+        kind: t.kind,
+        name: t.name,
+        method: built.method,
+        url: built.url,
+        headers: built.headers,
+        body: built.body,
+        promotion: promo ? promo.id : null,
+        shell: pick ? pick.shell : null,
+        osFallback: Boolean(pick && pick.fallback),
+      });
+    }
+    return json(res, 200, {
+      app: { id: app.id, name: app.name, arms: appTemplate.availableArms(app), promotions: app.promotions },
+      arms,
+    });
+  }
+
+  /** Exact quota preview for a task's mixes: how many slots each arm and each
+   * drama gets for a given count, and the arm pool size a device draw sees. */
+  if (pathname.endsWith('/mix') && pathname.startsWith('/api/app-templates/') && method === 'POST') {
+    const id = decodeURIComponent(pathname.split('/')[3]);
+    const app = appTemplates.find((x) => x.id === id);
+    if (!app) return bad(res, 404, '应用模板不存在');
+    const body = await readBody(req);
+    const badList = [];
+    const count = Math.max(1, Math.floor(Number(body.count) || 1));
+    const armMix = appTemplate.normalizeArmMix(body.armWeights, app, badList);
+    const promoMix = appTemplate.normalizePromotionMix(body.promotionMix, app, badList);
+    if (badList.length) return bad(res, 400, badList.join('；'));
+    const plan = appTemplate.mixPlan(app, count, armMix);
+    const rows = promoMix.length
+      ? promoMix
+      : app.promotions.map((p) => ({ id: p.id, weight: Math.max(0, Number(p.weight) || 1) }));
+    // an empty pool has no drama quota to lay out; `layout` would fall back to
+    // a single synthetic weight and index past `rows`, so answer with none
+    const byId = new Map();
+    if (rows.length) {
+      // drama quotas from the same coprime-stride layout the runner applies to
+      // the pool, so the preview number is literally the slot count a task fires
+      const layout = mix.layout(rows.map((r) => Math.max(0, Number(r.weight) || 0)), count);
+      layout.quota.forEach((q, i) => byId.set(rows[i].id, q));
+    }
+    return json(res, 200, {
+      count,
+      arms: plan.arms.map((a) => ({ arm: a, weight: armMix[a], planned: plan.counts[a] })),
+      promotions: app.promotions
+        .filter((p) => byId.has(p.id))
+        .map((p) => ({ id: p.id, name: p.name, weight: rows.find((r) => r.id === p.id).weight, planned: byId.get(p.id) })),
+    });
+  }
+
+  /** Probe one arm of an app template for real. Each arm keeps its own shape
+   * (a CTV arm mints a TV device, a VTA/CTA arm a handset), so an unverified
+   * arm can be checked before a task relies on it. `arm` is required: a
+   * combined probe that fires three requests at once would burn three
+   * identities and hide which one answered. */
+  if (pathname.endsWith('/probe') && pathname.startsWith('/api/app-templates/') && method === 'POST') {
+    const id = decodeURIComponent(pathname.split('/')[3]);
+    const app = appTemplates.find((x) => x.id === id);
+    if (!app) return bad(res, 404, '应用模板不存在');
+    const body = await readBody(req);
+    const armId = String(body.arm || '').trim();
+    if (!appTemplate.APP_ARMS.includes(armId)) return bad(res, 400, `请指定要试发的信号臂：${appTemplate.APP_ARMS.join('/')}`);
+    if (!appTemplate.availableArms(app).includes(armId)) return bad(res, 400, `该应用没有启用的 ${armId} 臂`);
+    const geo = body.geo ? String(body.geo).toUpperCase() : null;
+    if (geo && !sdk.geo.pack(geo)) return bad(res, 400, `未知国家 ${geo}`);
+    const t = appTemplate.probeTemplate(app, armId);
+    const dramas = app.promotions || [];
+    const promo = body.promotion
+      ? dramas.find((p) => p.id === body.promotion)
+      : dramas[0];
+    // a named drama that is not in the pool is a typo, not "use the first one":
+    // probing the wrong drama would answer for a request no task will send
+    if (body.promotion && !promo) return bad(res, 400, `剧集 ${body.promotion} 不在应用模板的剧集池`);
+    if (!promo && appTemplate.usesPromo(t)) {
+      return bad(res, 400, `应用「${app.name}」的剧集池为空：${armId.toUpperCase()} 臂要发送剧集 c / deep link，先添加剧集再试发`);
+    }
+    t.promotions = promo ? appTemplate.poolWithMix(app, armId, [{ id: promo.id, weight: 1 }]) : [];
+    const pick = t.kind === 'mobile' ? null : schedule.pickShell(t, geo, true);
+    // a TV arm has no shell to send with in a country that sells none; a
+    // handset arm never needs one
+    const poisoned = geo && t.kind !== 'mobile' && !pick;
+    let identity = null;
+    let out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [], request: null };
+    const ip = geo ? pool.reserve(geo) : undefined;
+    let ipUsed = false;
+    try {
+      identity = identities.mint({
+        geo, kind: t.kind, os: pick ? pick.shell : undefined, ip,
+        ipSource: geo ? (ip ? 'pool' : 'synthetic-dup') : undefined,
+      });
+      if (poisoned) {
+        out.problems = [`${geo} 没有可用外壳`];
+      } else {
+        ipUsed = true;
+        const markers = t.promotions && t.promotions[0] ? { promo: t.promotions[0] } : undefined;
+        out = await require('./lib/sender').sendSignal({ tpl: t, identity, markers, timeout: CONFIG.timeout });
+      }
+    } catch (err) {
+      out.problems = [`身份生成失败：${err.message}`];
+    }
+    if (ip && !ipUsed) pool.release(geo, ip);
+    if (pick && pick.fallback) out.osFallback = true;
+    const localHour = identity ? schedule.localHourOf(identity.tz) : 0;
+    ledger.add({
+      run: 'probe', template: t.id, templateName: t.name, arm: armId,
+      promotion: promo ? promo.id : null, promotionName: promo ? promo.name : null,
+      identity: identity ? identity.id : null,
+      geo: identity ? identity.geo : geo, platform: identity ? identity.platform : null,
+      ip: identity ? identity.ip : null, ipSource: identity ? identity.ip_source : null, status: out.status,
+      httpStatus: out.httpStatus, ms: out.ms, ok: out.ok, problems: out.problems, body: out.body, request: out.request,
+      cacheState: out.cacheState || null, upstreamHeaders: out.upstreamHeaders || null,
+      tz: identity ? identity.tz || null : null, localHour,
+    });
+    return json(res, 200, { ...out, arm: armId, promotion: promo ? promo.id : null, identity, localHour });
   }
 
   if (pathname === '/api/templates' && method === 'POST') {

@@ -6,7 +6,9 @@ node_modules/
 # scratch / throwaway artifacts (probes, backups, one-off scripts live here)
 /temp/
 
-# ctvsig runtime state (the tracked starter template set stays in templates.json)
+# ctvsig runtime state. Only the legacy starter set is tracked; the app
+# template library is seeded at boot from the tracked ctvsig/lib/seed-apps.js,
+# so it stays out of the repo and out of the deploy package (runtime data).
 ctvsig/data/*
 !ctvsig/data/templates.json
 

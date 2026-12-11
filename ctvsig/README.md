@@ -9,7 +9,36 @@ npm install          # 首次：链接同级 geoidentity SDK
 start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 ```
 
-只监听回环地址。首次启动自带六条 FlickReels 模板（VTA、CTA、CTA-GAID 与三条 CTV 渠道臂）。
+只监听回环地址。首次启动自带一个 **FlickReels 应用模板**（CTV / VTA / CTA 三臂 + 7 部剧的共享剧集池）与六条旧版单臂模板（VTA、CTA、CTA-GAID 与三条 CTV 渠道臂）。
+
+## 应用模板（一个应用 = 一个模板）
+
+现在的发射单位是**应用**：一个应用同时带 CTV、VTA、CTA 三条信号臂，加一个应用公用的**剧集池**（`promotions`）。任务里再分配「信号比例」与「剧集比例」，每条信号落到哪个臂、带哪部剧，都由任务配额决定。
+
+| 臂 | 设备形态 | 请求特征 | GAID |
+|---|---|---|---|
+| `ctv` | 电视，**内置种子锁定 Tizen** | `af_xplatform=true` + 72h 跨平台回看、`af_source_platform=tizen`/`category=tv`、无 `clickid` | ✗ |
+| `vta` | 手机 | 常规手机 UA、`af_model`/`af_os_version`、无跨平台 | ✗ |
+| `cta` | 手机 | 点击链路 `redirect=false`、`advertising_id={{gaid}}`、机型/系统 | ✓ |
+
+每条臂有自己的接口、查询串、请求头与判据（`expect` 按实际发出的参数自动推导，也可手填整表替换）；三臂共用剧集池里的 `c` / `deep_link_value` / 落地页，某条臂若需要别的渠道码，在剧集行的 `channels.<臂>` 里覆盖即可。
+
+**内置 FlickReels 的 CTV 臂就是 SignalHub 已验证的那条 Facebook 配方（`flickreels-facebook`，2026-11-17 实测、11-29 复核），逐参数照搬**：`af_xp=social`、`pid=Social_facebook_linkpro_10448`、`af_dp=playletszyhw://`、`af_viewthrough_lookback=24h`、`af_xplatform=true`、`af_xplatform_vt_lookback=72h`，头是 `User-Agent` / `Accept: text/html` / `Accept-Language` / `X-Forwarded-For`。实测时替换的只有四项：`af_sub1`（每条新批次标记）、`af_ip` 与头 `X-Forwarded-For`（同一个申报 IP）、`af_ua` 与头 `User-Agent`（同一条设备 UA），外加语言；其余原样保留。
+- **为什么只抽 Tizen**：原配方是**构造的 Tizen 电视上下文**（`af_source_platform=tizen`、`af_source_device_category=tv`），实测证据只覆盖这一种上下文。若仍按五种电视外壳随机抽，Roku / Fire TV 会发出 `af_source_platform=roku|android`、`category=set_top_box`，就不是那条被验证过的请求了。所以种子把该臂的 `os` 权重锁成 `{tizen: 1}`（26 国都有 Tizen 外壳，不会抽空）；在面板里改宽 `os` 会同时把这条臂标回「未实测」。
+- **没有 `clickid`**：已验证的曝光配方里没有点击 ID（那是点击臂的参数），种子里也不加。
+- 早期版本（种子 v1）曾按五外壳随机且带 `clickid`。启动时若发现线上那份仍是**没被改过**的 v1（`verified` 仍为 true、仍是旧指纹），会原地升级成当前配方；任何手改过的应用一律不动。VTA / CTA 两臂仍由手机形态推导，面板标「未实测」，上线前用模板页的「试发 VTA / CTA」单臂探针确认。
+
+**任务里的两套比例**：
+
+- **信号比例**：每个臂一个权重（`armWeights`，如 `ctv:3, vta:1, cta:1`）。任务按最大余数法算出每臂的整数配额，再用与槽位数互质的步长把配额铺到槽位索引上——长任务每臂误差 < 1 条，同一槽位重试/续跑不换臂。
+- **剧集比例**：勾选要发的剧，再给权重（`promotionMix`）。没勾的剧**整条任务都不发**（不是权重 0 抽不到）；权重按同样方式精确分到槽位，于是同一臂也会轮流带不同的剧。面板的「精确配额」提示由服务端 `POST /api/app-templates/:id/mix` 实算，和任务真正会发的数字一致。
+- **剧集池不能为空**：只要选中的臂里有一条绑定了 `{{promo_c}}` / `{{promo_deep_link}}`（三臂的常规形态都是），剧集池为空时任务会被**直接拒绝**并点名牌，而不是发一串 `c=` 的空信号；不绑定剧集的臂（只发 `cc`/`ip` 之类）不受限。面板的配额提示也会同步说「剧集池为空：添加剧集前任务无法创建」。
+
+任务创建时把**实际用的三条臂模板与剧集配额**冻结进 `def`（`appSnapshot` + `armWeights` + `promotionMix`），所以之后改应用、删应用都不影响已建任务，`重来` 仍按原臂、原剧集配额重开。任务详情多两张表：按信号臂（预计/成功/失败/异常）与按剧集（预计/已发/成功/失败/异常），明细逐行带 `arm`、`promotion`。剧集表的「已发」按**槽位结算**计数：一个槽位重试多次只算一条，所以它表示「有多少个槽落下时带着这部剧」，不会因为重试超过预计值。
+
+**单臂模板**仍在模板页下半部分维护，任务来源下拉里列为「单臂模板（旧版）」，行为与以前完全一致；旧任务、旧曲线、旧明细都照常。
+
+启动时的 `data/app-templates.json` 只在**文件不存在**时写入内置应用；删掉的空列表会保留（`[]` 表示不要内置应用）。
 
 ## 交互模型
 
@@ -87,6 +116,8 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 
 池在 `data/templates.json` 的 `flickreels-ctv-fb.promotions` 里维护；面板保存模板时原样保留，`/api/templates/:id/preview` 与 `/fill` 会渲染出当前抽取到的剧集，方便核对。
 
+这条旧路径**保持不变**：单臂模板仍用散列抽取。应用模板的剧集池走另一套（`lib/mix.js` 的精确配额），见上文「应用模板」——两者互不影响，旧任务重来也不会换抽取方式。
+
 ## 字段
 
 | 类别 | 键 |
@@ -103,8 +134,9 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 ## 自测
 
 ```
-node test/selftest.js   # 51 项：SDK、电视 UA 识别、时区、调度、流式规划、容量钳制、曲线、账本上限、续跑控制、领取池
-node test/e2e.js        # 81 项：离线起假端点与临时 API 的完整 HTTP 面（含 x-cache error 判失败）
+node test/selftest.js   # 60 项：SDK、电视 UA 识别、时区、调度、流式规划、容量钳制、曲线、账本上限、续跑控制、领取池、应用模板与混合、已验证配方逐参数对照
+node test/e2e.js        # 106 项：离线起假端点与临时 API 的完整 HTTP 面（含应用任务、混合比例、CTV 只发 Tizen 上下文、空池拒绝、应用试发）
+node test/panel.js      # 5 项：面板接线（id / CSS 类 / 路由）静态核对，不需要浏览器
 node --expose-gc test/scale.js   # 规模核验：1 亿槽位流式规划（堆平坦）+ 1000 万唯一身份 + NG 全空间穷举去重
 ```
 
@@ -118,7 +150,8 @@ node --expose-gc test/scale.js   # 规模核验：1 亿槽位流式规划（堆�
 
 | 文件 | 内容 |
 |---|---|
-| `data/templates.json` | 信号模板 |
+| `data/app-templates.json` | 应用模板（三臂 + 剧集池）；文件不存在时按内置 FlickReels 播种，未改动的旧种子启动时就地升级 |
+| `data/templates.json` | 单臂信号模板（旧版，任务来源里仍可选） |
 | `data/curves.json` | 保存的发射曲线（节点 + 时区） |
 | `data/runs.json` | 任务记录（最近 500 条） |
 | `data/ledger.jsonl` | 信号明细账本（按任务过滤读取） |

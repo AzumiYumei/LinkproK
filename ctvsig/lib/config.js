@@ -4,7 +4,10 @@
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
-const DATA = path.join(ROOT, 'data');
+// `CTVSIG_DATA` relocates the whole state dir (tests run against a temp copy);
+// without it everything stays relative to the tool root so the folder can be
+// copied anywhere and still find its own state.
+const DATA = process.env.CTVSIG_DATA ? path.resolve(process.env.CTVSIG_DATA) : path.join(ROOT, 'data');
 
 const num = (name, fallback) => {
   const v = Number(process.env[name]);
@@ -18,6 +21,7 @@ const CONFIG = {
   bind: process.env.CTVSIG_BIND || '127.0.0.1',
   curvesFile: path.join(DATA, 'curves.json'),
   templatesFile: path.join(DATA, 'templates.json'),
+  appTemplatesFile: path.join(DATA, 'app-templates.json'),
   ledgerFile: path.join(DATA, 'ledger.jsonl'),
   runsFile: path.join(DATA, 'runs.json'),
   timeout: Number(process.env.CTVSIG_TIMEOUT) || 25000,

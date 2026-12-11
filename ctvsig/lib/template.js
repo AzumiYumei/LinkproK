@@ -186,8 +186,10 @@ function normPlatforms(input, os, bad) {
 const CATEGORIES = new Set(['tv', 'set_top_box', 'mobile_phone']);
 
 /** Promotion-pool binding names. A template that declares `promotions` may bind
- * these; each send resolves to the one promotion the slot drew (see `build`). */
-const PROMO_FIELDS = new Set(['promo_id', 'promo_c', 'promo_deep_link', 'promo_url']);
+ * these; each send resolves to the one promotion the slot drew (see `build`).
+ * App-level pools also expose `promo_number` / `promo_name`; an arm maps the
+ * number to its channel-specific `c` / deep link. */
+const PROMO_FIELDS = new Set(['promo_id', 'promo_number', 'promo_name', 'promo_c', 'promo_deep_link', 'promo_url']);
 /** `category` is only an assertion; the rendered value always comes from the
  * identity. A mobile arm must say mobile_phone (or say nothing). */
 function normCategory(input, kind, bad) {
@@ -317,6 +319,8 @@ function applyPromotion(rec, promo) {
   rec.promo_c = promo.c;
   rec.promo_deep_link = promo.deep_link_value;
   rec.promo_url = promo.url;
+  rec.promo_number = promo.number != null ? String(promo.number) : String(promo.id || '').replace(/^.*?(\d+).*$/, '$1');
+  rec.promo_name = promo.name || promo.id;
   return rec;
 }
 

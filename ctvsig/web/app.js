@@ -13,6 +13,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 let meta = { fields: [], platforms: [], geos: [], limits: {} };
 let templates = [];
+let appTemplates = [];
+let currentApp = null;
 let curves = [];
 let presets = [];
 let fillSeq = 0;
@@ -103,6 +105,7 @@ async function boot() {
   applyLimits();
   drawer.renderFields('');
   fillTzOptions();
+  await loadAppTemplates();
   await loadTemplates();
   await loadPresets();
   await loadCurves();
@@ -220,11 +223,414 @@ async function loadTemplates() {
     $('#tpl-form').querySelectorAll('input,textarea,select').forEach((i) => (i.value = ''));
     tplRows.clear();
   }
-  const runSel = $('#run-template');
-  runSel.innerHTML = '';
-  for (const t of templates) runSel.append(Object.assign(el('option', '', t.name), { value: t.id }));
+  refreshRunOptions();
   loadFill();
 }
+
+/* ---------------- app templates (one app, several arms, one pool) ---------------- */
+
+const ARM_TEXT = { ctv: 'CTV 曝光（电视）', vta: 'VTA 曝光（手机）', cta: 'CTA 点击（手机）' };
+const ARM_ORDER = ['ctv', 'vta', 'cta'];
+
+async function loadAppTemplates() {
+  appTemplates = (await api('/api/app-templates')).rows;
+  $('#app-count').textContent = `${appTemplates.length} 个应用`;
+  const sel = $('#app-list');
+  sel.innerHTML = '';
+  for (const a of appTemplates) {
+    const tags = (a.armList || []).map((x) => x.toUpperCase()).join('/');
+    sel.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'}`), { value: a.id }));
+  }
+  if (appTemplates.length) {
+    const keep = appTemplates.find((a) => a.id === (currentApp && currentApp.id)) || appTemplates[0];
+    sel.value = keep.id;
+    openApp(keep);
+  } else {
+    currentApp = null;
+    renderApp({ name: '', app: {}, arms: {}, promotions: [] });
+  }
+  refreshRunOptions();
+}
+
+/** Work on a deep copy so an unsaved edit never leaks into the run form. */
+function openApp(a) {
+  currentApp = JSON.parse(JSON.stringify(a));
+  renderApp(currentApp);
+}
+
+function renderApp(a) {
+  $('#a-name').value = a.name || '';
+  $('#a-package').value = (a.app && a.app.package) || '';
+  $('#a-platform').value = (a.app && a.app.platform) || 'android';
+  // armProfiles come from the server list; a fresh/unsaved app re-derives what
+  // it can locally so the flags line is never blank
+  if (!Array.isArray(a.armProfiles) || !a.armProfiles.length) a.armProfiles = ARM_ORDER.filter((x) => a.arms && a.arms[x]).map((x) => localProfile(a, x));
+  const host = $('#app-arms');
+  host.innerHTML = '';
+  for (const arm of ARM_ORDER) host.append(armCard(a, arm));
+  const pool = $('#app-pool');
+  pool.innerHTML = '';
+  (a.promotions || []).forEach((p, i) => pool.append(poolRow(a, p, i)));
+  if (!(a.promotions || []).length) pool.append(el('p', 'hint', '还没有剧集。点「+ 剧集」添加；CTV/VTA/CTA 三臂共用这里的 c 与 deep link。'));
+}
+
+/** Local mirror of `appTemplate.armProfile`, for an app that has not been
+ * saved yet (the server's normalization has not run). */
+function localProfile(a, arm) {
+  const raw = (a.arms || {})[arm] || {};
+  const names = new Set((raw.query || []).map(([k]) => String(k).toLowerCase()).concat((raw.headers || []).map(([k]) => String(k).toLowerCase())));
+  return {
+    arm,
+    kind: arm === 'ctv' ? 'ctv' : 'mobile',
+    tv: arm === 'ctv',
+    verified: raw.verified === true,
+    xplatform: names.has('af_xplatform'),
+    gaid: names.has('advertising_id'),
+    model: names.has('af_model'),
+    osVersion: names.has('af_os_version'),
+    expect: raw.expect || { require: [], bound: [], forbid: [] },
+  };
+}
+
+function armCard(a, arm) {
+  const raw = (a.arms && a.arms[arm]) || null;
+  const profile = (a.armProfiles || []).find((p) => p.arm === arm) || null;
+  const card = el('div', `arm-card${raw && raw.enabled === false ? ' disabled' : ''}`);
+  const head = el('div', 'row between');
+  head.append(el('h4', '', ARM_TEXT[arm]));
+  const chk = el('input');
+  chk.type = 'checkbox';
+  chk.checked = Boolean(raw);
+  chk.title = '该应用是否启用此信号臂';
+  chk.addEventListener('change', () => {
+    if (chk.checked && !a.arms[arm]) {
+      a.arms[arm] = armScaffold(arm);
+      renderApp(a);
+    } else if (!chk.checked && a.arms[arm]) {
+      delete a.arms[arm];
+      renderApp(a);
+    }
+  });
+  const lbl = el('label', 'chk');
+  lbl.style.margin = '0';
+  lbl.append(chk, el('span', '', '启用'));
+  head.append(lbl);
+  card.append(head);
+  if (!raw) {
+    card.append(el('p', 'hint', '未启用'));
+    return card;
+  }
+  const url = el('input');
+  url.value = raw.url || '';
+  url.placeholder = 'https://…';
+  url.addEventListener('change', () => {
+    raw.url = url.value.trim();
+  });
+  card.append(el('label', '', '接口地址'), url);
+  const qn = (raw.query || []).length;
+  const hn = (raw.headers || []).length;
+  card.append(el('div', 'arm-meta', `查询 ${qn} 项 · 请求头 ${hn} 项 · ${raw.method || 'GET'} · 判定 HTTP ${raw.successStatus == null ? 200 : raw.successStatus}${raw.successBody ? ` + “${raw.successBody}”` : ''}`));
+  const flags = [];
+  flags.push(arm === 'ctv' ? '电视 UA + TV 平台' : '手机 UA');
+  flags.push(raw.query && raw.query.some(([k]) => k === 'af_xplatform') ? '跨平台' : '无跨平台');
+  flags.push(raw.query && raw.query.some(([k]) => k === 'advertising_id') ? '带 GAID' : '无 GAID');
+  flags.push(raw.query && raw.query.some(([k]) => k === 'af_model') ? '带机型/系统' : '');
+  flags.push(raw.query && raw.query.some(([k]) => k === 'redirect') ? 'redirect=false' : '');
+  card.append(el('div', 'arm-meta', flags.filter(Boolean).join(' · ')));
+  if (profile) {
+    const req = (profile.expect && profile.expect.require) || [];
+    const forbid = (profile.expect && profile.expect.forbid) || [];
+    const bits = [`臂类型 ${profile.kind === 'ctv' ? 'CTV（电视）' : '手机'}`];
+    if (profile.broken) bits.push('该臂参数目前无法解析：点「编辑请求」修正');
+    else bits.push(profile.verified ? '已验证配方' : '未实测：先「试发」确认');
+    if (req.length) bits.push(`必须 ${req.join(', ')}`);
+    if (forbid.length) bits.push(`禁止 ${forbid.join(', ')}`);
+    if (!raw.expect) bits.push('判定按请求自动推导');
+    card.append(el('div', `arm-meta${profile.verified ? '' : ' warn'}`, bits.join(' · ')));
+  }
+  const btn = el('button', 'mini', '编辑请求');
+  btn.addEventListener('click', () => openArmEditor(a, arm));
+  card.append(btn);
+  return card;
+}
+
+/** A ready-made arm shape, so "enable" does not produce an unrunnable arm.
+ * The CTV shape follows the measured Facebook recipe (no click id); the mobile
+ * arms keep their click id, which is how a handset impression is traced. */
+function armScaffold(arm) {
+  const common = [
+    ['af_xp', 'social'],
+    ['c', '{{promo_c}}'],
+    ['deep_link_value', '{{promo_deep_link}}'],
+    ['af_dp', 'playletszyhw://'],
+    ['af_sub1', '{{sub1}}'],
+  ];
+  const device = [];
+  if (arm === 'ctv') device.push(['af_viewthrough_lookback', '24h'], ['af_xplatform', 'true'], ['af_xplatform_vt_lookback', '72h']);
+  if (arm === 'vta') device.push(['af_viewthrough_lookback', '24h'], ['af_model', '{{model}}'], ['af_os_version', '{{os_version}}']);
+  if (arm === 'cta') device.push(['redirect', 'false'], ['advertising_id', '{{gaid}}'], ['af_model', '{{model}}'], ['af_os_version', '{{os_version}}']);
+  const tail = [
+    ['af_source_platform', '{{platform}}'],
+    ['af_source_device_category', '{{category}}'],
+    ['af_ip', '{{ip}}'],
+    ['af_ua', '{{ua}}'],
+  ];
+  // a click id belongs to the handset arms; the measured TV impression has none
+  const q = [...common, ...device, ...tail];
+  if (arm !== 'ctv') q.push(['clickid', '{{clickid}}']);
+  return {
+    enabled: true,
+    method: 'GET',
+    url: arm === 'cta' ? 'https://flickreelsapp.onelink.me/9hSQ' : 'https://impressions.onelink.me/9hSQ',
+    query: q,
+    headers: arm === 'ctv'
+      ? [['User-Agent', '{{ua}}'], ['Accept', 'text/html'], ['Accept-Language', '{{lang}}'], ['X-Forwarded-For', '{{ip}}']]
+      : [['User-Agent', '{{ua}}'], ['Accept', '*/*'], ['Host', arm === 'cta' ? 'flickreelsapp.onelink.me' : 'impressions.onelink.me'], ['Accept-Encoding', 'identity'], ['X-Forwarded-For', '{{ip}}']],
+    successStatus: 200,
+    successBody: 'OK',
+  };
+}
+
+function poolRow(a, p, i) {
+  const row = el('div', 'pool-row');
+  row.append(el('span', 'hint', String(i + 1)));
+  const name = el('input');
+  name.value = p.name || '';
+  name.placeholder = '剧名';
+  name.title = '剧名（只用于面板显示与统计）';
+  name.addEventListener('change', () => (p.name = name.value));
+  const number = el('input');
+  number.value = p.number || '';
+  number.placeholder = '剧集号';
+  number.title = '剧集号：c / deep link / 落地页按它生成';
+  number.addEventListener('change', () => {
+    p.number = number.value.trim();
+    if (!p.id) p.id = `zshi_${p.number}`;
+    if (!p.c) p.c = `linkpro-fb{zshi_${p.number}}`;
+    if (!p.deep_link_value) p.deep_link_value = `home_${p.number}_0_0_`;
+    if (!p.url) p.url = `https://www.flickreels.net/app-landing_page/${p.number}`;
+    renderApp(a);
+  });
+  const c = el('input');
+  c.value = p.c || '';
+  c.placeholder = 'c 参数';
+  c.className = 'mono';
+  c.addEventListener('change', () => (p.c = c.value.trim()));
+  const w = el('input');
+  w.type = 'number';
+  w.min = '0';
+  w.step = '0.5';
+  w.value = String(p.weight == null ? 1 : p.weight);
+  w.title = '默认剧集权重，任务里可再分配';
+  w.addEventListener('change', () => (p.weight = Math.max(0, Number(w.value) || 0)));
+  const del = el('button', 'del', '×');
+  del.title = '从剧集池删除';
+  del.addEventListener('click', () => {
+    a.promotions.splice(i, 1);
+    renderApp(a);
+  });
+  row.append(name, number, c, w, del);
+  return row;
+}
+
+/** The full per-arm editor: the same binder as the single-template page, but
+ * scoped to one arm of the app (query/headers/body/expect). */
+function openArmEditor(a, arm) {
+  const raw = a.arms[arm];
+  if (!raw) return;
+  currentTpl = null;
+  currentArmEdit = { appId: a.id, arm };
+  $('#tpl-list').value = '';
+  $('#t-name').value = `${a.name} · ${ARM_TEXT[arm]}`;
+  $('#t-arm').value = arm;
+  $('#t-os').value = osText(raw.os || {});
+  $('#t-url').value = raw.url || '';
+  $('#t-method').value = raw.method || 'GET';
+  $('#t-status').value = raw.successStatus == null ? 200 : raw.successStatus;
+  $('#t-sbody').value = raw.successBody || '';
+  $('#t-bodytype').value = raw.bodyType || 'none';
+  $('#t-body').value = raw.body || '';
+  $('#t-notes').value = raw.notes || '';
+  const ex = raw.expect || {};
+  $('#t-bound').value = Array.isArray(ex.bound) ? ex.bound.join(',') : '';
+  $('#t-forbid').value = Array.isArray(ex.forbid) ? ex.forbid.join(',') : '';
+  $('#t-json-all').checked = raw.successJsonMode === 'all';
+  tplRows.clear();
+  (raw.query || []).forEach((p) => tplRows.add('query', ...p));
+  (raw.headers || []).forEach((p) => tplRows.add('headers', ...p));
+  Object.entries(raw.successJson || {}).forEach(([k, v]) => tplRows.add('json', k, v));
+  const msg = $('#tpl-msg');
+  msg.textContent = `正在编辑应用「${a.name}」的 ${arm.toUpperCase()} 臂；「保存模板」写回该臂后，应用整体仍需在上方点「保存应用模板」。`;
+  msg.className = 'msg';
+}
+
+/** Write the binder back into the arm of the *draft* app. Persisting is a
+ * separate step ("保存应用模板"), so an arm edit and a pool edit saved in one
+ * go never fight over which copy the server holds. */
+function saveArmEdit() {
+  const meta = currentArmEdit;
+  if (!currentApp || currentApp.id !== meta.appId) throw new Error('应用已被切换或重建，请重新打开该臂');
+  const raw = currentApp.arms[meta.arm];
+  if (!raw) throw new Error('该臂已不存在');
+  const payload = {
+    url: $('#t-url').value.trim(),
+    method: $('#t-method').value,
+    // any hand edit invalidates the "verified recipe" marker: the shape the
+    // SignalHub review measured is no longer what this arm sends
+    verified: false,
+    successStatus: $('#t-status').value,
+    successBody: $('#t-sbody').value,
+    bodyType: $('#t-bodytype').value,
+    body: $('#t-body').value,
+    notes: $('#t-notes').value,
+    successJsonMode: $('#t-json-all').checked ? 'all' : 'any',
+    query: tplRows.map.query.map((r) => [r.k.value, r.v.value]),
+    headers: tplRows.map.headers.map((r) => [r.k.value, r.v.value]),
+    os: readOs($('#t-os').value),
+    successJson: Object.fromEntries(tplRows.map.json.filter((r) => r.k.value).map((r) => [r.k.value, r.v.value])),
+  };
+  const bound = readList($('#t-bound').value);
+  const forbid = readList($('#t-forbid').value);
+  if (bound.length || forbid.length) payload.expect = { ...(bound.length ? { bound } : {}), ...(forbid.length ? { forbid } : {}) };
+  else if (raw.expect) payload.expect = null;
+  currentApp.arms[meta.arm] = { ...raw, ...payload };
+  if (payload.expect == null) delete currentApp.arms[meta.arm].expect;
+  // the arm shape changed, so the locally derived profile must follow it
+  currentApp.armProfiles = ARM_ORDER.filter((x) => currentApp.arms && currentApp.arms[x]).map((x) => localProfile(currentApp, x));
+  renderApp(currentApp);
+  const msg = $('#tpl-msg');
+  msg.textContent = `已把 ${meta.arm.toUpperCase()} 臂写入草稿；点上方「保存应用模板」才会落盘。`;
+  msg.className = 'msg';
+}
+
+let currentArmEdit = null;
+
+/* ---- app template editor bindings ---- */
+$('#app-list').addEventListener('change', (e) => {
+  const a = appTemplates.find((x) => x.id === e.target.value);
+  if (a) openApp(a);
+});
+$('#app-new').addEventListener('click', () => {
+  currentApp = { id: `app_${Date.now().toString(36)}`, name: '新应用', app: { name: '', package: '', platform: 'android' }, arms: {}, promotions: [] };
+  renderApp(currentApp);
+});
+$('#app-del').addEventListener('click', async () => {
+  if (!currentApp || !appTemplates.some((a) => a.id === currentApp.id)) return;
+  if (!confirm(`删除应用模板「${currentApp.name}」？已建任务不受影响。`)) return;
+  await api(`/api/app-templates/${encodeURIComponent(currentApp.id)}`, { method: 'DELETE' });
+  toast('已删除应用模板');
+  await loadAppTemplates();
+});
+$('#app-pool-add').addEventListener('click', () => {
+  if (!currentApp) return;
+  const n = (currentApp.promotions || []).length + 1;
+  currentApp.promotions.push({
+    id: '',
+    number: '',
+    name: `新剧集 ${n}`,
+    c: '',
+    deep_link_value: '',
+    url: '',
+    weight: 1,
+    channels: {},
+  });
+  renderApp(currentApp);
+});
+$('#app-save').addEventListener('click', async () => {
+  const msg = $('#app-msg');
+  if (!currentApp) return;
+  // read the identity fields from the form into the draft first, so a name
+  // typed and saved in one go is the name that is stored
+  currentApp.name = $('#a-name').value.trim() || currentApp.name;
+  currentApp.app = {
+    name: $('#a-name').value.trim(),
+    package: $('#a-package').value.trim(),
+    platform: $('#a-platform').value,
+  };
+  const body = {
+    id: currentApp.id,
+    name: currentApp.name,
+    app: currentApp.app,
+    arms: currentApp.arms,
+    promotions: currentApp.promotions
+      .filter((p) => p.number || p.id || p.c)
+      .map((p) => {
+        const num = String(p.number || '').trim();
+        return {
+          id: p.id || (num ? `zshi_${num}` : ''),
+          number: num,
+          name: p.name,
+          c: p.c || (num ? `linkpro-fb{zshi_${num}}` : ''),
+          deep_link_value: p.deep_link_value || (num ? `home_${num}_0_0_` : ''),
+          url: p.url || (num ? `https://www.flickreels.net/app-landing_page/${num}` : ''),
+          weight: p.weight,
+          channels: p.channels || {},
+        };
+      }),
+    notes: currentApp.notes || '',
+  };
+  try {
+    const out = await api('/api/app-templates', { method: 'POST', body });
+    msg.textContent = '已保存';
+    msg.className = 'msg good';
+    await loadAppTemplates();
+    currentApp = JSON.parse(JSON.stringify(out.row));
+    renderApp(currentApp);
+    await refreshRunOptions();
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = 'msg bad';
+  }
+});
+$('#app-preview').addEventListener('click', async () => {
+  const pre = $('#app-preview-out');
+  if (!currentApp) return;
+  pre.classList.remove('hidden');
+  pre.textContent = '渲染中…';
+  try {
+    const out = await api(`/api/app-templates/${encodeURIComponent(currentApp.id)}/app-preview`, { method: 'POST', body: {} });
+    pre.textContent = (out.arms || []).map((a) => {
+      if (a.error) return `【${a.arm}】${a.error}`;
+      const hs = Object.entries(a.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+      return `【${a.arm} · 剧集 ${a.promotion || '—'}】\n${a.method} ${a.url}\n${hs}`;
+    }).join('\n\n');
+  } catch (err) {
+    pre.textContent = err.message;
+  }
+});
+
+/** Real one-shot send per arm: an unverified arm must be probed before a task
+ * relies on it, and a combined probe would hide which arm answered. */
+$$('.app-probe').forEach((btn) => btn.addEventListener('click', async () => {
+  const pre = $('#app-preview-out');
+  const msg = $('#app-msg');
+  if (!currentApp) return;
+  const arm = btn.dataset.arm;
+  pre.classList.remove('hidden');
+  pre.textContent = `试发 ${arm.toUpperCase()} …`;
+  msg.textContent = '';
+  try {
+    const geo = (readGeos()[0] || {}).cc;
+    const out = await api(`/api/app-templates/${encodeURIComponent(currentApp.id)}/probe`, {
+      method: 'POST',
+      body: { arm, geo: geo && geo !== 'ALL' ? geo : undefined },
+    });
+    const lines = [
+      `${out.ok ? '成功' : '失败'} · ${arm.toUpperCase()} · HTTP ${out.httpStatus} · ${out.ms}ms`,
+      out.identity ? `身份 ${out.identity.geo} · ${out.identity.platform} · ${out.identity.ip}${out.osFallback ? '（无该外壳，已回落）' : ''}` : '',
+      out.problems && out.problems.length ? `问题 ${out.problems.join('; ')}` : '',
+      out.request ? `\n${out.request.method} ${out.request.url}` : '',
+      out.body ? `\n返回:\n${out.body.slice(0, 1200)}` : '',
+    ].filter(Boolean);
+    pre.textContent = lines.join('\n');
+    msg.textContent = out.ok ? '试发成功（HTTP 200 不等于归因，只说明请求被接受）' : '试发失败，详见下方';
+    msg.className = `msg ${out.ok ? 'good' : 'bad'}`;
+  } catch (err) {
+    pre.textContent = err.message;
+    msg.textContent = err.message;
+    msg.className = 'msg bad';
+  }
+}));
 
 async function loadFill() {
   const box = $('#run-fill');
@@ -239,12 +645,18 @@ async function loadFill() {
   box.innerHTML = '<p class="hint">预览中…</p>';
   let data;
   try {
-    data = await api(`/api/templates/${encodeURIComponent(id)}/fill`, { method: 'POST', body: { cc } });
+    data = id.startsWith('app:')
+      ? await api(`/api/app-templates/${encodeURIComponent(id.slice(4))}/app-preview`, { method: 'POST', body: { cc } })
+      : await api(`/api/templates/${encodeURIComponent(id)}/fill`, { method: 'POST', body: { cc } });
   } catch (err) {
     if (seq === fillSeq) box.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
     return;
   }
   if (seq !== fillSeq) return; // a newer selection already ran
+  if (data.arms) {
+    renderAppFill(box, data, cc);
+    return;
+  }
   box.innerHTML = '';
 
   const head = el('div', 'fill-head');
@@ -302,6 +714,35 @@ async function loadFill() {
   bodyBox.append(ok);
 }
 
+/** App fill: one section per enabled arm, each a real rendered URL. */
+function renderAppFill(box, data, cc) {
+  box.innerHTML = '';
+  const head = el('div', 'fill-head');
+  head.append(el('b', '', `应用「${data.app?.name || ''}」· ${(data.arms || []).length} 个信号臂样本`));
+  head.append(el('span', 'meta', `样本身份 ${cc || '按密度随机'}`));
+  const toggle = el('button', 'mini', '收起');
+  head.append(toggle);
+  const body = el('div', 'fill-body');
+  toggle.addEventListener('click', () => {
+    const off = body.classList.toggle('hidden');
+    toggle.textContent = off ? '展开' : '收起';
+  });
+  box.append(head, body);
+  for (const a of data.arms || []) {
+    const sec = el('div', 'arm-section');
+    const shell = a.shell ? ` · ${a.shell}${a.osFallback ? '（回落到该国现有外壳）' : ''}` : '';
+    sec.append(el('h4', '', `${ARM_TEXT[a.arm] || a.arm}${a.promotion ? ` · 剧集 ${a.promotion}` : ''}${shell}`));
+    if (a.error) {
+      sec.append(el('p', 'hint', a.error));
+    } else {
+      sec.append(el('div', 'fill-row is-sub', `${a.method} ${a.url}`));
+      const hs = Object.entries(a.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+      if (hs) sec.append(el('pre', 'preview', hs));
+    }
+    body.append(sec);
+  }
+}
+
 $('#tpl-list').addEventListener('change', (e) => {
   const t = templates.find((x) => x.id === e.target.value);
   if (t) openTemplate(t);
@@ -309,6 +750,7 @@ $('#tpl-list').addEventListener('change', (e) => {
 
 function openTemplate(t) {
   currentTpl = t.id;
+  currentArmEdit = null;
   $('#t-name').value = t.name;
   $('#t-arm').value = t.arm || (t.kind === 'mobile' ? 'vta' : 'ctv');
   $('#t-os').value = osText(t.os);
@@ -393,6 +835,7 @@ $$('[data-add]').forEach((b) => b.addEventListener('click', () => tplRows.add(b.
 
 $('#tpl-new').addEventListener('click', () => {
   currentTpl = null;
+  currentArmEdit = null;
   $('#tpl-form').querySelectorAll('input[type=text],input:not([type]),textarea').forEach((i) => (i.value = ''));
   $('#t-name').value = '新模板';
   tplRows.clear();
@@ -402,6 +845,15 @@ $('#tpl-new').addEventListener('click', () => {
 
 $('#tpl-save').addEventListener('click', async () => {
   const msg = $('#tpl-msg');
+  if (currentArmEdit) {
+    try {
+      await saveArmEdit();
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.className = 'msg bad';
+    }
+    return;
+  }
   const payload = {
     id: currentTpl || undefined,
     name: $('#t-name').value,
@@ -874,6 +1326,26 @@ function usePresetForTask(p) {
 /* ================= run (tasks) ================= */
 
 function refreshRunOptions() {
+  // signal source: app templates first (the current model), legacy single-arm
+  // templates afterwards so old recipes stay runnable
+  const runSel = $('#run-template');
+  const keepRun = runSel.value;
+  runSel.innerHTML = '';
+  if (appTemplates.length) {
+    const g = el('optgroup');
+    g.label = '应用模板（CTV/VTA/CTA + 剧集池）';
+    for (const a of appTemplates) g.append(Object.assign(el('option', '', `${a.name} · ${(a.armList || []).join('/').toUpperCase()}`), { value: `app:${a.id}` }));
+    runSel.append(g);
+  }
+  if (templates.length) {
+    const g = el('optgroup');
+    g.label = '单臂模板（旧版）';
+    for (const t of templates) g.append(Object.assign(el('option', '', t.name), { value: t.id }));
+    runSel.append(g);
+  }
+  if (keepRun && [...runSel.options].some((o) => o.value === keepRun)) runSel.value = keepRun;
+  renderMixPanel();
+
   const sel = $('#run-curve');
   const keep = sel.value;
   sel.innerHTML = '';
@@ -887,7 +1359,209 @@ function refreshRunOptions() {
   for (const c of curves) sel.append(Object.assign(el('option', '', `自定义 · ${c.name}`), { value: c.id }));
   if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
   refreshCurvePreview();
+  loadFill();
 }
+
+/** The selected source is an app id (`app:<id>`) or empty when only legacy
+ * templates are installed. */
+function selectedApp() {
+  const v = $('#run-template').value;
+  return v.startsWith('app:') ? appTemplates.find((a) => a.id === v.slice(4)) : null;
+}
+
+const mixState = {
+  arms: {}, // arm → weight
+  promos: {}, // promo id → weight (absent = not sent)
+  known: new Set(), // pool ids already rendered for this app
+  appId: null,
+};
+
+/** Rebuild the arm + drama mix controls for the selected app. A legacy
+ * template hides the block entirely. */
+function renderMixPanel() {
+  const app = selectedApp();
+  const box = $('#run-mix');
+  if (!box) return;
+  if (!app) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  if (mixState.appId !== app.id) {
+    mixState.appId = app.id;
+    mixState.arms = {};
+    mixState.promos = {};
+    mixState.known = new Set();
+    for (const arm of app.armList || []) mixState.arms[arm] = 1;
+    for (const p of app.promotions || []) mixState.promos[p.id] = Number(p.weight) || 1;
+  }
+  // arms
+  const armsHost = $('#run-mix-arms');
+  armsHost.innerHTML = '';
+  // Same reconciliation for arms: an app re-saved with another arm enabled must
+  // join this task's mix at weight 1 (the number its input shows), not stay
+  // absent and silently fire 0 slots while the panel looks even.
+  for (const arm of app.armList || []) if (mixState.arms[arm] == null) mixState.arms[arm] = 1;
+  for (const arm of Object.keys(mixState.arms)) if (!(app.armList || []).includes(arm)) delete mixState.arms[arm];
+  for (const arm of app.armList || []) {
+    const prof = (app.armProfiles || []).find((p) => p.arm === arm) || null;
+    const lab = el('label', '', `${ARM_TEXT[arm] || arm}${prof && !prof.verified ? '（未实测）' : ''}`);
+    lab.title = prof
+      ? `${prof.kind === 'ctv' ? '电视设备' : '手机设备'}${prof.xplatform ? ' · 跨平台' : ''}${prof.gaid ? ' · 带 GAID' : ''}${prof.verified ? ' · 已验证配方' : ' · 先在模板页试发确认'}`
+      : arm;
+    const inp = el('input');
+    inp.type = 'number';
+    inp.min = '0';
+    inp.step = '1';
+    inp.value = String(mixState.arms[arm] == null ? 1 : mixState.arms[arm]);
+    inp.addEventListener('input', () => {
+      mixState.arms[arm] = Math.max(0, Number(inp.value) || 0);
+      updateMixNote(app);
+    });
+    lab.append(inp);
+    armsHost.append(lab);
+  }
+  // dramas
+  const pool = $('#run-mix-pool');
+  pool.innerHTML = '';
+  // Reconcile the selection with the app's current pool. The template page can
+  // save the same app id again with rows added or removed, and an id the server
+  // no longer knows would make it reject the whole task ("不在剧集池"). Only
+  // prune once the app has a pool: an empty pool while the editor is mid-save
+  // must not wipe the selection. Rows added since the last render join at their
+  // own pool weight; rows already rendered keep the operator's checkbox state,
+  // including a deliberate exclusion.
+  const poolIds = new Set((app.promotions || []).map((p) => p.id));
+  if (poolIds.size) {
+    for (const id of Object.keys(mixState.promos)) if (!poolIds.has(id) && mixState.known.has(id)) delete mixState.promos[id];
+    for (const p of app.promotions || []) {
+      if (mixState.known.has(p.id) || p.id in mixState.promos) continue;
+      mixState.promos[p.id] = Number(p.weight) || 1;
+    }
+  }
+  mixState.known = poolIds;
+  for (const p of app.promotions || []) {
+    const row = el('div', 'promo-row');
+    const chk = el('input');
+    chk.type = 'checkbox';
+    chk.checked = mixState.promos[p.id] != null;
+    const w = el('input');
+    w.type = 'number';
+    w.min = '0';
+    w.step = '0.5';
+    w.value = String(mixState.promos[p.id] == null ? (p.weight || 1) : mixState.promos[p.id]);
+    w.disabled = !chk.checked;
+    chk.addEventListener('change', () => {
+      if (chk.checked) mixState.promos[p.id] = Number(w.value) || 1;
+      else delete mixState.promos[p.id];
+      w.disabled = !chk.checked;
+      updateMixNote(app);
+    });
+    w.addEventListener('input', () => {
+      if (chk.checked) mixState.promos[p.id] = Math.max(0, Number(w.value) || 0);
+      updateMixNote(app);
+    });
+    chk.title = '本任务是否发送该剧集';
+    const name = el('span', 'pname', p.name || p.id);
+    name.title = `${p.id} · ${p.c || ''}`;
+    row.append(chk, name, w);
+    pool.append(row);
+  }
+  updateMixNote(app);
+}
+
+/** Ask the server for the exact quota (the same code a task uses), so the
+ * preview cannot drift from what will actually fire. A failed request falls
+ * back to the local estimate. */
+let mixSeq = 0;
+let mixTimer = 0;
+function updateMixNote(app) {
+  const note = $('#run-mix-hint');
+  if (!note) return;
+  const total = Math.max(1, Number($('#run-count').value) || 0);
+  const arms = (app.armList || []).filter((a) => mixState.arms[a] > 0);
+  const sum = arms.reduce((x, a) => x + (mixState.arms[a] || 0), 0);
+  const promos = Object.entries(mixState.promos).filter(([, w]) => w > 0);
+  if (!sum) {
+    // invalidate any request still in flight, or its answer would overwrite
+    // this message a moment later
+    mixSeq++;
+    if (mixTimer) clearTimeout(mixTimer);
+    mixTimer = 0;
+    note.textContent = '没有选中的信号臂：任务会用全部已启用臂均分。';
+    return;
+  }
+  const seq = ++mixSeq;
+  const fallback = () => {
+    const psum = promos.reduce((x, [, w]) => x + w, 0);
+    const plist = !(app.promotions || []).length
+      ? ['剧集池为空，任务无法创建']
+      : promos.length
+        ? promos.map(([id, w]) => `${id.replace(/^zshi_/, '')} ≈ ${Math.floor((w / psum) * total)}`)
+        : ['沿用剧集池默认权重'];
+    note.textContent = `共 ${total} 条：${arms.map((a) => `${a.toUpperCase()} ≈ ${Math.floor((mixState.arms[a] / sum) * total)}`).join(' · ')}；剧集 ${plist.join(' · ')}。`;
+  };
+  const body = {
+    count: total,
+    armWeights: Object.fromEntries(arms.map((a) => [a, mixState.arms[a]])),
+    promotionMix: promos.length ? Object.fromEntries(promos) : undefined,
+  };
+  // typing in a weight fires an input event per keystroke; only the last value
+  // matters, and each request walks the whole pool. `seq` still guards against
+  // a slow answer overwriting a newer note.
+  if (mixTimer) clearTimeout(mixTimer);
+  mixTimer = setTimeout(() => {
+    api(`/api/app-templates/${encodeURIComponent(app.id)}/mix`, { method: 'POST', body })
+      .then((out) => {
+        if (seq !== mixSeq) return;
+        const parts = out.arms.filter((a) => a.planned > 0).map((a) => `${a.arm.toUpperCase()} ${a.planned}`);
+        const plist = out.promotions.map((p) => `${p.id.replace(/^zshi_/, '')} ${p.planned}`);
+        // "no drama picked" is legal only when the pool has rows (its own weights
+        // apply); an empty pool means the task will be refused, so say that
+        // instead of claiming the pool's weights will be used
+        const dramaText = out.promotions.length
+          ? promos.length
+            ? `剧集 ${plist.join(' · ')}`
+            : `未勾选剧集，沿用池内 ${out.promotions.length} 部剧的默认权重`
+          : '剧集池为空，任务会被拒绝：先在模板页添加剧集';
+        note.textContent = out.promotions.length
+          ? `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}。按权重精确分配（误差 < 1 条），同一槽位重试不换臂/剧集。`
+          : `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}。`;
+      })
+      .catch(() => {
+        if (seq === mixSeq) fallback();
+      });
+  }, 220);
+}
+
+$('#mix-even').addEventListener('click', () => {
+  const app = selectedApp();
+  if (!app) return;
+  for (const id of Object.keys(mixState.promos)) mixState.promos[id] = 1;
+  renderMixPanel();
+});
+$('#mix-all').addEventListener('click', () => {
+  const app = selectedApp();
+  if (!app) return;
+  for (const p of app.promotions || []) if (!(p.id in mixState.promos)) mixState.promos[p.id] = Number(p.weight) || 1;
+  renderMixPanel();
+});
+/** Arm shares: one each, so the signal mix is even in the fewest clicks. */
+$('#mix-arm-even').addEventListener('click', () => {
+  const app = selectedApp();
+  if (!app) return;
+  for (const arm of app.armList || []) mixState.arms[arm] = 1;
+  renderMixPanel();
+});
+/** Drama shares: every pool row at its own default weight (the pool editor's
+ * number), so a task reproduces the app's default mix without editing each. */
+$('#mix-pool-weight').addEventListener('click', () => {
+  const app = selectedApp();
+  if (!app) return;
+  mixState.promos = {};
+  for (const p of app.promotions || []) mixState.promos[p.id] = Number(p.weight) || 1;
+  renderMixPanel();
+});
 
 let previewSeq = 0;
 async function refreshCurvePreview() {
@@ -1104,9 +1778,10 @@ function buildLiveCard(id) {
   const canvas = el('canvas');
   canvas.height = 120;
   const nextLine = el('div', 'meta');
+  const armLine = el('div', 'meta arm-line');
   const stream = el('ul', 'stream');
-  card.append(head, kpis, bar, legend, canvas, nextLine, stream);
-  card._ui = { title, cells, barInner, canvas, nextLine, stream, meta: null };
+  card.append(head, kpis, armLine, bar, legend, canvas, nextLine, stream);
+  card._ui = { title, cells, barInner, canvas, nextLine, armLine, stream, meta: null };
   return card;
 }
 
@@ -1154,6 +1829,14 @@ function updateLiveCard(card, entry) {
     ? `下一条信号 ${hhmm(next)}（按当地曲线等待）`
     : (isLive(run.state) ? '等待排程…' : '');
   if (ui.nextLine.textContent !== nextText) ui.nextLine.textContent = nextText;
+  // per-arm counts on an app task (skip the DOM when no arm data arrived)
+  if (ui.armLine) {
+    const live = Array.isArray(run.arms) ? run.arms : [];
+    const armText = live.length > 1
+      ? live.filter((a) => a.planned > 0).map((a) => `${a.arm.toUpperCase()} ${a.sent}/${a.planned}${a.failed || a.error ? `（失败 ${a.failed + a.error}）` : ''}`).join(' · ')
+      : '';
+    if (ui.armLine.textContent !== armText) ui.armLine.textContent = armText;
+  }
   // stream: newest first. Only rebuild when the head item changed; dropping the
   // oldest row alone is handled by removing the tail instead of a full redraw.
   const want = entry.stream;
@@ -1179,6 +1862,8 @@ function streamRow(item) {
   const li = el('li');
   const cls = item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'fail' : 'err';
   li.append(el('span', 't', item.at || ''), el('span', cls, STATUS_TEXT[item.status] || item.status), el('span', '', `#${item.slot}`), el('span', '', item.geo || ''));
+  if (item.arm) li.append(el('span', 'dimtag', String(item.arm).toUpperCase()));
+  if (item.promotion) li.append(el('span', 'dimtag', String(item.promotion).replace(/^zshi_/, '')));
   if (item.localHour != null) li.append(el('span', '', `当地 ${String(item.localHour).padStart(2, '0')}:00`));
   if (item.persisted === false) li.append(el('span', 'dimtag', '未落盘'));
   if (item.problems && item.problems.length) li.append(el('span', 'err', item.problems[0]));
@@ -1315,9 +2000,14 @@ $('#run-start').addEventListener('click', async () => {
     curve = { mode: 'custom', name: c.name, tz: c.tz, nodes: c.nodes };
   }
   try {
+    const app = selectedApp();
+    const promoWeights = app ? Object.fromEntries(Object.entries(mixState.promos).filter(([, w]) => w > 0)) : null;
     const body = {
       name: $('#run-name').value,
-      templateId: $('#run-template').value,
+      appTemplateId: app ? app.id : undefined,
+      templateId: app ? undefined : $('#run-template').value,
+      armWeights: app ? Object.fromEntries((app.armList || []).map((a) => [a, mixState.arms[a] || 0])) : undefined,
+      promotionMix: app && promoWeights && Object.keys(promoWeights).length ? promoWeights : undefined,
       geoList: readGeos().map((g) => g.cc),
       geoWeights: readGeos().map((g) => g.weight),
       count: Number($('#run-count').value),
@@ -1339,7 +2029,14 @@ $('#run-start').addEventListener('click', async () => {
   }
 });
 
-$('#run-template').addEventListener('change', loadFill);
+$('#run-template').addEventListener('change', () => {
+  renderMixPanel();
+  loadFill();
+});
+$('#run-count').addEventListener('input', () => {
+  const app = selectedApp();
+  if (app) updateMixNote(app);
+});
 $('#run-geo').addEventListener('change', () => addGeo($('#run-geo').value));
 $('#run-geos').addEventListener('change', () => {
   syncGeoPicker();
@@ -1374,10 +2071,15 @@ function renderStatsTable(rows) {
     const done = r.stats.done + r.stats.skipped;
     const tr = el('tr');
     const name = r.name || r.templateName || r.templateId;
+    const src = el('td');
+    src.append(el('div', '', r.templateName || r.templateId));
+    if (Array.isArray(r.arms) && r.arms.length > 1) {
+      src.append(el('div', 'meta', r.arms.map((a) => `${String(a.arm).toUpperCase()} ${a.planned}`).join(' · ')));
+    }
     tr.append(
       el('td', '', fmtTime(r.startedAt)),
       el('td', '', name),
-      el('td', '', r.templateName || r.templateId),
+      src,
       el('td', '', `${done}/${r.stats.total}`),
       el('td', 's-ok', String(r.stats.sent)),
       el('td', 's-fail', String(r.stats.failed)),
@@ -1525,6 +2227,7 @@ async function refreshDetail(reset, more = false) {
   const cap = data.taskRows > 0 ? `${data.taskRows} 行` : '不限';
   $('#dt-meta').textContent = [
     `任务 ${run.id}`,
+    run.app ? `应用 ${run.app.name || run.app.id}` : null,
     `模板 ${run.templateName || run.templateId}`,
     `地区 ${geoLabel(run.def)}`,
     `曲线 ${curveName}`,
@@ -1544,6 +2247,8 @@ async function refreshDetail(reset, more = false) {
   ].filter(Boolean).join(' · ');
   drawTaskCurve($('#dt-curve'), run, 130);
   fillGeoTable('#dt-geo', sum.byGeo);
+  fillArmTable(run, sum.byArm || {});
+  fillPromoTable(run, sum.byPromotion || {});
 
   tbody.innerHTML = more ? tbody.innerHTML : '';
   for (const r of data.ledger.rows) {
@@ -1551,6 +2256,8 @@ async function refreshDetail(reset, more = false) {
     tr.append(
       el('td', '', fmtTime(r.ts)),
       el('td', r.status === 'sent' ? 's-ok' : r.status === 'failed' ? 's-fail' : 's-err', STATUS_TEXT[r.status] || r.status),
+      el('td', '', r.arm ? String(r.arm).toUpperCase() : '—'),
+      el('td', '', r.promotion ? String(r.promotion).replace(/^zshi_/, '') : '—'),
       el('td', '', r.geo || '—'),
       el('td', '', r.localHour != null ? `${String(r.localHour).padStart(2, '0')}:00` : '—'),
       el('td', '', r.platform || '—'),
@@ -1566,6 +2273,7 @@ async function refreshDetail(reset, more = false) {
       box.textContent = [
         `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? `（${r.note || '未落盘'}）` : ''}`,
         `身份 ${r.identity}  地区 ${r.geo}  IP ${r.ip} (${r.ipSource})`,
+        r.arm || r.promotion ? `信号 ${r.arm ? String(r.arm).toUpperCase() : '—'}  剧集 ${r.promotion || '—'}${r.promotionName ? `（${r.promotionName}）` : ''}` : '',
         `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms${r.localHour != null ? `  当地 ${String(r.localHour).padStart(2, '0')}:00（${r.tz || '?'}）` : ''}`,
         r.platform || r.cacheState ? `平台 ${r.platform || '—'}  缓存 ${r.cacheState || '—'}` : '',
         r.upstreamHeaders ? `上游头 ${Object.entries(r.upstreamHeaders).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : '',
@@ -1592,11 +2300,76 @@ async function refreshDetail(reset, more = false) {
 
 function fillGeoTable(sel, by) {
   const body = $(`${sel} tbody`);
+  if (!body) return;
   body.innerHTML = '';
-  const rows = Object.entries(by).sort((a, b) => b[1].total - a[1].total);
+  const rows = Object.entries(by || {}).sort((a, b) => b[1].total - a[1].total);
   for (const [k, v] of rows) {
     const tr = el('tr');
     tr.append(el('td', '', k), el('td', 's-ok', String(v.ok)), el('td', 's-fail', String(v.fail)), el('td', 's-err', String(v.err)), el('td', '', pct(v.ok, v.total)));
+    body.append(tr);
+  }
+}
+
+/** Per-arm table: planned quota from the task snapshot next to what the ledger
+ * counted per arm, so a mix can be checked at a glance. */
+function fillArmTable(run, by) {
+  const body = $('#dt-arm tbody');
+  if (!body) return;
+  body.innerHTML = '';
+  const planned = Array.isArray(run.arms) ? run.arms : [];
+  const seen = new Set();
+  for (const a of planned) {
+    seen.add(a.arm);
+    const got = by[a.arm] || { ok: 0, fail: 0, err: 0, total: 0 };
+    const tr = el('tr');
+    tr.append(
+      el('td', '', `${String(a.arm).toUpperCase()}${a.kind === 'mobile' ? '（手机）' : '（电视）'}`),
+      el('td', '', String(a.planned)),
+      el('td', 's-ok', String(got.ok)),
+      el('td', 's-fail', String(got.fail)),
+      el('td', 's-err', String(got.err)),
+    );
+    body.append(tr);
+  }
+  for (const [arm, got] of Object.entries(by)) {
+    if (seen.has(arm)) continue;
+    const tr = el('tr');
+    tr.append(el('td', '', arm), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
+    body.append(tr);
+  }
+  if (!body.children.length) {
+    const tr = el('tr');
+    tr.append(el('td', 'hint', '暂无信号'));
+    body.append(tr);
+  }
+}
+
+/** Per-drama table: planned (from the task's snapshot) next to what the ledger
+ * actually counted, so a mix can be checked without grepping the ledger. */
+function fillPromoTable(run, by) {
+  const body = $('#dt-promo tbody');
+  if (!body) return;
+  body.innerHTML = '';
+  const planned = Array.isArray(run.promotions) ? run.promotions : [];
+  const seen = new Set();
+  for (const p of planned) {
+    seen.add(p.id);
+    const got = by[p.id] || { ok: 0, fail: 0, err: 0, total: 0 };
+    const tr = el('tr');
+    tr.append(
+      el('td', '', p.name || p.id),
+      el('td', '', String(p.planned)),
+      el('td', '', String(p.actual)),
+      el('td', 's-ok', String(got.ok)),
+      el('td', 's-fail', String(got.fail)),
+      el('td', 's-err', String(got.err)),
+    );
+    body.append(tr);
+  }
+  for (const [id, got] of Object.entries(by)) {
+    if (seen.has(id)) continue;
+    const tr = el('tr');
+    tr.append(el('td', '', id), el('td', '', '—'), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
     body.append(tr);
   }
 }
@@ -1651,6 +2424,7 @@ es.onmessage = (ev) => {
       if (e.pending != null) en.run.pending = e.pending;
       if (e.actualBins) en.run.actualBins = e.actualBins;
       if (e.failBins) en.run.failBins = e.failBins;
+      if (e.arms) en.run.arms = en.run.arms.map((a) => { const f = e.arms.find((x) => x.arm === a.arm); return f ? { ...a, ...f } : a; });
       if (e.planBins && !(en.run.planBins || []).some((v) => v > 0)) en.run.planBins = e.planBins;
       queueRender();
     }
