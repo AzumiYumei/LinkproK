@@ -105,6 +105,26 @@ check('三种比例都以百分比输入并 clamp', () => {
   }
 });
 
+check('比例联动：改一行，其余行按现值吸收差额并保持合计 100%', () => {
+  // the shared math must be loaded before app.js, and app.js must use it for
+  // every edit path (arm mix, drama mix, pid mix, both app pools)
+  assert.ok(/<script src="\.\/mixmath\.js"><\/script>\s*<script src="\.\/app\.js">/.test(html), 'index.html 未按顺序加载 mixmath.js');
+  const math = require(path.join(root, 'web/mixmath.js'));
+  assert.deepStrictEqual(math.rebalanceWeights([33.33, 33.33, 33.34], 0, 0), [0, 49.99, 50.01], '调成 0 后其余按现值重分');
+  assert.deepStrictEqual(math.rebalanceWeights([50, 50], 0, 100), [100, 0], '单行调到 100 其余归零');
+  assert.deepStrictEqual(math.rebalanceWeights([33.33, 33.33, 33.34], 1, 20), [39.99, 20, 40.01], '其余两行按现值吸收（余数给小数部分最大者）');
+  const norm = math.normalizeWeights([1, 1, 1, 1, 1, 1, 1]);
+  assert.strictEqual(Math.round(norm.reduce((a, b) => a + b, 0) * 100) / 100, 100, '归一后合计恰为 100');
+  const parts = math.splitPct(100, [1, 2, 3]);
+  assert.deepStrictEqual(parts, [16.67, 33.33, 50], '按比例拆分');
+  assert.deepStrictEqual(math.rebalanceWeights([100], 0, 0), [100], '唯一一行永远是 100%');
+  assert.deepStrictEqual(math.rebalanceWeights([25, 25, 50], 2, 0), [50, 50, 0], '调成 0 的项不再占份额');
+  assert.deepStrictEqual(math.rebalanceWeights([20, 20, 60], 0, 150), [100, 0, 0], '超过 100 先 clamp，其余归零');
+  assert.ok(js.includes('linkedEdit(mixState.arms') && js.includes('linkedEdit(mixState[key]'), 'app.js 未在三种比例里调用联动');
+  assert.ok(js.includes('syncGroupInputs'), 'app.js 未同步联动后的其它输入框');
+  assert.ok(/MixMath\.rebalanceWeights\(rows\.map/.test(js), '模板页剧集/PID 池未联动');
+});
+
 check('旧单臂模板界面已移除', () => {
   for (const id of ['tpl-list', 'tpl-new', 'tpl-del']) {
     assert.ok(!htmlIds.has(id), `index.html 仍残留旧元素 ${id}`);

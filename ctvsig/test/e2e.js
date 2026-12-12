@@ -514,6 +514,26 @@ const api = (base, p, method = 'GET', body) =>
     JSON.stringify(mixPrev.data).slice(0, 300));
   const badMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, promotionMix: { zshi_nope: 10 } });
   ok('未知剧集被点名拒绝', badMix.code === 400 && /zshi_nope/.test(badMix.data.error), JSON.stringify(badMix.data));
+  // the panel now sends whatever the operator sees; a zero share must exclude
+  // that arm from the plan instead of leaving a stale quota behind
+  const zeroMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 40, armWeights: { ctv: 0, vta: 100 } });
+  const zeroCtv = zeroMix.data.arms?.find((a) => a.arm === 'ctv');
+  ok('零比例的臂不进入预览配额',
+    zeroMix.code === 200 && zeroMix.data.arms.find((a) => a.arm === 'vta')?.planned === 40 && !(zeroCtv && zeroCtv.planned > 0),
+    JSON.stringify(zeroMix.data).slice(0, 260));
+  const partialMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 40, promotionMix: { zshi_11: 30, zshi_13: 30 } });
+  ok('只提交两项剧集比例时按占比归一到 100%',
+    partialMix.code === 200 && partialMix.data.promotions.every((p) => p.planned === 20),
+    JSON.stringify(partialMix.data).slice(0, 260));
+  // draft preview: unsaved editor content is rendered without persisting it
+  const draftPrev = await api(base, '/api/app-templates/e2e-app/app-preview', 'POST', {
+    app: { ...testApp, arms: { ...testApp.arms, ctv: { ...testApp.arms.ctv, url: `http://127.0.0.1:${fxPort}/draft-ctv` } } },
+  });
+  const storedPrev = await api(base, '/api/app-templates/e2e-app/app-preview', 'POST', {});
+  ok('草稿预览渲染未保存的臂且不落盘',
+    draftPrev.code === 200 && draftPrev.data.arms?.some((a) => String(a.url || '').includes('/draft-ctv'))
+    && storedPrev.data.arms.every((a) => !String(a.url || '').includes('/draft-ctv')),
+    JSON.stringify({ draft: draftPrev.data.arms?.map((a) => a.url || a.error), stored: storedPrev.data.arms?.map((a) => a.url) }).slice(0, 300));
   const badPid = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, pidMix: { nope: 100 } });
   ok('未知 PID 被点名拒绝', badPid.code === 400 && /PID/.test(badPid.data.error), JSON.stringify(badPid.data));
   // a non-numeric percentage is an error now that the panel promises a number

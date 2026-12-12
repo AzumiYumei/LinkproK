@@ -106,10 +106,9 @@ class Run {
     this.def = def;
     this.armTpls = Array.isArray(arms) && arms.length ? arms : [tpl];
     this.tpl = this.armTpls[0];
-    // arm weights may arrive as the app's `{ ctv: 50, cta: 50 }` map (the frozen
-    // def of an app run, create and rerun alike) or as a positional array
-    // parallel to `arms` (a unit test firing one arm template directly)
-    this._armWeights = armWeights || null;
+    // arm weights are the app's frozen `{ ctv: 50, cta: 50 }` map (an app run's
+    // def, create and rerun alike); a missing/empty map means an even split
+    this._armWeights = armWeights && typeof armWeights === 'object' ? armWeights : null;
     // first-running arm names the task; an app run overrides both fields in
     // `snapshot` with the app id/name it was started from
     // a per-task key so a promotion pool mixes dramas differently in each task
@@ -378,11 +377,9 @@ class Run {
   _makeMixes(total) {
     const n = Math.max(0, Math.floor(Number(total) || 0));
     const src = this._armWeights;
-    const weights = this.armTpls.map((t, i) => {
-      let w = 1;
-      if (Array.isArray(src)) w = src.length === this.armTpls.length ? Number(src[i]) : 0;
-      else if (src && typeof src === 'object') w = Number(src[t.arm || '']) || 0;
-      return Number.isFinite(w) && w > 0 ? w : 0;
+    const weights = this.armTpls.map((t) => {
+      const w = src ? Number(src[t.arm || '']) || 0 : 1;
+      return w > 0 ? w : 0;
     });
     const armLayout = mix.layout(weights.some((w) => w > 0) ? weights : this.armTpls.map(() => 1), n);
     this._armQuota = armLayout.quota;

@@ -1091,6 +1091,12 @@ check('应用模板：信号比例精确配额（长任务误差 < 1 条）', ()
   const nan = [];
   appTemplate.normalizeArmMix({ ctv: 'abc' }, app, nan);
   assert.ok(nan.some((m) => m.includes('信号比例')), '非数字比例必须报错');
+  // a client that sends a partial mix (e.g. only the two rows it edited) is
+  // still a distribution: the server rescales, never "80% total"
+  const partial = appTemplate.normalizeArmMix({ ctv: 20, vta: 20 }, app);
+  assert.deepStrictEqual(partial, { ctv: 50, vta: 50, cta: 0 }, '只提交两项时按比例归一到 100%');
+  const uneven = appTemplate.normalizeArmMix({ ctv: 70, vta: 20, cta: 10 }, app);
+  assert.deepStrictEqual(uneven, { ctv: 70, vta: 20, cta: 10 }, '合计已是 100 时原样保留');
 });
 
 async function appRunMix() {

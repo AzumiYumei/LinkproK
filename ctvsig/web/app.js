@@ -418,28 +418,99 @@ function poolRow(a, p, i) {
   w.value = String(p.weight == null ? 0 : p.weight);
   w.title = '默认剧集比例（%），任务里可再分配';
   w.addEventListener('change', () => {
-    p.weight = clampPct(w.value);
-    w.value = String(p.weight);
+    // pool percentages are linked too: the other rows absorb the difference
+    const rows = a.promotions || [];
+    const next = MixMath.rebalanceWeights(rows.map((x) => clampPct(x.weight)), i, w.value);
+    rows.forEach((x, k) => (x.weight = next[k]));
     renderApp(a);
   });
   const del = el('button', 'del', '×');
   del.title = '从剧集池删除';
   del.addEventListener('click', () => {
     a.promotions.splice(i, 1);
+    // the pool stays a 100% distribution: the remaining rows absorb the share
+    const rest = a.promotions || [];
+    if (rest.length) {
+      const next = MixMath.normalizeWeights(rest.map((x) => clampPct(x.weight)));
+      rest.forEach((x, k) => (x.weight = next[k]));
+    }
     renderApp(a);
   });
   row.append(name, number, c, w, del);
   return row;
 }
 
-/** Clamp a percentage to [0, 100], keeping two decimals: the server normalizes
- * pools with hundredth precision (seven even rows are 14.29 / 14.26), so
- * rounding the display to tenths would make the total read 100.1%. */
-const clampPct = (v) => {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(Math.max(0, Math.min(100, n)) * 100) / 100;
-};
+/** Clamp a percentage to [0, 100], keeping two decimals. Linked edits use
+ * `MixMath.splitPct` so the whole group always totals exactly 100%. */
+const clampPct = MixMath.clampPct;
+
+/** Even percentages over `n` rows summing to exactly 100. */
+function evenPcts(ids) {
+  const pcts = MixMath.normalizeWeights(ids.map(() => 1));
+  return Object.fromEntries(ids.map((id, i) => [id, pcts[i]]));
+}
+/** A pool's own percentages, normalized to a 100% distribution. Only rows the
+ * pool itself sends (weight > 0) join the task: a 0% pool row must not appear
+ * pre-checked at 0%, which is the "is it 0% or 14%?" ambiguity. A pool where
+ * nothing is enabled falls back to an even split so it is still usable. */
+function poolPcts(rows) {
+  const list = rows || [];
+  if (!list.length) return {};
+  const positive = list.filter((r) => clampPct(r.weight) > 0);
+  if (!positive.length) {
+    const even = MixMath.normalizeWeights(list.map(() => 1));
+    return Object.fromEntries(list.map((r, i) => [r.id, even[i]]));
+  }
+  const next = MixMath.normalizeWeights(positive.map((r) => clampPct(r.weight)));
+  return Object.fromEntries(positive.map((r, i) => [r.id, next[i]]));
+}
+
+/** Apply a linked edit to one row of a `{ id: percent }` group: the other rows
+ * absorb the rest in proportion to their current values, so the group sums to
+ * 100 and every displayed number is the real share. */
+function linkedEdit(group, id, value) {
+  const ids = Object.keys(group);
+  const idx = ids.indexOf(id);
+  if (idx < 0) return group;
+  const next = MixMath.rebalanceWeights(ids.map((k) => group[k]), idx, value);
+  ids.forEach((k, i) => (group[k] = next[i]));
+  return group;
+}
+
+/** Rewrite a focused percentage input whose text is outside 0–100, so the
+ * displayed number never disagrees with the group it just rebalanced. In-range
+ * typing is left alone, which keeps the caret where the operator put it. */
+function clampInputText(inp) {
+  const raw = Number(inp.value);
+  if (inp.value !== '' && (raw < 0 || raw > 100)) inp.value = String(clampPct(raw));
+}
+
+/** Keep a mix group a real distribution: if it does not total 100 (an app was
+ * re-saved with an arm/pool row added or removed), every member absorbs the
+ * difference in proportion to its current value. */
+function renormalizeGroup(group) {
+  const ids = Object.keys(group);
+  if (!ids.length) return group;
+  const sum = ids.reduce((s, k) => s + (Number(group[k]) || 0), 0);
+  if (Math.abs(sum - 100) < 0.005) return group;
+  const next = MixMath.normalizeWeights(ids.map((k) => group[k]));
+  ids.forEach((k, i) => (group[k] = next[i]));
+  return group;
+}
+
+/** Push the group's percentages into the inputs already on screen. `skipId`
+ * leaves the input the operator is typing in untouched, so its caret never
+ * jumps while the other rows rebalance. */
+function syncGroupInputs(key, group, totalId, skipId) {
+  const map = mixState.inputs[key];
+  if (map) {
+    for (const [id, input] of map) {
+      if (group[id] == null || id === skipId) continue;
+      input.value = String(group[id]);
+    }
+  }
+  if (totalId) setTotal(totalId, Object.values(group).map((v) => clampPct(v)));
+}
 
 /** One pid pool row: the channel handle, its display name, the campaign
  * prefix it requires, and the default percentage. */
@@ -476,14 +547,21 @@ function pidRow(a, p, i) {
   w.value = String(p.weight == null ? 0 : p.weight);
   w.title = '默认 PID 比例（%），任务里可再分配';
   w.addEventListener('change', () => {
-    p.weight = clampPct(w.value);
-    w.value = String(p.weight);
+    // linked like the drama pool: the other channels absorb the difference
+    const rows = a.pids || [];
+    const next = MixMath.rebalanceWeights(rows.map((x) => clampPct(x.weight)), i, w.value);
+    rows.forEach((x, k) => (x.weight = next[k]));
     renderApp(a);
   });
   const del = el('button', 'del', '×');
   del.title = '从 PID 池删除';
   del.addEventListener('click', () => {
     a.pids.splice(i, 1);
+    const rest = a.pids || [];
+    if (rest.length) {
+      const next = MixMath.normalizeWeights(rest.map((x) => clampPct(x.weight)));
+      rest.forEach((x, k) => (x.weight = next[k]));
+    }
     renderApp(a);
   });
   row.append(pid, name, prefix, w, del);
@@ -591,11 +669,18 @@ $('#app-pool-add').addEventListener('click', () => {
     c: '',
     deep_link_value: '',
     url: '',
-    // a fresh row joins at 0%; the pool header shows the total, and saving
-    // rescales the pool back to 100
     weight: 0,
     channels: {},
   });
+  // a new row joins at an even share: it carries the pool's average weight and
+  // the whole pool is normalized again, so the total stays 100% and the fresh
+  // drama actually gets sent (a 0% row would never fire)
+  currentApp.promotions.forEach((p) => (p.weight = clampPct(p.weight)));
+  const rows = currentApp.promotions;
+  const old = rows.slice(0, -1);
+  rows[rows.length - 1].weight = old.length ? old.reduce((s, p) => s + p.weight, 0) / old.length : 100;
+  const next = MixMath.normalizeWeights(rows.map((p) => p.weight));
+  rows.forEach((p, i) => (p.weight = next[i]));
   renderApp(currentApp);
 });
 $('#app-pid-add').addEventListener('click', () => {
@@ -603,15 +688,20 @@ $('#app-pid-add').addEventListener('click', () => {
   if (!Array.isArray(currentApp.pids)) currentApp.pids = [];
   const n = currentApp.pids.length + 1;
   currentApp.pids.push({ id: '', pid: '', name: `渠道 ${n}`, cPrefix: '', weight: 0 });
+  currentApp.pids.forEach((p) => (p.weight = clampPct(p.weight)));
+  const rows = currentApp.pids;
+  const old = rows.slice(0, -1);
+  rows[rows.length - 1].weight = old.length ? old.reduce((s, p) => s + p.weight, 0) / old.length : 100;
+  const next = MixMath.normalizeWeights(rows.map((p) => p.weight));
+  rows.forEach((p, i) => (p.weight = next[i]));
   renderApp(currentApp);
 });
-/** Even split for a pool: each row 100/n, the last one absorbing rounding. */
+/** Even split for a pool: every row 100/n (the remainder goes to the largest
+ * fractional parts, so the total is exactly 100%). */
 function evenPool(rows) {
   if (!Array.isArray(rows) || !rows.length) return;
-  const each = Math.round((100 / rows.length) * 100) / 100;
-  rows.forEach((r, i) => {
-    r.weight = i === rows.length - 1 ? Math.round((100 - each * (rows.length - 1)) * 100) / 100 : each;
-  });
+  const next = MixMath.normalizeWeights(rows.map(() => 1));
+  rows.forEach((r, i) => (r.weight = next[i]));
 }
 $('#app-pool-even').addEventListener('click', () => {
   if (!currentApp) return;
@@ -913,9 +1003,6 @@ const drawer = {
       b.addEventListener('click', () => insert(`{{${f.key}}}`));
       host.append(b);
     }
-  },
-  setPreview(text) {
-    $('#tpl-preview').textContent = text;
   },
 };
 
@@ -1324,27 +1411,10 @@ const mixState = {
   known: new Set(), // pool ids already rendered for this app
   knownPids: new Set(),
   appId: null,
+  // rendered inputs per group, so a linked edit updates the other rows in
+  // place instead of rebuilding the panel (which would drop keyboard focus)
+  inputs: { arms: new Map(), promos: new Map(), pids: new Map() },
 };
-
-/** Even percentages over `n` rows summing to exactly 100. */
-function evenPcts(ids) {
-  const out = {};
-  if (!ids.length) return out;
-  const each = Math.round((100 / ids.length) * 100) / 100;
-  ids.forEach((id, i) => {
-    out[id] = i === ids.length - 1 ? Math.round((100 - each * (ids.length - 1)) * 100) / 100 : each;
-  });
-  return out;
-}
-/** A pool's own percentages (weight is already percent, the server keeps the
- * pool at 100). A legacy 1-per-row pool is evened out instead of showing 1%. */
-function poolPcts(rows) {
-  const list = rows || [];
-  const sum = list.reduce((s, r) => s + Math.max(0, Number(r.weight) || 0), 0);
-  if (!list.length) return {};
-  if (Math.abs(sum - 100) < 0.05) return Object.fromEntries(list.map((r) => [r.id, Math.max(0, Number(r.weight) || 0)]));
-  return evenPcts(list.map((r) => r.id));
-}
 
 /** A total line under a mix section. */
 function setTotal(id, values) {
@@ -1376,11 +1446,16 @@ function renderMixPanel() {
   // arms
   const armsHost = $('#run-mix-arms');
   armsHost.innerHTML = '';
+  mixState.inputs.arms.clear();
   // Same reconciliation for arms: an app re-saved with another arm enabled must
-  // join this task's mix (the number its input shows), not stay absent and
-  // silently fire 0 slots while the panel looks even.
-  for (const arm of app.armList || []) if (mixState.arms[arm] == null) mixState.arms[arm] = 0;
-  for (const arm of Object.keys(mixState.arms)) if (!(app.armList || []).includes(arm)) delete mixState.arms[arm];
+  // join this task's mix at a real share (the number its input shows), not stay
+  // at 0 and silently fire no slots while the panel looks even.
+  const armIds = app.armList || [];
+  const curArms = Object.values(mixState.arms).filter((v) => v > 0);
+  const armAvg = curArms.length ? curArms.reduce((s, v) => s + v, 0) / curArms.length : 100 / Math.max(1, armIds.length);
+  for (const arm of armIds) if (mixState.arms[arm] == null) mixState.arms[arm] = armAvg;
+  for (const arm of Object.keys(mixState.arms)) if (!armIds.includes(arm)) delete mixState.arms[arm];
+  renormalizeGroup(mixState.arms);
   for (const arm of app.armList || []) {
     const prof = (app.armProfiles || []).find((p) => p.arm === arm) || null;
     const lab = el('label', '', `${ARM_TEXT[arm] || arm}${prof && !prof.verified ? '（未实测）' : ''}`);
@@ -1392,16 +1467,33 @@ function renderMixPanel() {
     inp.min = '0';
     inp.max = '100';
     inp.step = '0.1';
+    // a single-arm app has exactly one legal share: 100%
+    const solo = (app.armList || []).length <= 1;
+    if (solo) mixState.arms[arm] = 100;
     inp.value = String(mixState.arms[arm] == null ? 0 : mixState.arms[arm]);
-    inp.addEventListener('change', () => {
-      mixState.arms[arm] = clampPct(inp.value);
-      inp.value = String(mixState.arms[arm]);
-      updateMixNote(app);
-    });
+    inp.disabled = solo;
+    if (solo) inp.title = '只有一个启用的信号臂时它的比例必然是 100%';
+    // linked: typing one arm's share immediately recalculates the other arms,
+    // so the three always add up to 100 and the number shown is the real share
     inp.addEventListener('input', () => {
-      mixState.arms[arm] = clampPct(inp.value);
+      if (solo) return;
+      linkedEdit(mixState.arms, arm, inp.value);
+      clampInputText(inp);
+      syncGroupInputs('arms', mixState.arms, '#run-mix-arm-total', arm);
       updateMixNote(app);
     });
+    // commit normalizes the value the operator typed as well
+    inp.addEventListener('change', () => {
+      if (solo) {
+        mixState.arms[arm] = 100;
+        return;
+      }
+      linkedEdit(mixState.arms, arm, inp.value);
+      inp.value = String(mixState.arms[arm]);
+      syncGroupInputs('arms', mixState.arms, '#run-mix-arm-total');
+      updateMixNote(app);
+    });
+    mixState.inputs.arms.set(arm, inp);
     lab.append(inp, el('span', 'pct', '%'));
     armsHost.append(lab);
   }
@@ -1424,14 +1516,19 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
   const poolIds = new Set(list.map((p) => p.id));
   if (poolIds.size) {
     for (const id of Object.keys(mixState[key])) if (!poolIds.has(id) && known.has(id)) delete mixState[key][id];
+    // only rows the pool actually sends join the task, and only once: an
+    // operator's later uncheck must survive the next render
     const defaults = poolPcts(list);
     for (const p of list) {
-      if (known.has(p.id) || p.id in mixState[key]) continue;
-      mixState[key][p.id] = defaults[p.id] || 0;
+      if (known.has(p.id) || p.id in mixState[key] || !(p.id in defaults)) continue;
+      mixState[key][p.id] = defaults[p.id];
     }
   }
   known.clear();
   for (const id of poolIds) known.add(id);
+  renormalizeGroup(mixState[key]);
+  mixState.inputs[key].clear();
+  const totalId = key === 'promos' ? '#run-mix-promo-total' : '#run-mix-pid-total';
   for (const p of list) {
     const row = el('div', 'promo-row');
     const chk = el('input');
@@ -1442,21 +1539,64 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
     w.min = '0';
     w.max = '100';
     w.step = '0.1';
-    w.value = String(mixState[key][p.id] == null ? (Number(p.weight) || 0) : mixState[key][p.id]);
+    // an unchecked row sends nothing, so its share reads 0 — showing the
+    // pool's default percent next to an unchecked box invites the "is it 14%
+    // or 0%?" question
+    w.value = chk.checked && mixState[key][p.id] != null ? String(mixState[key][p.id]) : '0';
     w.disabled = !chk.checked;
+    // one sent row means its share is 100 by definition; disabling the box
+    // stops the "100? or something else?" ambiguity
+    const syncSolo = () => {
+      const ids = Object.keys(mixState[key]);
+      const lone = ids.length <= 1 && ids.includes(p.id);
+      if (lone) {
+        mixState[key][p.id] = 100;
+        w.value = '100';
+      }
+      w.disabled = !chk.checked || lone;
+      if (!chk.checked) w.title = '未勾选：该项不进入任务';
+      else if (lone) w.title = '本组只发送这一项，比例必然是 100%';
+      else w.title = '本任务该项的发送占比；改动后其余勾选项按现值吸收差额';
+    };
     chk.addEventListener('change', () => {
-      if (chk.checked) mixState[key][p.id] = clampPct(w.value) || clampPct(p.weight) || 0;
-      else delete mixState[key][p.id];
+      if (chk.checked) {
+        // re-including a row takes its pool share back from the rows still sent;
+        // a row the pool itself leaves at 0% joins at the group's average so a
+        // checked box is never 0% (the old "checked but sends nothing" trap).
+        // Normalize the whole group rather than editing one row, so the new row
+        // gets a real share instead of taking everything from its siblings.
+        const cur = Object.values(mixState[key]).filter((v) => v > 0);
+        const avg = cur.length ? cur.reduce((s, v) => s + v, 0) / cur.length : 100;
+        const own = clampPct(p.weight);
+        mixState[key][p.id] = own > 0 ? own : avg;
+        const ids = Object.keys(mixState[key]);
+        const next = MixMath.normalizeWeights(ids.map((k) => mixState[key][k]));
+        ids.forEach((k, i) => (mixState[key][k] = next[i]));
+      } else {
+        delete mixState[key][p.id];
+        // an excluded row must not leave the rest totalling 99%: the rows
+        // still sent absorb its share in proportion to their own values
+        const rest = Object.keys(mixState[key]);
+        if (rest.length) {
+          const next = MixMath.normalizeWeights(rest.map((k) => mixState[key][k]));
+          rest.forEach((k, n) => (mixState[key][k] = next[n]));
+        }
+      }
       renderMixPanel();
     });
+    // linked like the arm mix: the other checked rows absorb the difference
     w.addEventListener('input', () => {
-      if (chk.checked) mixState[key][p.id] = clampPct(w.value);
+      if (!chk.checked || w.disabled) return;
+      linkedEdit(mixState[key], p.id, w.value);
+      clampInputText(w);
+      syncGroupInputs(key, mixState[key], totalId, p.id);
       updateMixNote(app);
     });
     w.addEventListener('change', () => {
-      if (!chk.checked) return;
-      mixState[key][p.id] = clampPct(w.value);
+      if (!chk.checked || w.disabled) return;
+      linkedEdit(mixState[key], p.id, w.value);
       w.value = String(mixState[key][p.id]);
+      syncGroupInputs(key, mixState[key], totalId);
       updateMixNote(app);
     });
     chk.title = '本任务是否发送该项';
@@ -1464,11 +1604,10 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
     name.title = titleOf(p);
     row.append(chk, name, w, el('span', 'pct', '%'));
     host.append(row);
+    mixState.inputs[key].set(p.id, w);
+    syncSolo();
   }
-  setTotal(
-    key === 'promos' ? '#run-mix-promo-total' : '#run-mix-pid-total',
-    Object.values(mixState[key]).map((v) => clampPct(v)),
-  );
+  setTotal(totalId, Object.values(mixState[key]).map((v) => clampPct(v)));
 }
 
 /** Ask the server for the exact quota (the same code a task uses), so the
@@ -1536,7 +1675,7 @@ function updateMixNote(app) {
             ? `PID ${pidlist.join(' · ')}`
             : `未勾选 PID，沿用池内 ${out.pids.length} 个渠道的默认比例`
           : 'PID 池为空：带 pid 的臂会被拒绝，先在模板页添加渠道 PID';
-        note.textContent = `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}；${pidText}。按比例精确分配（误差 < 1 条），同一槽位重试不换臂/剧集/PID。`;
+        note.textContent = `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}；${pidText}。三组比例联动、各自合计 100%：显示多少就是实际占比（误差 < 1 条），同一槽位重试不换臂/剧集/PID。`;
       })
       .catch(() => {
         if (seq === mixSeq) fallback();
@@ -1551,11 +1690,26 @@ $('#mix-even').addEventListener('click', () => {
   for (const id of Object.keys(even)) mixState.promos[id] = even[id];
   renderMixPanel();
 });
+/** Put every pool row back into a mix group. A row whose pool weight is 0 joins
+ * at the group's average so 全选 really sends it; then the whole group is
+ * normalized, keeping all members' relative shares. */
+function includeAll(key, rows) {
+  const list = rows || [];
+  const cur = Object.values(mixState[key]).filter((v) => v > 0);
+  const avg = cur.length ? cur.reduce((s, v) => s + v, 0) / cur.length : 100 / Math.max(1, list.length);
+  for (const p of list) {
+    if (p.id in mixState[key]) continue;
+    const own = clampPct(p.weight);
+    mixState[key][p.id] = own > 0 ? own : avg;
+  }
+  const ids = Object.keys(mixState[key]);
+  const next = MixMath.normalizeWeights(ids.map((k) => mixState[key][k]));
+  ids.forEach((k, i) => (mixState[key][k] = next[i]));
+}
 $('#mix-all').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
-  const all = poolPcts(app.promotions);
-  for (const p of app.promotions || []) if (!(p.id in mixState.promos)) mixState.promos[p.id] = all[p.id] || 0;
+  includeAll('promos', app.promotions);
   renderMixPanel();
 });
 /** Arm shares: an even split in the fewest clicks. */
@@ -1582,8 +1736,7 @@ $('#mix-pid-even').addEventListener('click', () => {
 $('#mix-pid-all').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
-  const all = poolPcts(app.pids);
-  for (const p of app.pids || []) if (!(p.id in mixState.pids)) mixState.pids[p.id] = all[p.id] || 0;
+  includeAll('pids', app.pids);
   renderMixPanel();
 });
 
