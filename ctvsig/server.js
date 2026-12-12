@@ -38,9 +38,10 @@ const identities = new IdentityStore();
 const pool = new ClaimPool();
 const ledger = new Ledger();
 const curves = new CurveStore();
-let templates = store.readJson(CONFIG.templatesFile, []);
-/** App templates: one app, several signal arms, one shared drama pool. Seeded
- * on first boot so the panel opens with FlickReels runnable as-is. */
+/** Application templates: one app, several arms, one drama pool, one pid pool.
+ * Seeded on first boot so the panel opens with FlickReels runnable as-is. The
+ * single-arm template library is gone; `data/templates.json` is no longer read
+ * (a v1 seed is upgraded in place and any other app gets a derived pid pool). */
 let appTemplates = loadAppTemplates();
 /** id -> Run (live) or plain snapshot (archive). */
 const runs = new Map();
@@ -85,14 +86,18 @@ function readBody(req) {
   });
 }
 
-function saveTemplates() {
-  store.writeJson(CONFIG.templatesFile, templates);
-}
-
-/** Read the app template file; a missing file seeds the built-in FlickReels
- * app once. An explicitly empty array is kept — the operator deleted it.
- * An untouched copy of the previous seed is upgraded in place (a hand-edited
- * app is left exactly as it is). */
+/**
+ * Read the app template file; a missing file seeds the built-in FlickReels app
+ * once. An explicitly empty array is kept — the operator deleted it.
+ *
+ * Three migrations run here so an existing deployment keeps working:
+ *  - an untouched copy of the previous seed is upgraded to the current one;
+ *  - an app without a pid pool gets one derived from its arm literals, and each
+ *    arm's literal `pid` is rebound to `{{promo_pid}}` (the de facto pool before
+ *    the pool existed);
+ *  - pool weights saved as the old share numbers (`1` each) are rescaled to
+ *    percent. A hand-edited app keeps everything else exactly as it is.
+ */
 function loadAppTemplates() {
   const file = CONFIG.appTemplatesFile;
   const raw = store.readJson(file, null);
@@ -103,16 +108,75 @@ function loadAppTemplates() {
   }
   let migrated = false;
   const rows = raw.map((a) => {
-    if (!seedApps.isUntouchedV1(a)) return a;
-    migrated = true;
-    const fresh = appTemplate.normalizeApp(seedApps.flickreels());
-    // keep the operator's timestamps and any runtime tidying of the pool that
-    // did not change the arm shapes; the arms are what the migration is for
-    fresh.createdAt = a.createdAt || fresh.createdAt;
-    return fresh;
+    if (!a || typeof a !== 'object') return a;
+    if (seedApps.isUntouchedV1(a) || seedApps.isUntouchedV2(a)) {
+      migrated = true;
+      const fresh = appTemplate.normalizeApp(seedApps.flickreels());
+      // keep the operator's timestamps; the arms and pools are what the
+      // migration is for
+      fresh.createdAt = a.createdAt || fresh.createdAt;
+      return fresh;
+    }
+    let next = a;
+    if (!Array.isArray(next.pids) || !next.pids.length) {
+      const pids = appTemplate.derivePids(next.arms);
+      if (pids.length) {
+        migrated = true;
+        next = { ...next, pids };
+      }
+    }
+    if (Array.isArray(next.pids) && next.pids.length) {
+      const arms = rebindArmPids(next.arms);
+      if (arms !== next.arms) {
+        migrated = true;
+        next = { ...next, arms };
+      }
+    }
+    const pool = Array.isArray(next.promotions) ? next.promotions : [];
+    const poolSum = pool.reduce((s, p) => s + Math.max(0, Number(p.weight) || 0), 0);
+    // a legacy share pool (1 per row) sums to the row count; any pool whose
+    // total is not a distribution is rescaled to percent, preserving ratios
+    if (pool.length && Math.abs(poolSum - 100) > 0.5) {
+      migrated = true;
+      next = { ...next, promotions: appTemplate.scalePoolTo100(pool.map((p) => ({ ...p }))) };
+    }
+    const pidSum = (next.pids || []).reduce((s, p) => s + Math.max(0, Number(p.weight) || 0), 0);
+    if ((next.pids || []).length && Math.abs(pidSum - 100) > 0.5) {
+      migrated = true;
+      next = { ...next, pids: appTemplate.scalePoolTo100(next.pids.map((p) => ({ ...p }))) };
+    }
+    return next;
   });
   if (migrated) store.writeJson(file, rows);
   return rows;
+}
+
+/** Rebind every arm's literal `pid` query value to the `{{promo_pid}}` binding,
+ * returning the same object when nothing changed (so the caller can tell). */
+function rebindArmPids(armsIn) {
+  if (!armsIn || typeof armsIn !== 'object') return armsIn;
+  let changed = false;
+  const arms = {};
+  for (const [arm, raw] of Object.entries(armsIn)) {
+    if (!raw || !Array.isArray(raw.query)) {
+      arms[arm] = raw;
+      continue;
+    }
+    let hit = false;
+    const query = raw.query.map(([k, v]) => {
+      if (String(k).toLowerCase() !== 'pid') return [k, v];
+      if (String(v).includes('{{promo_pid}}')) return [k, v];
+      hit = true;
+      return [k, '{{promo_pid}}'];
+    });
+    if (!hit) {
+      arms[arm] = raw;
+      continue;
+    }
+    changed = true;
+    arms[arm] = { ...raw, query };
+  }
+  return changed ? arms : armsIn;
 }
 
 function saveAppTemplates() {
@@ -282,7 +346,15 @@ function parseGeos(raw, rawWeights) {
 function startRun(rawDef) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
   const appId = def.appTemplateId ? String(def.appTemplateId) : '';
-  if (!appId && !def.templateId) return { error: '缺少 templateId 或 appTemplateId', code: 400 };
+  // the single-arm template library is gone: a task must name an app template.
+  // An archived task without one cannot be reproduced, and saying so is
+  // clearer than silently re-sending an approximation.
+  if (!appId) {
+    return {
+      error: '任务必须来自应用模板（appTemplateId）。单臂模板已移除；旧模板请在「模板」页导入为应用后再建任务',
+      code: 400,
+    };
+  }
   const count = Math.floor(Number(def.count));
   if (!Number.isFinite(count) || count < 1) return { error: 'count 必须 ≥ 1', code: 400 };
   if (count > CONFIG.maxCount) {
@@ -304,20 +376,22 @@ function startRun(rawDef) {
     return { error: `并发槽位预算 ${CONFIG.maxLiveSlots} 已占 ${liveSlots}，再开 ${count} 条超预算；先跑完或删除已停任务，或拆小数量`, code: 400 };
   }
 
-  // Resolve the source: an app template (one app, several arms, one pool) or
-  // a legacy single-arm template. An app run freezes the compiled arm
-  // templates, the arm weights and the drama mix into its definition, so a
-  // rerun reproduces exactly the same endpoints, arms and landing links even
-  // after the app library is edited or the app is deleted.
+  // Resolve the source: an app template (one app, several arms, one drama pool,
+  // one pid pool). An app run freezes the compiled arm templates, the arm mix,
+  // the drama mix and the pid pool into its definition, so a rerun reproduces
+  // exactly the same endpoints, arms, pids and landing links even after the app
+  // library is edited or the app is deleted.
   let t = null;
   let appSnap = null;
   let armTpls = null;
   let frozenArmWeights = null;
   let frozenPromoMix = null;
+  let frozenPidMix = null;
+  let taskPids = null;
   if (appId) {
     let app;
     if (def.appSnapshot && typeof def.appSnapshot === 'object') {
-      // rerun: the frozen subset of the app (chosen arms + mixed dramas)
+      // rerun: the frozen subset of the app (chosen arms + mixed dramas + pids)
       app = def.appSnapshot;
     } else {
       app = appTemplates.find((x) => x.id === appId);
@@ -329,15 +403,18 @@ function startRun(rawDef) {
       return { error: `应用模板无法解析：${err.message}`, code: 400 };
     }
     const bad = [];
-    // a rerun reads back the frozen map; a create sends `{ctv:2, vta:1, cta:1}`
+    // a rerun reads back the frozen maps; a create sends percentages like
+    // `{ctv: 50, vta: 30, cta: 20}` (and `{<pidId>: 100}`)
     const armMix = appTemplate.normalizeArmMix(def.armWeights, app, bad);
     const promoMix = appTemplate.normalizePromotionMix(def.promotionMix, app, bad);
+    const pidMix = appTemplate.normalizePidMix(def.pidMix, app, bad);
     if (bad.length) return { error: bad.join('；'), code: 400 };
     const chosen = appTemplate.availableArms(app).filter((a) => armMix[a] > 0);
     if (!chosen.length) return { error: '至少选择一个已启用的信号臂', code: 400 };
     const mixRows = promoMix.length
       ? promoMix
-      : app.promotions.map((p) => ({ id: p.id, weight: Math.max(0, Number(p.weight) || 1) }));
+      : app.promotions.map((p) => ({ id: p.id, weight: Math.max(0, Number(p.weight) || 100) }));
+    taskPids = pidMix.length ? pidMix : appTemplate.defaultPoolMix(app.pids);
     try {
       armTpls = chosen.map((arm) =>
         appTemplate.armRunnerTemplate(app, arm, appTemplate.poolWithMix(app, arm, mixRows)));
@@ -347,7 +424,8 @@ function startRun(rawDef) {
     // an arm that binds `{{promo_c}}` (or another drama field) has no drama
     // left to draw from an empty pool: it would send `c=`, naming nothing.
     // Refuse up front instead of burning slots on a request the endpoint
-    // cannot attribute.
+    // cannot attribute. The same rule holds for `{{promo_pid}}` and an empty
+    // pid pool.
     if (!mixRows.length) {
       const empty = armTpls.find((tpl) => appTemplate.usesPromo(tpl));
       if (empty) {
@@ -357,27 +435,35 @@ function startRun(rawDef) {
         };
       }
     }
+    if (!taskPids.length) {
+      const empty = armTpls.find((tpl) => appTemplate.usesPid(tpl));
+      if (empty) {
+        return {
+          error: `应用「${app.name}」的 PID 池为空：${String(empty.arm).toUpperCase()} 臂要发送 pid，请先在模板页添加渠道 PID`,
+          code: 400,
+        };
+      }
+    }
     t = armTpls[0];
     // the snapshot is only the input needed to rebuild the same arms: the
-    // chosen arms plus the dramas this task sends. The whole app would bloat
-    // every archived task's record (and every /api/runs poll) with the arms
-    // and dramas this task never uses.
+    // chosen arms, the dramas this task sends and the pid rows it draws. The
+    // whole app would bloat every archived task's record (and every /api/runs
+    // poll) with the bits this task never uses.
     const kept = new Set(mixRows.map((r) => r.id));
+    const keptPid = new Set(taskPids.map((r) => r.id));
     appSnap = {
       id: app.id,
       name: app.name,
       app: app.app,
       arms: Object.fromEntries(chosen.map((a) => [a, app.arms[a]])),
+      pids: (app.pids || []).filter((p) => keptPid.has(p.id)),
       promotions: app.promotions.filter((p) => kept.has(p.id)),
       createdAt: app.createdAt,
     };
     frozenArmWeights = {};
     for (const a of chosen) frozenArmWeights[a] = armMix[a];
     frozenPromoMix = mixRows.filter((r) => r.weight > 0).map((r) => ({ id: r.id, weight: r.weight }));
-  } else {
-    t = templates.find((x) => x.id === def.templateId);
-    if (!t) return { error: '模板不存在', code: 404 };
-    if (Array.isArray(def.armWeights) && def.armWeights.length === 1) frozenArmWeights = def.armWeights;
+    frozenPidMix = taskPids.filter((r) => r.weight > 0).map((r) => ({ id: r.id, weight: r.weight }));
   }
 
   // curve snapshot: 'local' (built-in local-hours shape), 'preset' (a
@@ -446,6 +532,7 @@ function startRun(rawDef) {
       appSnapshot: appSnap || undefined,
       armWeights: frozenArmWeights || undefined,
       promotionMix: frozenPromoMix || undefined,
+      pidMix: frozenPidMix || undefined,
       templateName: t.name,
       geoList: geo.list,
       geoWeights: geo.weights,
@@ -463,6 +550,7 @@ function startRun(rawDef) {
     template: t,
     arms: armTpls || undefined,
     armWeights: appId && frozenArmWeights ? frozenArmWeights : undefined,
+    pids: taskPids || undefined,
     identities,
     ledger,
     pool,
@@ -539,12 +627,7 @@ async function route(req, res, url) {
     return json(res, 200, { source: presets.SOURCE, rows: presets.list() });
   }
 
-  /* -- templates -- */
-  if (pathname === '/api/templates' && method === 'GET') {
-    return json(res, 200, { rows: templates });
-  }
-
-  /* -- app templates: one app, several arms, one drama pool -- */
+  /* -- app templates: one app, several arms, one drama pool, one pid pool -- */
   if (pathname === '/api/app-templates' && method === 'GET') {
     return json(res, 200, {
       rows: appTemplates.map((a) => ({
@@ -554,6 +637,7 @@ async function route(req, res, url) {
           .filter((arm) => a.arms && a.arms[arm])
           .map((arm) => appTemplate.armProfile(a, arm)),
         poolSize: a.promotions.length,
+        pidSize: a.pids.length,
       })),
     });
   }
@@ -577,14 +661,26 @@ async function route(req, res, url) {
 
   /** Per-arm request preview for one promotion, so the panel can show the
    * exact CTV/VTA/CTA URLs a task will send. `promotion` picks the row (the
-   * first by default); `cc` picks the sample country. */
+   * first by default); `pid` picks the channel pid; `cc` picks the sample
+   * country. A draft `app` in the body previews the unsaved editor buffer
+   * instead of the stored copy. */
   if (pathname.endsWith('/app-preview') && pathname.startsWith('/api/app-templates/') && method === 'POST') {
     const id = decodeURIComponent(pathname.split('/')[3]);
-    const app = appTemplates.find((x) => x.id === id);
-    if (!app) return bad(res, 404, '应用模板不存在');
+    const stored = appTemplates.find((x) => x.id === id);
+    if (!stored) return bad(res, 404, '应用模板不存在');
     const body = await readBody(req);
+    let app = stored;
+    if (body.app && typeof body.app === 'object') {
+      try {
+        app = appTemplate.normalizeApp({ ...body.app, id: stored.id });
+      } catch (err) {
+        return bad(res, 400, `草稿无法预览：${err.message}`);
+      }
+    }
     const cc = body.cc && String(body.cc).toLowerCase() !== 'all' ? String(body.cc) : undefined;
     const arms = [];
+    // a representative pid row: the named one, else the pool's first
+    const pidRow = (app.pids || []).find((p) => p.id === body.pid) || (app.pids || [])[0] || null;
     for (const armId of appTemplate.availableArms(app)) {
       const promo = app.promotions.find((p) => p.id === body.promotion) || app.promotions[0] || null;
       const armPool = promo ? appTemplate.poolWithMix(app, armId, [{ id: promo.id, weight: 1 }]) : [];
@@ -601,6 +697,10 @@ async function route(req, res, url) {
         arms.push({ arm: armId, error: `剧集池为空，${armId.toUpperCase()} 臂的剧集参数会渲染为空；先添加剧集` });
         continue;
       }
+      if (!pidRow && appTemplate.usesPid(t)) {
+        arms.push({ arm: armId, error: `PID 池为空，${armId.toUpperCase()} 臂的 pid 参数会渲染为空；先添加渠道 PID` });
+        continue;
+      }
       // A TV arm's platform/category come from the *shell* the task draws, and a
       // CDN/attribution backend reads those as the device context. Minting a
       // shell-less TV identity here would preview `af_source_platform=android`
@@ -609,7 +709,7 @@ async function route(req, res, url) {
       // context. Draw the same shell a slot would.
       const pick = t.kind === 'mobile' ? null : schedule.pickShell(t, cc, true);
       const identity = sdk.generate({ country: cc, kind: t.kind, os: pick ? pick.shell : undefined, seed: 20261211 });
-      if (promo) template.applyPromotion(identity, armPool[0] || promo);
+      if (promo) template.applyPromotion(identity, appTemplate.promoWithPid(armPool[0] || promo, pidRow));
       const built = template.build(t, identity);
       arms.push({
         arm: armId,
@@ -620,18 +720,20 @@ async function route(req, res, url) {
         headers: built.headers,
         body: built.body,
         promotion: promo ? promo.id : null,
+        pid: pidRow ? pidRow.pid : null,
         shell: pick ? pick.shell : null,
         osFallback: Boolean(pick && pick.fallback),
       });
     }
     return json(res, 200, {
-      app: { id: app.id, name: app.name, arms: appTemplate.availableArms(app), promotions: app.promotions },
+      app: { id: app.id, name: app.name, arms: appTemplate.availableArms(app), promotions: app.promotions, pids: app.pids },
       arms,
     });
   }
 
-  /** Exact quota preview for a task's mixes: how many slots each arm and each
-   * drama gets for a given count, and the arm pool size a device draw sees. */
+  /** Exact quota preview for a task's mixes: how many slots each arm, each
+   * drama and each pid gets for a given count. The pid pool has its own layout,
+   * independent of the drama pool. */
   if (pathname.endsWith('/mix') && pathname.startsWith('/api/app-templates/') && method === 'POST') {
     const id = decodeURIComponent(pathname.split('/')[3]);
     const app = appTemplates.find((x) => x.id === id);
@@ -641,8 +743,9 @@ async function route(req, res, url) {
     const count = Math.max(1, Math.floor(Number(body.count) || 1));
     const armMix = appTemplate.normalizeArmMix(body.armWeights, app, badList);
     const promoMix = appTemplate.normalizePromotionMix(body.promotionMix, app, badList);
+    const pidMix = appTemplate.normalizePidMix(body.pidMix, app, badList);
     if (badList.length) return bad(res, 400, badList.join('；'));
-    const plan = appTemplate.mixPlan(app, count, armMix);
+    const plan = appTemplate.mixPlan(app, count, armMix, pidMix);
     const rows = promoMix.length
       ? promoMix
       : app.promotions.map((p) => ({ id: p.id, weight: Math.max(0, Number(p.weight) || 1) }));
@@ -661,6 +764,7 @@ async function route(req, res, url) {
       promotions: app.promotions
         .filter((p) => byId.has(p.id))
         .map((p) => ({ id: p.id, name: p.name, weight: rows.find((r) => r.id === p.id).weight, planned: byId.get(p.id) })),
+      pids: plan.pids.map((p) => ({ id: p.id, pid: p.pid, name: p.name, cPrefix: p.cPrefix, weight: p.weight, planned: p.planned })),
     });
   }
 
@@ -690,7 +794,17 @@ async function route(req, res, url) {
     if (!promo && appTemplate.usesPromo(t)) {
       return bad(res, 400, `应用「${app.name}」的剧集池为空：${armId.toUpperCase()} 臂要发送剧集 c / deep link，先添加剧集再试发`);
     }
+    // a probe of a pooled-pid arm must carry a real pid, or it would send
+    // `pid=` and answer for a request no task sends
+    const pids = app.pids || [];
+    const pidRow = body.pid ? pids.find((p) => p.id === body.pid || p.pid === body.pid) : pids[0];
+    if (body.pid && !pidRow) return bad(res, 400, `PID ${body.pid} 不在应用模板的 PID 池`);
+    if (!pidRow && appTemplate.usesPid(t)) {
+      return bad(res, 400, `应用「${app.name}」的 PID 池为空：${armId.toUpperCase()} 臂要发送 pid，先添加渠道 PID 再试发`);
+    }
     t.promotions = promo ? appTemplate.poolWithMix(app, armId, [{ id: promo.id, weight: 1 }]) : [];
+    const probePromo = t.promotions[0] ? appTemplate.promoWithPid(t.promotions[0], pidRow) : null;
+    if (probePromo) t.promotions = [probePromo];
     const pick = t.kind === 'mobile' ? null : schedule.pickShell(t, geo, true);
     // a TV arm has no shell to send with in a country that sells none; a
     // handset arm never needs one
@@ -720,6 +834,7 @@ async function route(req, res, url) {
     ledger.add({
       run: 'probe', template: t.id, templateName: t.name, arm: armId,
       promotion: promo ? promo.id : null, promotionName: promo ? promo.name : null,
+      pid: pidRow ? pidRow.pid : null,
       identity: identity ? identity.id : null,
       geo: identity ? identity.geo : geo, platform: identity ? identity.platform : null,
       ip: identity ? identity.ip : null, ipSource: identity ? identity.ip_source : null, status: out.status,
@@ -727,116 +842,7 @@ async function route(req, res, url) {
       cacheState: out.cacheState || null, upstreamHeaders: out.upstreamHeaders || null,
       tz: identity ? identity.tz || null : null, localHour,
     });
-    return json(res, 200, { ...out, arm: armId, promotion: promo ? promo.id : null, identity, localHour });
-  }
-
-  if (pathname === '/api/templates' && method === 'POST') {
-    const body = await readBody(req);
-    const t = template.normalize(body);
-    const i = templates.findIndex((x) => x.id === t.id);
-    if (i >= 0) templates[i] = t;
-    else templates.push(t);
-    saveTemplates();
-    return json(res, 200, { row: t });
-  }
-
-  if (pathname.startsWith('/api/templates/') && method === 'DELETE') {
-    const id = decodeURIComponent(pathname.split('/').pop());
-    templates = templates.filter((t) => t.id !== id);
-    saveTemplates();
-    return json(res, 200, { ok: true });
-  }
-
-  if (pathname.endsWith('/preview') && pathname.startsWith('/api/templates/') && method === 'POST') {
-    const id = decodeURIComponent(pathname.split('/')[3]);
-    const t = templates.find((x) => x.id === id);
-    if (!t) return bad(res, 404, '模板不存在');
-    return json(res, 200, { preview: template.preview(t) });
-  }
-
-  /**
-   * Fill the template with a throwaway identity for the chosen country and
-   * report, per slot, whether the value is fixed or substituted and by what.
-   */
-  if (pathname.endsWith('/fill') && pathname.startsWith('/api/templates/') && method === 'POST') {
-    const id = decodeURIComponent(pathname.split('/')[3]);
-    const t = templates.find((x) => x.id === id);
-    if (!t) return bad(res, 404, '模板不存在');
-    const body = await readBody(req);
-    const cc = body.cc && String(body.cc).toLowerCase() !== 'all' ? String(body.cc) : undefined;
-    const identity = sdk.generate({ country: cc, kind: t.kind, seed: Date.now() });
-    // show a real promotion draw so `{{promo_*}}` bindings render in the panel
-    const promo = template.pickPromotion(t, 0, 0);
-    if (promo) template.applyPromotion(identity, promo);
-    const built = template.build(t, identity);
-    const href = new URL(built.url);
-    // values in order, since a template may repeat a key
-    const builtQuery = t.query.filter(([k]) => k).map(([k]) => href.searchParams.get(k) ?? '');
-    const headerOut = (name) => {
-      const hit = Object.keys(built.headers).find((h) => h.toLowerCase() === String(name).toLowerCase());
-      return hit ? built.headers[hit] : null;
-    };
-    const slot = (raw, out) => {
-      const names = template.bindings(raw);
-      return { raw: String(raw ?? ''), out: String(out ?? ''), filled: names.length > 0, by: names };
-    };
-    const query = t.query.filter(([k]) => k)
-      .map(([k, v], i) => ({ name: k, ...slot(v, builtQuery[i]) }));
-    return json(res, 200, {
-      method: built.method,
-      url: built.url,
-      base: t.url,
-      query,
-      headers: t.headers.filter(([k]) => k).map(([k, v]) => ({ name: k, ...slot(v, headerOut(k)) })),
-      body: t.method === 'POST' && t.bodyType !== 'none' ? { type: t.bodyType, ...slot(t.body, built.body) } : null,
-      identity: { geo: identity.geo, ip: identity.ip, lang: identity.lang, ua: identity.ua, seed: identity._seed },
-      success: { status: t.successStatus, body: t.successBody },
-    });
-  }
-
-  if (pathname.endsWith('/probe') && pathname.startsWith('/api/templates/') && method === 'POST') {
-    // one real shot, for checking the endpoint before a full run
-    const id = decodeURIComponent(pathname.split('/')[3]);
-    const t = templates.find((x) => x.id === id);
-    if (!t) return bad(res, 404, '模板不存在');
-    const body = await readBody(req);
-    const geo = body.geo ? String(body.geo).toUpperCase() : null;
-    if (geo && !sdk.geo.pack(geo)) return bad(res, 400, `未知国家 ${geo}`);
-    const pick = t.kind === 'mobile' ? null : schedule.pickShell(t, geo, true);
-    const poisoned = geo && t.kind !== 'mobile' && !pick;
-    let identity = null;
-    let out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [], request: null };
-    // probe takes a claim ip exactly like a real slot, or its af_ip would be
-    // a fresh synthetic that no run ever sees
-    const ip = geo ? pool.reserve(geo) : undefined;
-    let ipUsed = false;
-    try {
-      identity = identities.mint({
-        geo, kind: t.kind, os: pick ? pick.shell : undefined, ip,
-        ipSource: geo ? (ip ? 'pool' : 'synthetic-dup') : undefined,
-      });
-      if (poisoned) {
-        out.problems = [`${geo} 没有可用外壳`];
-      } else {
-        ipUsed = true;
-        out = await require('./lib/sender').sendSignal({ tpl: t, identity, timeout: CONFIG.timeout });
-      }
-    } catch (err) {
-      out.problems = [`身份生成失败：${err.message}`];
-    }
-    // never left the box (mint threw, or no shell to send with): not burnt
-    if (ip && !ipUsed) pool.release(geo, ip);
-    if (pick && pick.fallback) out.osFallback = true;
-    const localHour = identity ? schedule.localHourOf(identity.tz) : 0;
-    ledger.add({
-      run: 'probe', template: t.id, templateName: t.name, identity: identity ? identity.id : null,
-      geo: identity ? identity.geo : geo, platform: identity ? identity.platform : null,
-      ip: identity ? identity.ip : null, ipSource: identity ? identity.ip_source : null, status: out.status,
-      httpStatus: out.httpStatus, ms: out.ms, ok: out.ok, problems: out.problems, body: out.body, request: out.request,
-      cacheState: out.cacheState || null, upstreamHeaders: out.upstreamHeaders || null,
-      tz: identity ? identity.tz || null : null, localHour,
-    });
-    return json(res, 200, { ...out, identity, localHour });
+    return json(res, 200, { ...out, arm: armId, promotion: promo ? promo.id : null, pid: pidRow ? pidRow.pid : null, identity, localHour });
   }
 
   /* -- runs (tasks) -- */

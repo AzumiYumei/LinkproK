@@ -1004,7 +1004,9 @@ check('应用模板：CTV 臂与 SignalHub 已验证配方逐参数一致（Tize
       'af_xplatform_vt_lookback', 'af_source_platform', 'af_source_device_category'],
   );
   const q = new Map(t.query);
-  assert.strictEqual(q.get('pid'), 'Social_facebook_linkpro_10448');
+  // the pid is pooled now: the arm binds the task's drawn channel pid
+  assert.strictEqual(q.get('pid'), '{{promo_pid}}');
+  assert.strictEqual(new Map(seedApps.flickreelsPids().map((p) => [p.id, p.pid])).get('facebook'), 'Social_facebook_linkpro_10448');
   assert.strictEqual(q.get('af_dp'), 'playletszyhw://');
   assert.strictEqual(q.get('af_viewthrough_lookback'), '24h');
   assert.strictEqual(q.get('af_xplatform'), 'true');
@@ -1044,31 +1046,51 @@ check('应用模板：剧集池按任务比例裁剪，未列出的不发送', (
   assert.deepStrictEqual(arm.map((p) => p.weight), [3, 1]);
   assert.strictEqual(appTemplate.poolWithMix(app, 'ctv', []).length, 7, '空比例沿用池内权重');
   const bad = [];
-  const mix = appTemplate.normalizePromotionMix({ zshi_2504460: 2, zshi_nope: 1 }, app, bad);
-  assert.deepStrictEqual(mix, [{ id: 'zshi_2504460', weight: 2 }]);
+  // a task mix is a percentage distribution over the rows it sends: 50/50 of
+  // two rows stays 50/50, and an unknown id is named
+  const mix = appTemplate.normalizePromotionMix({ zshi_2504460: 50, zshi_2504472: 50, zshi_nope: 10 }, app, bad);
+  assert.deepStrictEqual(mix.map((r) => [r.id, r.weight]), [['zshi_2504460', 50], ['zshi_2504472', 50]]);
   assert.ok(bad.some((m) => m.includes('zshi_nope')), '未知剧集必须被点名');
+  // a 30/30 task mix only sends those two, so their shares are rescaled to 100
+  const partial = appTemplate.normalizePromotionMix({ zshi_2504460: 30, zshi_2504472: 30 }, app);
+  assert.deepStrictEqual(partial.map((r) => r.weight), [50, 50], '只发送两项时按比例归一到 100%');
   const badZero = [];
-  appTemplate.normalizePromotionMix({ zshi_2504460: 0 }, app, badZero);
-  assert.ok(badZero.some((m) => m.includes('0')), '权重 0 应提示直接删除而不是静默不发');
+  const zeroMix = appTemplate.normalizePromotionMix({ zshi_2504460: 0 }, app, badZero);
+  assert.deepStrictEqual(badZero, [], '比例 0 是“不发”，不是错误');
+  // an all-zero mix is the same as "not named": the pool's own percentages
+  assert.strictEqual(zeroMix.length, 7);
   // no explicit mix → the pool's own weights, never an empty task pool
   assert.strictEqual(appTemplate.normalizePromotionMix(null, app).length, 7);
+  // a non-numeric percentage is an error, not a silent 0
+  const nan = [];
+  appTemplate.normalizePromotionMix({ zshi_2504460: 'x' }, app, nan);
+  assert.ok(nan.some((m) => m.includes('剧集比例')));
 });
 
 check('应用模板：信号比例精确配额（长任务误差 < 1 条）', () => {
   const app = seedApp();
-  const plan = appTemplate.mixPlan(app, 240, { ctv: 2, vta: 1, cta: 1 });
+  // the mix is percent: 50/25/25 is the same 2:1:1 layout
+  const plan = appTemplate.mixPlan(app, 240, { ctv: 50, vta: 25, cta: 25 });
   assert.deepStrictEqual(plan.counts, { ctv: 120, vta: 60, cta: 60 });
-  const odd = appTemplate.mixPlan(app, 10, { ctv: 1, vta: 1, cta: 1 });
+  const odd = appTemplate.mixPlan(app, 10, { ctv: 33.33, vta: 33.33, cta: 33.34 });
   assert.deepStrictEqual(Object.values(odd.counts).reduce((a, b) => a + b, 0), 10, '配额之和必须等于总量');
   assert.deepStrictEqual(Object.values(odd.counts).sort(), [3, 3, 4]);
-  const single = appTemplate.mixPlan(app, 7, { vta: 1 });
+  const single = appTemplate.mixPlan(app, 7, { vta: 100 });
   assert.deepStrictEqual(single.counts, { ctv: 0, vta: 7, cta: 0 }, '只选一条臂时全部槽位归它');
-  // no weights at all → every available arm at 1
+  // out-of-range values clamp; a clamp to all-zero falls back to an even split
+  const clamped = appTemplate.normalizeArmMix({ ctv: 500, vta: -3, cta: 200 }, app);
+  assert.deepStrictEqual(clamped, { ctv: 71.43, vta: 0, cta: 28.57 }, '超过 100 的混合同比缩放后 clamp');
+  const allZero = appTemplate.normalizeArmMix({ ctv: 0, vta: 0, cta: 0 }, app);
+  assert.deepStrictEqual(allZero, { ctv: 33.33, vta: 33.33, cta: 33.34 }, '全 0 回落到均分');
+  // no weights at all → every available arm an even percent
   const dflt = appTemplate.normalizeArmMix(null, app);
-  assert.deepStrictEqual(dflt, { ctv: 1, vta: 1, cta: 1 });
+  assert.deepStrictEqual(dflt, { ctv: 33.33, vta: 33.33, cta: 33.34 });
   const bad = [];
-  appTemplate.normalizeArmMix({ ctv: 1, nope: 2 }, app, bad);
+  appTemplate.normalizeArmMix({ ctv: 50, nope: 50 }, app, bad);
   assert.ok(bad.some((m) => m.includes('nope')), '未知臂必须被点名');
+  const nan = [];
+  appTemplate.normalizeArmMix({ ctv: 'abc' }, app, nan);
+  assert.ok(nan.some((m) => m.includes('信号比例')), '非数字比例必须报错');
 });
 
 async function appRunMix() {
@@ -1324,7 +1346,7 @@ check('失败补发：新设备补一次、有界、投递量追平计划', asyn
   failSrv.close();
 });
 
-check('种子升级：未改动的 v1 应用升级到现有配方，改过的不动', () => {
+check('种子升级：未改动的旧种子升级到现有配方，改过的不动', () => {
   const v1 = {
     id: 'flickreels', name: 'FlickReels',
     app: { name: 'FlickReels', package: 'com.zyhwplatform.shortplay', platform: 'android' },
@@ -1338,7 +1360,7 @@ check('种子升级：未改动的 v1 应用升级到现有配方，改过的不
       cta: { enabled: true, url: 'https://flickreelsapp.onelink.me/9hSQ', query: [['advertising_id', '{{gaid}}']], headers: [['User-Agent', '{{ua}}']] },
     },
     // the v1 seed carried the seven Facebook dramas unchanged
-    promotions: seedApps.flickreelsPromotions(),
+    promotions: seedApps.flickreelsPromotions().map((p) => ({ ...p, weight: 1 })),
     createdAt: '2026-12-10T00:00:00.000Z',
   };
   assert.strictEqual(seedApps.isUntouchedV1(v1), true, 'v1 指纹应被识别');
@@ -1346,55 +1368,103 @@ check('种子升级：未改动的 v1 应用升级到现有配方，改过的不
   const edited = JSON.parse(JSON.stringify(v1));
   edited.arms.ctv.verified = false;
   assert.strictEqual(seedApps.isUntouchedV1(edited), false, '改过的应用不应被覆盖');
-  // an edited drama pool is an edit too: the upgrade rebuilds the whole app, so
-  // a custom c (or a changed weight) must keep the operator's version
-  const poolEdit = JSON.parse(JSON.stringify(seedApps.flickreels()));
+  // an edited drama pool is an edit too
+  const poolEdit = JSON.parse(JSON.stringify(v1));
   poolEdit.promotions[0].c = 'linkpro-fb{custom}';
   assert.strictEqual(seedApps.isUntouchedV1(poolEdit), false, '改过的剧集池不应被覆盖');
-  const weightEdit = JSON.parse(JSON.stringify(seedApps.flickreels()));
-  delete weightEdit.seedVersion;
-  weightEdit.promotions[1].weight = 5;
-  assert.strictEqual(seedApps.isUntouchedV1(weightEdit), false, '改过权重的剧集池不应被覆盖');
   // a different app id is never touched
   const other = JSON.parse(JSON.stringify(v1));
   other.id = 'my-app';
   assert.strictEqual(seedApps.isUntouchedV1(other), false);
-  // the current seed is not a v1 candidate
-  assert.strictEqual(seedApps.isUntouchedV1(appTemplate.normalizeApp(seedApps.flickreels())), false);
-  // …and it does reproduce the measured recipe (checked in the test above)
-  assert.strictEqual(appTemplate.normalizeApp(seedApps.flickreels()).seedVersion, 2);
+  // v2: same app, seedVersion 2, no pid pool, flat 1-per-row pool
+  const v2 = JSON.parse(JSON.stringify(v1));
+  v2.seedVersion = 2;
+  assert.strictEqual(seedApps.isUntouchedV2(v2), true, '未改动的 v2 种子应被识别');
+  const v2Edited = JSON.parse(JSON.stringify(v2));
+  v2Edited.promotions[1].weight = 5;
+  assert.strictEqual(seedApps.isUntouchedV2(v2Edited), false, '改过比例的 v2 不应被覆盖');
+  const v2Pids = JSON.parse(JSON.stringify(v2));
+  v2Pids.pids = [{ id: 'fb', pid: 'Social_facebook_linkpro_10448', weight: 100 }];
+  assert.strictEqual(seedApps.isUntouchedV2(v2Pids), false, '已有 PID 池的 v2 不再升级');
+  // the current seed is neither candidate, and it carries the pid pool
+  const cur = appTemplate.normalizeApp(seedApps.flickreels());
+  assert.strictEqual(cur.seedVersion, 3);
+  assert.strictEqual(seedApps.isUntouchedV1(cur), false);
+  assert.strictEqual(seedApps.isUntouchedV2(cur), false);
+  assert.deepStrictEqual(cur.pids.map((p) => p.id), ['facebook', 'tiktok', 'youtube']);
+  assert.strictEqual(cur.pids[0].weight, 100, '默认只有 Facebook 100%');
+  const poolSum = (rows) => Math.round(rows.reduce((s, p) => s + p.weight, 0) * 100) / 100;
+  assert.strictEqual(poolSum(cur.pids), 100, 'PID 池默认合计 100%');
+  assert.strictEqual(poolSum(cur.promotions), 100, '剧集池默认合计 100%');
 });
 
-check('单臂模板的剧集抽取保持旧的散列方式', () => {
+check('PID 池：与剧集池独立，比例 clamp 后精确落到槽位', () => {
   const { Run } = require('../lib/runner');
-  const tpl = template.normalize({
-    name: 'legacy-pool', url: 'http://127.0.0.1:1/ok', kind: 'ctv',
-    query: [['c', '{{promo_c}}']],
-    expect: EMPTY,
+  const app = appTemplate.normalizeApp({
+    id: 'pidapp',
+    name: 'PID 应用',
+    arms: {
+      ctv: { url: 'http://127.0.0.1:1/ok', query: [['pid', '{{promo_pid}}'], ['c', '{{promo_c}}']], expect: EMPTY },
+    },
+    pids: [
+      { id: 'fb', pid: 'Social_facebook_linkpro_10448', name: 'Facebook', weight: 100, cPrefix: '' },
+      { id: 'tk', pid: 'Social_tiktok_linkpro_10448', name: 'TikTok', weight: 0, cPrefix: 'linkpro-tk' },
+    ],
     promotions: [
-      { id: 'p1', c: 'c1', deep_link_value: 'd1', weight: 1 },
-      { id: 'p2', c: 'c2', deep_link_value: 'd2', weight: 3 },
+      { id: 'zshi_1', number: '1', name: '剧一', c: 'linkpro-fb{zshi_1}', deep_link_value: 'home_1_0_0_', weight: 100 },
     ],
   });
+  // the arm's literal pid literal was rebound to the pool binding
+  const tpl = appTemplate.armToTemplate(app, 'ctv');
+  assert.strictEqual(new Map(tpl.query).get('pid'), '{{promo_pid}}');
+  assert.strictEqual(appTemplate.usesPid(tpl), true);
+  // a task that names both channels 1:3 sends exactly that split, no more
+  const pidMix = appTemplate.normalizePidMix({ fb: 25, tk: 75 }, app);
+  assert.deepStrictEqual(pidMix.map((r) => [r.id, r.weight]), [['fb', 25], ['tk', 75]]);
+  assert.strictEqual(pidMix[1].pid, 'Social_tiktok_linkpro_10448', 'PID 行必须带 handle');
+  assert.strictEqual(pidMix[1].cPrefix, 'linkpro-tk', 'PID 行必须带频道前缀');
+  // an out-of-range mix keeps its ratio and rescales to 100 (500:100 → 83/17)
+  const clamped = appTemplate.normalizePidMix({ fb: 500, tk: 100 }, app);
+  assert.deepStrictEqual(clamped.map((r) => r.weight), [83.33, 16.67]);
+  // a task mix that skips the pool's 0% rows still works
+  assert.deepStrictEqual(appTemplate.normalizePidMix(null, app).map((r) => r.id), ['fb'], '默认沿用池内 >0% 的渠道');
+  const bad = [];
+  appTemplate.normalizePidMix({ nope: 100 }, app, bad);
+  assert.ok(bad.some((m) => m.includes('PID 比例')), '未知 PID 必须被点名');
+
+  const arms = [appTemplate.armRunnerTemplate(app, 'ctv', appTemplate.poolWithMix(app, 'ctv', [{ id: 'zshi_1', weight: 100 }]))];
   const run = new Run({
-    def: { name: 'legacy', count: 20, geoList: ['US'], geoWeights: [1], retries: 0, days: 0, recordMode: 'none' },
-    template: tpl,
+    def: { name: 'pid', appTemplateId: 'pidapp', count: 8, geoList: ['US'], geoWeights: [1], retries: 0, days: 0, recordMode: 'none' },
+    template: arms[0],
+    arms,
+    armWeights: { ctv: 100 },
+    pids: pidMix,
     identities: new IdentityStore(),
-    ledger: new Ledger(path.join(tmp, 'legacy-pool.jsonl')),
+    ledger: new Ledger(path.join(tmp, 'pidapp.jsonl')),
     onEvent: () => {},
   });
   run.prepare();
-  assert.strictEqual(run._promoLayout, null, '单臂模板不建立精确剧集布局');
-  // the draw is still deterministic per slot and still weighted by the pool
-  for (let i = 0; i < 20; i++) {
-    assert.strictEqual(run._promoPick(i, tpl).id, run._promoPick(i, tpl).id);
+  assert.deepStrictEqual(run._pidQuota, [2, 6], '25/75 的 8 槽 = 2/6');
+  const draws = {};
+  const cs = {};
+  for (let i = 0; i < 8; i++) {
+    const pid = run._pidPick(i);
+    const promo = run._promoPick(i, arms[0]);
+    draws[pid.id] = (draws[pid.id] || 0) + 1;
+    if (pid.cPrefix) {
+      // a TikTok pid must announce a TikTok campaign code, never the Facebook one
+      assert.strictEqual(promo.c, 'linkpro-tk{zshi_1}', '频道前缀改写剧集 c');
+      cs[pid.id] = promo.c;
+    } else {
+      assert.strictEqual(promo.c, 'linkpro-fb{zshi_1}');
+    }
   }
-  const counts = {};
-  for (let i = 0; i < 4000; i++) {
-    const p = run._promoPick(i, tpl);
-    counts[p.id] = (counts[p.id] || 0) + 1;
-  }
-  assert.ok(counts.p2 > counts.p1 * 2, `权重 3:1 应偏向 p2：${JSON.stringify(counts)}`);
+  assert.deepStrictEqual(draws, { fb: 2, tk: 6 }, 'PID 分布应精确');
+  assert.strictEqual(cs.tk, 'linkpro-tk{zshi_1}');
+  // a resume/retry picks the same pid for the same slot
+  for (let i = 0; i < 8; i++) assert.strictEqual(run._pidPick(i).id, run._pidPick(i).id);
+  const snap = run.snapshot();
+  assert.deepStrictEqual(snap.pids.map((p) => p.planned), [2, 6]);
 });
 
 (async () => {

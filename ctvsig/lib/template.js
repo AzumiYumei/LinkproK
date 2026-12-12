@@ -1,11 +1,14 @@
 'use strict';
 /**
- * Signal templates — the half the operator fills in.
+ * Signal templates — the per-arm request shape an app template compiles to.
  *
  * A template is pure data: an endpoint, a query key list, a header list, a
  * success rule and a body sample. Each of those may contain `{{field}}`
  * bindings that are resolved from the generated identity at send time, so the
  * operator only ever decides *which* generated field goes into *which* key.
+ *
+ * The legacy single-arm template library is gone: arms are edited inside an
+ * app template. This module is the request engine the app arms still use.
  *
  * Bindings are validated against the identity key catalog on save, which is
  * what keeps a mismatch (typo, renamed field) from quietly sending empties.
@@ -19,8 +22,8 @@ const SHELLS = Object.keys(sdk.TV_SHELLS);
 /** ctv 模板缺省的外壳权重：Samsung/LG 占多数，棒/盒是少数（与 market 实况同形）。 */
 const DEFAULT_OS = { tizen: 35, webos: 30, roku: 20, fireos: 10, androidtv: 5 };
 
-/** The four arms and the kind each one is welded to. */
-const ARM_KIND = { vta: 'mobile', cta: 'mobile', cta_gaid: 'mobile', ctv: 'ctv' };
+/** The three arms and the kind each one is welded to. */
+const ARM_KIND = { vta: 'mobile', cta: 'mobile', ctv: 'ctv' };
 const ARMS = Object.keys(ARM_KIND);
 
 /** AF's closed platform vocabulary; shells fold onto it (no androidtv/fireos). */
@@ -50,15 +53,10 @@ const CTV_EXPECT = {
   bound: ['af_ip', 'af_ua', 'af_source_platform', 'af_source_device_category'],
   forbid: ['advertising_id', 'gps_adid', 'af_uid', 'af_model', 'af_os_version'],
 };
-/** Per-arm default expect; `cta_gaid` is the only arm that may carry a GAID. */
+/** Per-arm default expect; `cta` carries the GAID, `ctv` never does. */
 const DEFAULT_EXPECT = {
   vta: MOBILE_EXPECT,
   cta: MOBILE_EXPECT,
-  cta_gaid: {
-    require: MOBILE_EXPECT.require,
-    bound: [...MOBILE_EXPECT.bound, 'advertising_id'],
-    forbid: MOBILE_EXPECT.forbid.filter((k) => k !== 'advertising_id'),
-  },
   ctv: CTV_EXPECT,
 };
 
@@ -187,9 +185,10 @@ const CATEGORIES = new Set(['tv', 'set_top_box', 'mobile_phone']);
 
 /** Promotion-pool binding names. A template that declares `promotions` may bind
  * these; each send resolves to the one promotion the slot drew (see `build`).
- * App-level pools also expose `promo_number` / `promo_name`; an arm maps the
- * number to its channel-specific `c` / deep link. */
-const PROMO_FIELDS = new Set(['promo_id', 'promo_number', 'promo_name', 'promo_c', 'promo_deep_link', 'promo_url']);
+ * `promo_pid` is the app template's channel pid pool (independent of the drama
+ * pool), so an arm's `pid` slot can vary per slot. `promo_number` / `promo_name`
+ * let an arm compose a channel-specific value. */
+const PROMO_FIELDS = new Set(['promo_id', 'promo_number', 'promo_name', 'promo_c', 'promo_deep_link', 'promo_url', 'promo_pid']);
 /** `category` is only an assertion; the rendered value always comes from the
  * identity. A mobile arm must say mobile_phone (or say nothing). */
 function normCategory(input, kind, bad) {
@@ -199,6 +198,23 @@ function normCategory(input, kind, bad) {
   if (kind === 'mobile' && c === 'set_top_box') bad.push('mobile 臂的 category 不能是 set_top_box');
   if (kind === 'ctv' && c === 'mobile_phone') bad.push('ctv 臂的 category 不能是 mobile_phone');
   return c;
+}
+
+/** The `pid` query value an arm sends (`pid=Social_…`), or null when the arm
+ * names none. The app template's pid pool replaces it per slot (`{{promo_pid}}`
+ * or the bare literal), so one app can carry several channels' pids. */
+function armPid(tpl) {
+  if (!tpl || !Array.isArray(tpl.query)) return null;
+  const hit = tpl.query.find(([k]) => String(k).toLowerCase() === 'pid');
+  return hit ? String(hit[1] ?? '').trim() || null : null;
+}
+
+/** Bind a pid pool row onto the per-send record, so an arm whose pid slot is
+ * `{{promo_pid}}` renders the slot's drawn channel pid. */
+function applyPid(rec, pid) {
+  if (!rec || pid == null || pid === '') return rec;
+  rec.promo_pid = String(pid);
+  return rec;
 }
 
 /**
@@ -312,7 +328,9 @@ function pickPromotion(t, index = 0, key = 0) {
   return pool[pool.length - 1];
 }
 
-/** Bind the drawn promotion's fields onto a record so `{{promo_*}}` resolves. */
+/** Bind the drawn promotion's fields onto a record so `{{promo_*}}` resolves.
+ * A promotion row paired with a pid-pool row also carries `pid`, which renders
+ * the arm's `pid` slot (`{{promo_pid}}`). */
 function applyPromotion(rec, promo) {
   if (!promo) return rec;
   rec.promo_id = promo.id;
@@ -321,6 +339,7 @@ function applyPromotion(rec, promo) {
   rec.promo_url = promo.url;
   rec.promo_number = promo.number != null ? String(promo.number) : String(promo.id || '').replace(/^.*?(\d+).*$/, '$1');
   rec.promo_name = promo.name || promo.id;
+  if (promo.pid) rec.promo_pid = String(promo.pid);
   return rec;
 }
 
@@ -453,21 +472,10 @@ function judge(t, res, ctx) {
   return { ok: problems.length === 0 || problems.every((p) => p === 'cache hit'), problems, cacheState };
 }
 
-/** Sample request rendered with a throwaway identity, for the UI preview. When
- * the template has a promotion pool, the first row is bound so the preview
- * shows a real `/…` (and the pool is echoed for the panel). */
-function preview(t) {
-  const identity = sdk.generate({ seed: 12345, kind: t.kind });
-  const promo = pickPromotion(t, 0, 0);
-  if (promo) applyPromotion(identity, promo);
-  const req = build(t, identity);
-  return { identity, request: req, promotion: promo || null, promotions: (t.promotions || []).length };
-}
-
 /** Bindable key catalog paired with a sample value, for the binding picker. */
 function keyCatalogSample() {
   // the SDK catalog already carries each key's header spelling and a sample
   return sdk.keys(sdk.generate({ seed: 7 }));
 }
 
-module.exports = { TemplateError, normalize, build, judge, preview, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample, DEFAULT_OS, DEFAULT_EXPECT, BOUND, ARM_KIND, ARMS, PLATFORMS, PROMO_FIELDS, pickPromotion, applyPromotion, normPromotions };
+module.exports = { TemplateError, normalize, build, judge, usedFields, bindings, CATALOG, HEADER_MAP, id, keyCatalogSample, DEFAULT_OS, DEFAULT_EXPECT, BOUND, ARM_KIND, ARMS, PLATFORMS, PROMO_FIELDS, pickPromotion, applyPromotion, applyPid, armPid, normPromotions };

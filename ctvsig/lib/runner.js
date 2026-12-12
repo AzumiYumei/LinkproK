@@ -43,6 +43,7 @@ const { sendSignal } = require('./sender');
 const schedule = require('./schedule');
 const curveLib = require('./curve');
 const template = require('./template');
+const templateApp = require('./apptemplate');
 const streamLib = require('./stream');
 const mix = require('./mix');
 const { CONFIG } = require('./config');
@@ -91,10 +92,12 @@ function geoPlan(def) {
 class Run {
   /**
    * `arms` is the application template's runnable arm list (one `template`
-   * shape per CTV/VTA/CTA arm). A legacy single-arm task passes one template
-   * (or nothing but `template`), so the old call sites keep working.
+   * shape per CTV/VTA/CTA arm). `pids` is the task's pid pool (already mixed
+   * to the task's percentages), independent of the drama pool every arm
+   * carries in `tpl.promotions`. A single-arm task is not a supported shape any
+   * more: an app always has at least one arm.
    */
-  constructor({ def, template: tpl, arms, armWeights, identities, ledger, pool, onEvent }) {
+  constructor({ def, template: tpl, arms, armWeights, pids, identities, ledger, pool, onEvent }) {
     // the *task's* history starts here: re-announcing a slot across retries is
     // the point, re-announcing it across a rerun is not. A random tail gives
     // the drama draw and the one-shot markers a fresh seed; the arm layout is
@@ -103,9 +106,9 @@ class Run {
     this.def = def;
     this.armTpls = Array.isArray(arms) && arms.length ? arms : [tpl];
     this.tpl = this.armTpls[0];
-    // arm weights may arrive as a parallel array (a legacy single-arm task), a
-    // positional array parallel to `arms`, or the app's `{ ctv: 3, cta: 1 }`
-    // map (the frozen def of an app run, create and rerun alike)
+    // arm weights may arrive as the app's `{ ctv: 50, cta: 50 }` map (the frozen
+    // def of an app run, create and rerun alike) or as a positional array
+    // parallel to `arms` (a unit test firing one arm template directly)
     this._armWeights = armWeights || null;
     // first-running arm names the task; an app run overrides both fields in
     // `snapshot` with the app id/name it was started from
@@ -138,7 +141,9 @@ class Run {
     this.state = 'pending';
     this._sleeping = [];
     this._pending = 0;
-    // arm / drama mixes: exact quotas + slot-index bijections (lib/mix)
+    // arm / drama / pid mixes: exact quotas + slot-index bijections (lib/mix).
+    // The pid layout is independent of the drama layout: a slot draws one pid
+    // and one drama from two separate pools, exactly like it draws one arm.
     this._armOf = () => 0;
     this._armQuota = this.armTpls.map(() => 0);
     this._armSent = this.armTpls.map(() => 0);
@@ -148,6 +153,10 @@ class Run {
     this._promoPool = null;
     this._promoQuota = [];
     this._promoActual = [];
+    this._pidPool = Array.isArray(pids) && pids.length ? pids : [];
+    this._pidLayout = null;
+    this._pidQuota = [];
+    this._pidActual = [];
     // streaming mode (count > streamFrom): the slot table is materialized one
     // block at a time into a sliding window, so a 100M-slot task holds only
     // ~chunk rows. `_stream` is the plan; `_base` is the absolute index of
@@ -359,14 +368,13 @@ class Run {
     return this;
   }
 
-  /** Exact arm and drama quotas for a task of `total` slots, plus the two
+  /** Exact arm, drama and pid quotas for a task of `total` slots, plus the
    * slot-index lookups.
    *
-   * An app run (`def.appTemplateId`) always gets the exact drama layout: its
-   * arms carry one shared, already-mixed pool, so the task's drama quota is
-   * the pool's own quota. A legacy single-arm task keeps the hash-based draw
-   * `template.pickPromotion` has always used, so existing recipes and their
-   * reruns behave exactly as before. */
+   * Every app task gets the exact drama layout: its arms carry one shared,
+   * already-mixed pool, so the task's drama quota is the pool's own quota. The
+   * pid pool has its own layout, drawn independently, so a slot's pid and its
+   * drama never correlate. */
   _makeMixes(total) {
     const n = Math.max(0, Math.floor(Number(total) || 0));
     const src = this._armWeights;
@@ -382,7 +390,7 @@ class Run {
     // drama layout: `tpl.promotions` carries only the dramas this task sends,
     // so its own order and weights are already the task's mix
     const pool = Array.isArray(this.tpl.promotions) ? this.tpl.promotions : [];
-    const aligned = Boolean(this.def.appTemplateId) && pool.length > 0
+    const aligned = pool.length > 0
       && this.armTpls.every((t) => Array.isArray(t.promotions) && t.promotions.length === pool.length);
     if (aligned) {
       const promoLayout = mix.layout(pool.map((p) => Math.max(0, Number(p.weight) || 0)), n);
@@ -396,17 +404,36 @@ class Run {
       this._promoQuota = [];
       this._promoActual = [];
     }
+    // pid layout: the task's pid pool, independent of the drama pool
+    if (this._pidPool.length) {
+      const pidLayout = mix.layout(this._pidPool.map((p) => Math.max(0, Number(p.weight) || 0)), n);
+      this._pidLayout = pidLayout;
+      this._pidQuota = pidLayout.quota;
+      this._pidActual = this._pidPool.map(() => 0);
+    } else {
+      this._pidLayout = null;
+      this._pidQuota = [];
+      this._pidActual = [];
+    }
+  }
+
+  /** The pid pool row this slot's `pid` parameter announces. */
+  _pidPick(i) {
+    if (!this._pidLayout || !this._pidPool.length) return null;
+    return this._pidPool[this._pidLayout.at(i)] || null;
   }
 
   /** The drama this slot announces, from the arm's own pool row (the app pool
-   * may override `c`/deep link per channel). */
+   * may override `c`/deep link per channel), paired with the pid row the same
+   * slot drew. A pid row with a channel prefix rewrites the drama's `c` to that
+   * channel, so a TikTok pid never carries a Facebook campaign code. */
   _promoPick(i, tpl) {
     const pool = tpl && Array.isArray(tpl.promotions) ? tpl.promotions : null;
     if (!pool || !pool.length) return null;
-    if (this._promoLayout && this._promoPool && pool.length === this._promoPool.length) {
-      return pool[this._promoLayout.at(i)] || null;
-    }
-    return template.pickPromotion(tpl, i, this._key);
+    const base = this._promoLayout && this._promoPool && pool.length === this._promoPool.length
+      ? pool[this._promoLayout.at(i)] || null
+      : template.pickPromotion(tpl, i, this._key);
+    return templateApp.promoWithPid(base, this._pidPick(i));
   }
 
   snapshot() {
@@ -438,6 +465,14 @@ class Run {
         weight: p.weight,
         planned: this._promoQuota[i] || 0,
         actual: this._promoActual[i] || 0,
+      })),
+      pids: (this._pidPool || []).map((p, i) => ({
+        id: p.id,
+        pid: p.pid,
+        name: p.name,
+        weight: p.weight,
+        planned: this._pidQuota[i] || 0,
+        actual: this._pidActual[i] || 0,
       })),
       state: this.state,
       startedAt: this.startedAt,
@@ -808,6 +843,7 @@ class Run {
       template: tpl.id,
       templateName: tpl.name,
       arm: tpl.arm || null,
+      pid: promo && promo.pid ? promo.pid : null,
       promotion: promo ? promo.id : null,
       promotionName: promo ? promo.name : null,
       identity: identity ? identity.id : null,
@@ -845,6 +881,7 @@ class Run {
       problems: out.problems,
       localHour,
       arm: tpl.arm || null,
+      pid: promo && promo.pid ? promo.pid : null,
       promotion: promo ? promo.id : null,
     });
 
@@ -871,6 +908,8 @@ class Run {
     if (!isTopup) {
       const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
       if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
+      const pidIdx = this._pidLayout ? this._pidLayout.at(i) : -1;
+      if (pidIdx >= 0 && this._pidActual[pidIdx] != null) this._pidActual[pidIdx]++;
       if (!out.ok) this._failedSlots++;
     } else if (out.ok) {
       this._topupOk++;
@@ -1218,8 +1257,8 @@ class Run {
   }
 }
 
-/** Arm short tag for the sub1 prefix: `cta_gaid` shortens to `ctag`. */
-const armTag = (arm) => (arm === 'cta_gaid' ? 'ctag' : String(arm || 'ctv').slice(0, 4));
+/** Arm short tag for the sub1 prefix (`ctv` → `ctv`, `vta` → `vta`). */
+const armTag = (arm) => String(arm || 'ctv').slice(0, 4);
 
 /** One-shot markers for an identity: stable for the whole slot, so a retry
  * re-announces the same event instead of minting a second one. When the

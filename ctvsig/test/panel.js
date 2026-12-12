@@ -74,18 +74,44 @@ check('页面调用的接口都在 server.js 里有路由', () => {
   assert.deepStrictEqual(missing, [], `server.js 缺路由：${missing.join(', ')}`);
 });
 
-check('应用模板三臂与剧集池的界面元素齐全', () => {
-  for (const id of ['app-list', 'app-arms', 'app-pool', 'app-pool-add', 'app-save', 'app-preview', 'app-preview-out']) {
+check('应用模板三臂、剧集池、PID 池的界面元素齐全', () => {
+  for (const id of ['app-list', 'app-arms', 'app-pool', 'app-pool-add', 'app-pool-even', 'app-pids', 'app-pid-add', 'app-pid-even', 'app-pool-total', 'app-pid-total', 'app-save', 'app-preview', 'app-preview-out']) {
     assert.ok(htmlIds.has(id), `缺 ${id}`);
   }
   for (const cls of ['app-probe']) {
     assert.ok(html.includes(cls), `三臂试发按钮缺 ${cls}`);
   }
-  for (const id of ['run-mix', 'run-mix-arms', 'run-mix-pool', 'run-mix-hint', 'mix-even', 'mix-all']) {
+  for (const id of ['run-mix', 'run-mix-arms', 'run-mix-pool', 'run-mix-pid', 'run-mix-hint',
+    'run-mix-arm-total', 'run-mix-promo-total', 'run-mix-pid-total',
+    'mix-even', 'mix-all', 'mix-arm-even', 'mix-pid-even', 'mix-pid-all']) {
     assert.ok(htmlIds.has(id), `任务页缺 ${id}`);
   }
   assert.ok(js.includes('/mix'), 'app.js 未使用 /mix 精确配额接口');
-  assert.ok(js.includes('armWeights') && js.includes('promotionMix'), 'app.js 未提交混合参数');
+  assert.ok(js.includes('armWeights') && js.includes('promotionMix') && js.includes('pidMix'), 'app.js 未提交三种混合参数');
+  // the detail view must be able to show the pid table the server aggregates
+  assert.ok(htmlIds.has('dt-pid'), '任务详情缺按 PID 表');
+  assert.ok(js.includes('byPid'), 'app.js 未渲染按 PID 汇总');
+});
+
+check('三种比例都以百分比输入并 clamp', () => {
+  // every mix input is a 0–100 number with step 0.1 and a visible % sign
+  assert.ok(/inp\.max = '100'/.test(js), '信号臂比例输入缺 max=100');
+  assert.ok(js.includes("w.max = '100'"), '剧集/PID 比例输入缺 max=100');
+  assert.ok(js.includes("inp.step = '0.1'") && js.includes("w.step = '0.1'"), '比例输入缺 0.1 步长');
+  assert.ok(js.includes('clampPct'), 'app.js 缺 clampPct 归一');
+  assert.ok(/合计/.test(js), '缺比例合计提示');
+  for (const label of ['信号比例（%）', '剧集比例（%）', 'PID 比例（%）']) {
+    assert.ok(html.includes(label), `缺分区标题 ${label}`);
+  }
+});
+
+check('旧单臂模板界面已移除', () => {
+  for (const id of ['tpl-list', 'tpl-new', 'tpl-del']) {
+    assert.ok(!htmlIds.has(id), `index.html 仍残留旧元素 ${id}`);
+  }
+  assert.ok(!html.includes('单臂模板'), 'index.html 仍残留单臂模板文案');
+  assert.ok(!/api\('\/api\/templates/.test(js), 'app.js 仍调用旧模板接口');
+  assert.ok(!/\/api\/templates['`/]/.test(server), 'server.js 仍暴露旧模板接口');
 });
 
 const fails = results.filter((r) => r[0] === 'FAIL');

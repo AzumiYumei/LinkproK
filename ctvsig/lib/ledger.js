@@ -124,6 +124,7 @@ class Ledger {
       template: row.template || null,
       templateName: row.templateName || null,
       arm: row.arm || null,
+      pid: row.pid || null,
       promotion: row.promotion || null,
       promotionName: row.promotionName || null,
       identity: row.identity || null,
@@ -258,7 +259,7 @@ class Ledger {
   _blank() {
     return {
       total: 0, ok: 0, fail: 0, err: 0,
-      byGeo: {}, byArm: {}, byPromotion: {}, byHour: Array(24).fill(0), byStatus: {},
+      byGeo: {}, byArm: {}, byPid: {}, byPromotion: {}, byHour: Array(24).fill(0), byStatus: {},
       latency: { n: 0, sum: 0, max: 0 },
     };
   }
@@ -282,6 +283,11 @@ class Ledger {
       s.byPromotion[r.promotion][key]++;
       s.byPromotion[r.promotion].total++;
     }
+    if (r.pid) {
+      s.byPid[r.pid] = s.byPid[r.pid] || { ok: 0, fail: 0, err: 0, total: 0 };
+      s.byPid[r.pid][key]++;
+      s.byPid[r.pid].total++;
+    }
     // prefer the household's own clock (recorded at send time); older rows
     // fall back to the sender's local hour
     const h = Number.isInteger(r.localHour) ? r.localHour : new Date(r.ts).getHours();
@@ -304,6 +310,7 @@ class Ledger {
       latency: { n: s.latency.n, avg: s.latency.n ? Math.round(s.latency.sum / s.latency.n) : 0, max: s.latency.max },
       byGeo: s.byGeo,
       byArm: s.byArm,
+      byPid: s.byPid,
       byPromotion: s.byPromotion,
       byHour: s.byHour,
       byStatus: s.byStatus,
@@ -323,7 +330,7 @@ class Ledger {
     const rows = [];
     const s = {
       total: 0, ok: 0, fail: 0, err: 0,
-      byGeo: {}, byArm: {}, byPromotion: {}, byHour: Array(24).fill(0), byStatus: {},
+      byGeo: {}, byArm: {}, byPid: {}, byPromotion: {}, byHour: Array(24).fill(0), byStatus: {},
       latency: { n: 0, sum: 0, max: 0 },
     };
     let total = 0;

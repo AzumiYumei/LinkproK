@@ -12,13 +12,11 @@ const el = (tag, cls, text) => {
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let meta = { fields: [], platforms: [], geos: [], limits: {} };
-let templates = [];
 let appTemplates = [];
 let currentApp = null;
 let curves = [];
 let presets = [];
 let fillSeq = 0;
-let currentTpl = null;
 let lastFocus = null;
 let detailId = null;
 let detailRun = null;
@@ -95,7 +93,6 @@ $$('#tabs button').forEach((b) => b.addEventListener('click', () => {
     drawEditor();
   }
   if (b.dataset.tab === 'stats') loadStatsTable();
-  if (b.dataset.tab === 'tpl') loadTemplates();
 }));
 
 /* ---------------- boot ---------------- */
@@ -107,7 +104,6 @@ async function boot() {
   drawer.renderFields('');
   fillTzOptions();
   await loadAppTemplates();
-  await loadTemplates();
   await loadPresets();
   await loadCurves();
   await refreshRunOptions();
@@ -208,27 +204,7 @@ function fillTzOptions() {
   for (const tz of [...zones].sort()) sel.append(Object.assign(el('option', '', tz), { value: tz }));
 }
 
-/* ---------------- templates ---------------- */
-
-async function loadTemplates() {
-  templates = (await api('/api/templates')).rows;
-  const sel = $('#tpl-list');
-  sel.innerHTML = '';
-  for (const t of templates) sel.append(Object.assign(el('option', '', t.name), { value: t.id }));
-  if (templates.length) {
-    const keep = templates.find((t) => t.id === currentTpl) || templates[0];
-    sel.value = keep.id;
-    openTemplate(keep);
-  } else {
-    currentTpl = null;
-    $('#tpl-form').querySelectorAll('input,textarea,select').forEach((i) => (i.value = ''));
-    tplRows.clear();
-  }
-  refreshRunOptions();
-  loadFill();
-}
-
-/* ---------------- app templates (one app, several arms, one pool) ---------------- */
+/* ---------------- app templates: one app, several arms, two pools ---------------- */
 
 const ARM_TEXT = { ctv: 'CTV 曝光（电视）', vta: 'VTA 曝光（手机）', cta: 'CTA 点击（手机）' };
 const ARM_ORDER = ['ctv', 'vta', 'cta'];
@@ -263,6 +239,7 @@ function renderApp(a) {
   $('#a-name').value = a.name || '';
   $('#a-package').value = (a.app && a.app.package) || '';
   $('#a-platform').value = (a.app && a.app.platform) || 'android';
+  if (!Array.isArray(a.pids)) a.pids = [];
   // armProfiles come from the server list; a fresh/unsaved app re-derives what
   // it can locally so the flags line is never blank
   if (!Array.isArray(a.armProfiles) || !a.armProfiles.length) a.armProfiles = ARM_ORDER.filter((x) => a.arms && a.arms[x]).map((x) => localProfile(a, x));
@@ -273,6 +250,20 @@ function renderApp(a) {
   pool.innerHTML = '';
   (a.promotions || []).forEach((p, i) => pool.append(poolRow(a, p, i)));
   if (!(a.promotions || []).length) pool.append(el('p', 'hint', '还没有剧集。点「+ 剧集」添加；CTV/VTA/CTA 三臂共用这里的 c 与 deep link。'));
+  $('#app-pool-total').textContent = poolTotalText(a.promotions);
+  const pids = $('#app-pids');
+  pids.innerHTML = '';
+  (a.pids || []).forEach((p, i) => pids.append(pidRow(a, p, i)));
+  if (!(a.pids || []).length) pids.append(el('p', 'hint', '还没有 PID。点「+ PID」添加；每条臂的 pid 参数都从这里按任务比例抽取。'));
+  $('#app-pid-total').textContent = poolTotalText(a.pids);
+}
+
+/** "合计 100.00%" plus a warning when a pool is not a full distribution. */
+function poolTotalText(rows) {
+  if (!Array.isArray(rows) || !rows.length) return '';
+  const sum = rows.reduce((s, r) => s + Math.max(0, Number(r.weight) || 0), 0);
+  const text = `合计 ${sum.toFixed(2)}%`;
+  return Math.abs(sum - 100) < 0.005 ? text : `${text}（保存时按比例归一到 100%）`;
 }
 
 /** Local mirror of `appTemplate.armProfile`, for an app that has not been
@@ -361,6 +352,8 @@ function armCard(a, arm) {
 function armScaffold(arm) {
   const common = [
     ['af_xp', 'social'],
+    // the channel handle always comes from the app's pid pool
+    ['pid', '{{promo_pid}}'],
     ['c', '{{promo_c}}'],
     ['deep_link_value', '{{promo_deep_link}}'],
     ['af_dp', 'playletszyhw://'],
@@ -420,10 +413,15 @@ function poolRow(a, p, i) {
   const w = el('input');
   w.type = 'number';
   w.min = '0';
-  w.step = '0.5';
-  w.value = String(p.weight == null ? 1 : p.weight);
-  w.title = '默认剧集权重，任务里可再分配';
-  w.addEventListener('change', () => (p.weight = Math.max(0, Number(w.value) || 0)));
+  w.max = '100';
+  w.step = '0.1';
+  w.value = String(p.weight == null ? 0 : p.weight);
+  w.title = '默认剧集比例（%），任务里可再分配';
+  w.addEventListener('change', () => {
+    p.weight = clampPct(w.value);
+    w.value = String(p.weight);
+    renderApp(a);
+  });
   const del = el('button', 'del', '×');
   del.title = '从剧集池删除';
   del.addEventListener('click', () => {
@@ -434,14 +432,71 @@ function poolRow(a, p, i) {
   return row;
 }
 
-/** The full per-arm editor: the same binder as the single-template page, but
+/** Clamp a percentage to [0, 100], keeping two decimals: the server normalizes
+ * pools with hundredth precision (seven even rows are 14.29 / 14.26), so
+ * rounding the display to tenths would make the total read 100.1%. */
+const clampPct = (v) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.max(0, Math.min(100, n)) * 100) / 100;
+};
+
+/** One pid pool row: the channel handle, its display name, the campaign
+ * prefix it requires, and the default percentage. */
+function pidRow(a, p, i) {
+  const row = el('div', 'pool-row pid-row');
+  row.append(el('span', 'hint', String(i + 1)));
+  const pid = el('input');
+  pid.value = p.pid || '';
+  pid.placeholder = 'pid';
+  pid.className = 'mono';
+  pid.title = '渠道 PID，例如 Social_facebook_linkpro_10448；会填进臂的 {{promo_pid}}';
+  pid.addEventListener('change', () => {
+    p.pid = pid.value.trim();
+    if (!p.id) p.id = p.pid;
+    if (!p.name) p.name = p.pid;
+    renderApp(a);
+  });
+  const name = el('input');
+  name.value = p.name || '';
+  name.placeholder = '渠道名';
+  name.title = '渠道名（只用于面板显示与统计）';
+  name.addEventListener('change', () => (p.name = name.value.trim()));
+  const prefix = el('input');
+  prefix.value = p.cPrefix || '';
+  prefix.placeholder = 'c 前缀（可选）';
+  prefix.className = 'mono';
+  prefix.title = '该渠道的 campaign 前缀，如 linkpro-tk；填写后剧集的 c 会改写成 该前缀{剧集id}，避免 TikTok 的 pid 带 Facebook 的 c';
+  prefix.addEventListener('change', () => (p.cPrefix = prefix.value.trim()));
+  const w = el('input');
+  w.type = 'number';
+  w.min = '0';
+  w.max = '100';
+  w.step = '0.1';
+  w.value = String(p.weight == null ? 0 : p.weight);
+  w.title = '默认 PID 比例（%），任务里可再分配';
+  w.addEventListener('change', () => {
+    p.weight = clampPct(w.value);
+    w.value = String(p.weight);
+    renderApp(a);
+  });
+  const del = el('button', 'del', '×');
+  del.title = '从 PID 池删除';
+  del.addEventListener('click', () => {
+    a.pids.splice(i, 1);
+    renderApp(a);
+  });
+  row.append(pid, name, prefix, w, del);
+  return row;
+}
+
+/** The full per-arm editor: the same binder the single-template page used, but
  * scoped to one arm of the app (query/headers/body/expect). */
 function openArmEditor(a, arm) {
   const raw = a.arms[arm];
   if (!raw) return;
-  currentTpl = null;
   currentArmEdit = { appId: a.id, arm };
-  $('#tpl-list').value = '';
+  $('#arm-edit-target').textContent = `正在编辑应用「${a.name}」的 ${arm.toUpperCase()} 臂`;
   $('#t-name').value = `${a.name} · ${ARM_TEXT[arm]}`;
   $('#t-arm').value = arm;
   $('#t-os').value = osText(raw.os || {});
@@ -461,7 +516,7 @@ function openArmEditor(a, arm) {
   (raw.headers || []).forEach((p) => tplRows.add('headers', ...p));
   Object.entries(raw.successJson || {}).forEach(([k, v]) => tplRows.add('json', k, v));
   const msg = $('#tpl-msg');
-  msg.textContent = `正在编辑应用「${a.name}」的 ${arm.toUpperCase()} 臂；「保存模板」写回该臂后，应用整体仍需在上方点「保存应用模板」。`;
+  msg.textContent = `正在编辑应用「${a.name}」的 ${arm.toUpperCase()} 臂；「写回草稿」后，应用整体仍需在上方点「保存应用模板」。`;
   msg.className = 'msg';
 }
 
@@ -485,7 +540,11 @@ function saveArmEdit() {
     body: $('#t-body').value,
     notes: $('#t-notes').value,
     successJsonMode: $('#t-json-all').checked ? 'all' : 'any',
-    query: tplRows.map.query.map((r) => [r.k.value, r.v.value]),
+    query: tplRows.map.query.map((r) => {
+      // the pid is pooled: an arm's pid slot always binds the task's pid draw
+      if (String(r.k.value).toLowerCase() === 'pid') return [r.k.value, '{{promo_pid}}'];
+      return [r.k.value, r.v.value];
+    }),
     headers: tplRows.map.headers.map((r) => [r.k.value, r.v.value]),
     os: readOs($('#t-os').value),
     successJson: Object.fromEntries(tplRows.map.json.filter((r) => r.k.value).map((r) => [r.k.value, r.v.value])),
@@ -512,7 +571,7 @@ $('#app-list').addEventListener('change', (e) => {
   if (a) openApp(a);
 });
 $('#app-new').addEventListener('click', () => {
-  currentApp = { id: `app_${Date.now().toString(36)}`, name: '新应用', app: { name: '', package: '', platform: 'android' }, arms: {}, promotions: [] };
+  currentApp = { id: `app_${Date.now().toString(36)}`, name: '新应用', app: { name: '', package: '', platform: 'android' }, arms: {}, pids: [], promotions: [] };
   renderApp(currentApp);
 });
 $('#app-del').addEventListener('click', async () => {
@@ -532,9 +591,36 @@ $('#app-pool-add').addEventListener('click', () => {
     c: '',
     deep_link_value: '',
     url: '',
-    weight: 1,
+    // a fresh row joins at 0%; the pool header shows the total, and saving
+    // rescales the pool back to 100
+    weight: 0,
     channels: {},
   });
+  renderApp(currentApp);
+});
+$('#app-pid-add').addEventListener('click', () => {
+  if (!currentApp) return;
+  if (!Array.isArray(currentApp.pids)) currentApp.pids = [];
+  const n = currentApp.pids.length + 1;
+  currentApp.pids.push({ id: '', pid: '', name: `渠道 ${n}`, cPrefix: '', weight: 0 });
+  renderApp(currentApp);
+});
+/** Even split for a pool: each row 100/n, the last one absorbing rounding. */
+function evenPool(rows) {
+  if (!Array.isArray(rows) || !rows.length) return;
+  const each = Math.round((100 / rows.length) * 100) / 100;
+  rows.forEach((r, i) => {
+    r.weight = i === rows.length - 1 ? Math.round((100 - each * (rows.length - 1)) * 100) / 100 : each;
+  });
+}
+$('#app-pool-even').addEventListener('click', () => {
+  if (!currentApp) return;
+  evenPool(currentApp.promotions);
+  renderApp(currentApp);
+});
+$('#app-pid-even').addEventListener('click', () => {
+  if (!currentApp) return;
+  evenPool(currentApp.pids);
   renderApp(currentApp);
 });
 $('#app-save').addEventListener('click', async () => {
@@ -553,6 +639,7 @@ $('#app-save').addEventListener('click', async () => {
     name: currentApp.name,
     app: currentApp.app,
     arms: currentApp.arms,
+    pids: (currentApp.pids || []).filter((p) => p && (p.pid || p.id)),
     promotions: currentApp.promotions
       .filter((p) => p.number || p.id || p.c)
       .map((p) => {
@@ -593,7 +680,7 @@ $('#app-preview').addEventListener('click', async () => {
     pre.textContent = (out.arms || []).map((a) => {
       if (a.error) return `【${a.arm}】${a.error}`;
       const hs = Object.entries(a.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
-      return `【${a.arm} · 剧集 ${a.promotion || '—'}】\n${a.method} ${a.url}\n${hs}`;
+      return `【${a.arm} · 剧集 ${a.promotion || '—'}${a.pid ? ` · PID ${a.pid}` : ''}】\n${a.method} ${a.url}\n${hs}`;
     }).join('\n\n');
   } catch (err) {
     pre.textContent = err.message;
@@ -636,7 +723,7 @@ $$('.app-probe').forEach((btn) => btn.addEventListener('click', async () => {
 async function loadFill() {
   const box = $('#run-fill');
   const id = $('#run-template').value;
-  if (!id) {
+  if (!id || !id.startsWith('app:')) {
     box.innerHTML = '';
     return;
   }
@@ -646,73 +733,13 @@ async function loadFill() {
   box.innerHTML = '<p class="hint">预览中…</p>';
   let data;
   try {
-    data = id.startsWith('app:')
-      ? await api(`/api/app-templates/${encodeURIComponent(id.slice(4))}/app-preview`, { method: 'POST', body: { cc } })
-      : await api(`/api/templates/${encodeURIComponent(id)}/fill`, { method: 'POST', body: { cc } });
+    data = await api(`/api/app-templates/${encodeURIComponent(id.slice(4))}/app-preview`, { method: 'POST', body: { cc } });
   } catch (err) {
     if (seq === fillSeq) box.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
     return;
   }
   if (seq !== fillSeq) return; // a newer selection already ran
-  if (data.arms) {
-    renderAppFill(box, data, cc);
-    return;
-  }
-  box.innerHTML = '';
-
-  const head = el('div', 'fill-head');
-  head.append(el('b', '', `${data.method} ${data.base}`));
-  if (data.identity) {
-    head.append(el('span', 'meta', `样本身份 ${data.identity.geo} · ${data.identity.ip}`));
-  }
-  const toggle = el('button', 'mini', '收起');
-  head.append(toggle);
-  const bodyBox = el('div', 'fill-body');
-  toggle.addEventListener('click', () => {
-    const off = bodyBox.classList.toggle('hidden');
-    toggle.textContent = off ? '展开' : '收起';
-  });
-  box.append(head, bodyBox);
-
-  const legend = el('p', 'hint');
-  legend.innerHTML = '<span class="tag fixed">固定</span> 原样发出 · <span class="tag sub">替换</span> 每次发射按身份填充';
-  bodyBox.append(legend);
-  if (!cc) legend.append(el('span', 'meta', ' · 地区留空或为 all 时按密度随机，此处只是一例'));
-
-  const row = (label, cell, kind) => {
-    const r = el('div', `fill-row ${kind}`);
-    r.append(el('span', 'fill-name', label), el('span', 'fill-val', cell.out || '—'));
-    if (cell.filled) {
-      r.append(el('span', 'tag sub', `← ${cell.by.map((b) => `{{${b}}}`).join(' ')}`));
-      if (cell.raw !== cell.out) r.append(el('span', 'fill-raw', `原值 ${cell.raw}`));
-    } else {
-      r.append(el('span', 'tag fixed', '固定'));
-    }
-    return r;
-  };
-
-  const q = el('div');
-  q.append(el('h4', '', '查询参数'));
-  if (!data.query.length) q.append(el('p', 'hint', '无'));
-  data.query.forEach((c) => q.append(row(c.name, c, c.filled ? 'is-sub' : 'is-fixed')));
-
-  const h = el('div');
-  h.append(el('h4', '', '请求头'));
-  if (!data.headers.length) h.append(el('p', 'hint', '无'));
-  data.headers.forEach((c) => h.append(row(c.name, c, c.filled ? 'is-sub' : 'is-fixed')));
-
-  bodyBox.append(q, h);
-
-  if (data.body) {
-    const b = el('div');
-    b.append(el('h4', '', `正文（${data.body.type}）`));
-    b.append(row('body', data.body, data.body.filled ? 'is-sub' : 'is-fixed'));
-    bodyBox.append(b);
-  }
-
-  const ok = el('p', 'hint');
-  ok.textContent = `成功判据：HTTP ${data.success.status}${data.success.body ? ` 且正文含 “${data.success.body}”` : ''}`;
-  bodyBox.append(ok);
+  renderAppFill(box, data, cc);
 }
 
 /** App fill: one section per enabled arm, each a real rendered URL. */
@@ -744,46 +771,7 @@ function renderAppFill(box, data, cc) {
   }
 }
 
-$('#tpl-list').addEventListener('change', (e) => {
-  const t = templates.find((x) => x.id === e.target.value);
-  if (t) openTemplate(t);
-});
-
-function openTemplate(t) {
-  currentTpl = t.id;
-  currentArmEdit = null;
-  $('#t-name').value = t.name;
-  $('#t-arm').value = t.arm || (t.kind === 'mobile' ? 'vta' : 'ctv');
-  $('#t-os').value = osText(t.os);
-  $('#t-url').value = t.url;
-  $('#t-method').value = t.method;
-  $('#t-status').value = t.successStatus;
-  $('#t-sbody').value = t.successBody;
-  $('#t-bodytype').value = t.bodyType;
-  $('#t-body').value = t.body;
-  $('#t-notes').value = t.notes;
-  const ex = t.expect || {};
-  $('#t-bound').value = Array.isArray(ex.bound) ? ex.bound.join(',') : '';
-  $('#t-forbid').value = Array.isArray(ex.forbid) ? ex.forbid.join(',') : '';
-  $('#t-json-all').checked = t.successJsonMode === 'all';
-  tplRows.clear();
-  t.query.forEach((p) => tplRows.add('query', ...p));
-  t.headers.forEach((p) => tplRows.add('headers', ...p));
-  Object.entries(t.successJson).forEach(([k, v]) => tplRows.add('json', k, v));
-  $('#tpl-msg').textContent = '';
-}
-
 const readList = (text) => String(text || '').split(',').map((s) => s.trim()).filter(Boolean);
-
-/** Empty list fields mean "use the arm default", so they are omitted. */
-function expectPayload() {
-  const out = {};
-  const bound = readList($('#t-bound').value);
-  const forbid = readList($('#t-forbid').value);
-  if (bound.length) out.bound = bound;
-  if (forbid.length) out.forbid = forbid;
-  return Object.keys(out).length ? out : null;
-}
 
 /** `os` is a shell → weight map; the field is `roku:9,tizen:1` text. */
 function osText(os) {
@@ -817,6 +805,13 @@ const tplRows = {
     const v = el('input');
     v.placeholder = '值 / {{字段}}';
     v.value = value;
+    // a pid row always comes from the pool; showing the literal pid it used to
+    // carry would invite an edit the save path would silently revert
+    if (kind === 'query' && String(key).toLowerCase() === 'pid') {
+      v.value = '{{promo_pid}}';
+      v.title = 'PID 由渠道 PID 池按任务比例抽取；此处固定为 {{promo_pid}}';
+      v.readOnly = true;
+    }
     const del = el('button', '', '×');
     del.addEventListener('click', () => {
       wrap.remove();
@@ -834,80 +829,69 @@ const tplRows = {
 
 $$('[data-add]').forEach((b) => b.addEventListener('click', () => tplRows.add(b.dataset.add)));
 
-$('#tpl-new').addEventListener('click', () => {
-  currentTpl = null;
-  currentArmEdit = null;
-  $('#tpl-form').querySelectorAll('input[type=text],input:not([type]),textarea').forEach((i) => (i.value = ''));
-  $('#t-name').value = '新模板';
-  tplRows.clear();
-  tplRows.add('headers', 'User-Agent', '{{ua}}');
-  tplRows.add('headers', 'Accept-Language', '{{lang}}');
-});
-
 $('#tpl-save').addEventListener('click', async () => {
   const msg = $('#tpl-msg');
-  if (currentArmEdit) {
-    try {
-      await saveArmEdit();
-    } catch (err) {
-      msg.textContent = err.message;
-      msg.className = 'msg bad';
-    }
+  if (!currentArmEdit) {
+    msg.textContent = '先在应用卡片的某个臂上点「编辑请求」';
+    msg.className = 'msg bad';
     return;
   }
-  const payload = {
-    id: currentTpl || undefined,
-    name: $('#t-name').value,
-    url: $('#t-url').value,
-    method: $('#t-method').value,
-    arm: $('#t-arm').value,
-    os: readOs($('#t-os').value),
-    successStatus: $('#t-status').value,
-    successBody: $('#t-sbody').value,
-    bodyType: $('#t-bodytype').value,
-    body: $('#t-body').value,
-    notes: $('#t-notes').value,
-    successJsonMode: $('#t-json-all').checked ? 'all' : 'any',
-    expect: expectPayload() || undefined,
-    query: tplRows.map.query.map((r) => [r.k.value, r.v.value]),
-    headers: tplRows.map.headers.map((r) => [r.k.value, r.v.value]),
-    successJson: Object.fromEntries(tplRows.map.json.filter((r) => r.k.value).map((r) => [r.k.value, r.v.value])),
-  };
   try {
-    const out = await api('/api/templates', { method: 'POST', body: payload });
-    currentTpl = out.row.id;
-    msg.textContent = '已保存';
-    msg.className = 'msg good';
-    await loadTemplates();
-    await refreshRunOptions();
+    await saveArmEdit();
   } catch (err) {
     msg.textContent = err.message;
     msg.className = 'msg bad';
   }
 });
 
-$('#tpl-del').addEventListener('click', async () => {
-  if (!currentTpl) return;
-  await api(`/api/templates/${encodeURIComponent(currentTpl)}`, { method: 'DELETE' });
-  currentTpl = null;
-  toast('已删除模板');
-  loadTemplates();
-});
-
 $('#tpl-preview-btn').addEventListener('click', async () => {
-  if (!currentTpl) return toast('先保存模板', true);
-  const out = await api(`/api/templates/${encodeURIComponent(currentTpl)}/preview`, { method: 'POST', body: {} });
-  const r = out.preview.request;
-  drawer.setPreview(`${r.method} ${r.url}\n\n${Object.entries(r.headers).map(([k, v]) => `${k}: ${v}`).join('\n')}${r.body ? `\n\n${r.body}` : ''}`);
+  if (!currentArmEdit || !currentApp) return toast('先在应用卡片的某个臂上点「编辑请求」', true);
+  const pre = $('#tpl-preview');
+  pre.textContent = '渲染中…';
+  // preview the *draft* arm, not the stored copy: what the operator is typing
+  // is what the URL must show, otherwise the button lies about unsaved edits
+  const draft = JSON.parse(JSON.stringify(currentApp));
+  const raw = (draft.arms || {})[currentArmEdit.arm];
+  if (!raw) return (pre.textContent = '该臂已不存在');
+  draft.arms[currentArmEdit.arm] = {
+    ...raw,
+    method: $('#t-method').value,
+    url: $('#t-url').value.trim(),
+    query: tplRows.map.query.map((r) => [r.k.value, r.v.value]),
+    headers: tplRows.map.headers.map((r) => [r.k.value, r.v.value]),
+    bodyType: $('#t-bodytype').value,
+    body: $('#t-body').value,
+    os: readOs($('#t-os').value),
+    successStatus: Number($('#t-status').value) || 200,
+    successBody: $('#t-sbody').value,
+  };
+  try {
+    const out = await api(`/api/app-templates/${encodeURIComponent(currentApp.id)}/app-preview`, { method: 'POST', body: { app: draft } });
+    const hit = (out.arms || []).find((a) => a.arm === currentArmEdit.arm);
+    if (!hit) return (pre.textContent = '该臂当前未启用');
+    if (hit.error) return (pre.textContent = hit.error);
+    pre.textContent = `${hit.method} ${hit.url}\n\n${Object.entries(hit.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')}${hit.body ? `\n\n${hit.body}` : ''}`;
+  } catch (err) {
+    pre.textContent = err.message;
+  }
 });
 
 $('#tpl-probe').addEventListener('click', async () => {
-  if (!currentTpl) return toast('先保存模板', true);
+  if (!currentArmEdit || !currentApp) return toast('先在应用卡片的某个臂上点「编辑请求」', true);
   const pre = $('#tpl-probe-out');
   pre.textContent = '发送中…';
   try {
-    const out = await api(`/api/templates/${encodeURIComponent(currentTpl)}/probe`, { method: 'POST', body: {} });
-    pre.textContent = `【${out.ok ? '成功' : '失败'}】HTTP ${out.httpStatus} ${out.ms}ms\n${out.problems.join('; ')}\n\n${out.body.slice(0, 2000)}`;
+    const geo = (readGeos()[0] || {}).cc;
+    const pid = (currentApp.pids || [])[0];
+    const out = await api(`/api/app-templates/${encodeURIComponent(currentApp.id)}/probe`, {
+      method: 'POST',
+      body: {
+        arm: currentArmEdit.arm,
+        geo: geo && geo !== 'ALL' ? geo : undefined,
+        pid: pid ? pid.id : undefined,
+      },
+    });
+    pre.textContent = `【${out.ok ? '成功' : '失败'}】HTTP ${out.httpStatus} ${out.ms}ms\n${(out.problems || []).join('; ')}\n\n${String(out.body || '').slice(0, 2000)}`;
   } catch (err) {
     pre.textContent = err.message;
   }
@@ -1291,22 +1275,22 @@ function usePresetForTask(p) {
 /* ================= run (tasks) ================= */
 
 function refreshRunOptions() {
-  // signal source: app templates first (the current model), legacy single-arm
-  // templates afterwards so old recipes stay runnable
+  // signal source: app templates only. The single-arm library is gone; every
+  // task names one app, and its arms share the app's drama and pid pools.
   const runSel = $('#run-template');
   const keepRun = runSel.value;
   runSel.innerHTML = '';
   if (appTemplates.length) {
     const g = el('optgroup');
-    g.label = '应用模板（CTV/VTA/CTA + 剧集池）';
-    for (const a of appTemplates) g.append(Object.assign(el('option', '', `${a.name} · ${(a.armList || []).join('/').toUpperCase()}`), { value: `app:${a.id}` }));
+    g.label = '应用模板（CTV/VTA/CTA + 剧集池 + PID 池）';
+    for (const a of appTemplates) {
+      const tags = (a.armList || []).map((x) => x.toUpperCase()).join('/');
+      const pool = `${(a.promotions || []).length} 剧 / ${(a.pids || []).length} PID`;
+      g.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'} · ${pool}`), { value: `app:${a.id}` }));
+    }
     runSel.append(g);
-  }
-  if (templates.length) {
-    const g = el('optgroup');
-    g.label = '单臂模板（旧版）';
-    for (const t of templates) g.append(Object.assign(el('option', '', t.name), { value: t.id }));
-    runSel.append(g);
+  } else {
+    runSel.append(Object.assign(el('option', '', '（还没有应用模板，先去「模板」页新建）'), { value: '' }));
   }
   if (keepRun && [...runSel.options].some((o) => o.value === keepRun)) runSel.value = keepRun;
   renderMixPanel();
@@ -1327,22 +1311,51 @@ function refreshRunOptions() {
   loadFill();
 }
 
-/** The selected source is an app id (`app:<id>`) or empty when only legacy
- * templates are installed. */
+/** The selected source: an app id (`app:<id>`), or null when no app exists. */
 function selectedApp() {
   const v = $('#run-template').value;
   return v.startsWith('app:') ? appTemplates.find((a) => a.id === v.slice(4)) : null;
 }
 
 const mixState = {
-  arms: {}, // arm → weight
-  promos: {}, // promo id → weight (absent = not sent)
+  arms: {}, // arm → percent
+  promos: {}, // promo id → percent (absent = not sent)
+  pids: {}, // pid row id → percent (absent = not sent)
   known: new Set(), // pool ids already rendered for this app
+  knownPids: new Set(),
   appId: null,
 };
 
-/** Rebuild the arm + drama mix controls for the selected app. A legacy
- * template hides the block entirely. */
+/** Even percentages over `n` rows summing to exactly 100. */
+function evenPcts(ids) {
+  const out = {};
+  if (!ids.length) return out;
+  const each = Math.round((100 / ids.length) * 100) / 100;
+  ids.forEach((id, i) => {
+    out[id] = i === ids.length - 1 ? Math.round((100 - each * (ids.length - 1)) * 100) / 100 : each;
+  });
+  return out;
+}
+/** A pool's own percentages (weight is already percent, the server keeps the
+ * pool at 100). A legacy 1-per-row pool is evened out instead of showing 1%. */
+function poolPcts(rows) {
+  const list = rows || [];
+  const sum = list.reduce((s, r) => s + Math.max(0, Number(r.weight) || 0), 0);
+  if (!list.length) return {};
+  if (Math.abs(sum - 100) < 0.05) return Object.fromEntries(list.map((r) => [r.id, Math.max(0, Number(r.weight) || 0)]));
+  return evenPcts(list.map((r) => r.id));
+}
+
+/** A total line under a mix section. */
+function setTotal(id, values) {
+  const host = $(id);
+  if (!host) return;
+  const sum = values.reduce((s, v) => s + v, 0);
+  host.textContent = values.length ? `合计 ${sum.toFixed(2)}%` : '';
+  host.classList.toggle('warn-hint', values.length > 0 && Math.abs(sum - 100) > 0.005);
+}
+
+/** Rebuild the arm + drama + pid mix controls for the selected app. */
 function renderMixPanel() {
   const app = selectedApp();
   const box = $('#run-mix');
@@ -1354,19 +1367,19 @@ function renderMixPanel() {
   box.classList.remove('hidden');
   if (mixState.appId !== app.id) {
     mixState.appId = app.id;
-    mixState.arms = {};
-    mixState.promos = {};
+    mixState.arms = evenPcts(app.armList || []);
+    mixState.promos = poolPcts(app.promotions);
+    mixState.pids = poolPcts(app.pids);
     mixState.known = new Set();
-    for (const arm of app.armList || []) mixState.arms[arm] = 1;
-    for (const p of app.promotions || []) mixState.promos[p.id] = Number(p.weight) || 1;
+    mixState.knownPids = new Set();
   }
   // arms
   const armsHost = $('#run-mix-arms');
   armsHost.innerHTML = '';
   // Same reconciliation for arms: an app re-saved with another arm enabled must
-  // join this task's mix at weight 1 (the number its input shows), not stay
-  // absent and silently fire 0 slots while the panel looks even.
-  for (const arm of app.armList || []) if (mixState.arms[arm] == null) mixState.arms[arm] = 1;
+  // join this task's mix (the number its input shows), not stay absent and
+  // silently fire 0 slots while the panel looks even.
+  for (const arm of app.armList || []) if (mixState.arms[arm] == null) mixState.arms[arm] = 0;
   for (const arm of Object.keys(mixState.arms)) if (!(app.armList || []).includes(arm)) delete mixState.arms[arm];
   for (const arm of app.armList || []) {
     const prof = (app.armProfiles || []).find((p) => p.arm === arm) || null;
@@ -1377,62 +1390,85 @@ function renderMixPanel() {
     const inp = el('input');
     inp.type = 'number';
     inp.min = '0';
-    inp.step = '1';
-    inp.value = String(mixState.arms[arm] == null ? 1 : mixState.arms[arm]);
-    inp.addEventListener('input', () => {
-      mixState.arms[arm] = Math.max(0, Number(inp.value) || 0);
+    inp.max = '100';
+    inp.step = '0.1';
+    inp.value = String(mixState.arms[arm] == null ? 0 : mixState.arms[arm]);
+    inp.addEventListener('change', () => {
+      mixState.arms[arm] = clampPct(inp.value);
+      inp.value = String(mixState.arms[arm]);
       updateMixNote(app);
     });
-    lab.append(inp);
+    inp.addEventListener('input', () => {
+      mixState.arms[arm] = clampPct(inp.value);
+      updateMixNote(app);
+    });
+    lab.append(inp, el('span', 'pct', '%'));
     armsHost.append(lab);
   }
-  // dramas
-  const pool = $('#run-mix-pool');
-  pool.innerHTML = '';
-  // Reconcile the selection with the app's current pool. The template page can
-  // save the same app id again with rows added or removed, and an id the server
-  // no longer knows would make it reject the whole task ("不在剧集池"). Only
-  // prune once the app has a pool: an empty pool while the editor is mid-save
-  // must not wipe the selection. Rows added since the last render join at their
-  // own pool weight; rows already rendered keep the operator's checkbox state,
-  // including a deliberate exclusion.
-  const poolIds = new Set((app.promotions || []).map((p) => p.id));
+  setTotal('#run-mix-arm-total', (app.armList || []).map((a) => mixState.arms[a] || 0));
+  renderMixRows(app, 'promos', '#run-mix-pool', app.promotions, (p) => p.name || p.id, (p) => `${p.id} · ${p.c || ''}`);
+  renderMixRows(app, 'pids', '#run-mix-pid', app.pids, (p) => p.name || p.pid || p.id, (p) => `${p.pid || p.id}${p.cPrefix ? ` · c 前缀 ${p.cPrefix}` : ''}`);
+  updateMixNote(app);
+}
+
+/** Drama / pid rows: a checkbox decides "sent at all", the percent input is the
+ * share. Both pools reconcile the same way: rows added since the last render
+ * join at their pool percentage, ids the app dropped are pruned, and an
+ * operator's deliberate exclusion survives a re-render. */
+function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
+  const host = $(hostSel);
+  if (!host) return;
+  host.innerHTML = '';
+  const list = rows || [];
+  const known = mixState[key === 'promos' ? 'known' : 'knownPids'];
+  const poolIds = new Set(list.map((p) => p.id));
   if (poolIds.size) {
-    for (const id of Object.keys(mixState.promos)) if (!poolIds.has(id) && mixState.known.has(id)) delete mixState.promos[id];
-    for (const p of app.promotions || []) {
-      if (mixState.known.has(p.id) || p.id in mixState.promos) continue;
-      mixState.promos[p.id] = Number(p.weight) || 1;
+    for (const id of Object.keys(mixState[key])) if (!poolIds.has(id) && known.has(id)) delete mixState[key][id];
+    const defaults = poolPcts(list);
+    for (const p of list) {
+      if (known.has(p.id) || p.id in mixState[key]) continue;
+      mixState[key][p.id] = defaults[p.id] || 0;
     }
   }
-  mixState.known = poolIds;
-  for (const p of app.promotions || []) {
+  known.clear();
+  for (const id of poolIds) known.add(id);
+  for (const p of list) {
     const row = el('div', 'promo-row');
     const chk = el('input');
     chk.type = 'checkbox';
-    chk.checked = mixState.promos[p.id] != null;
+    chk.checked = mixState[key][p.id] != null;
     const w = el('input');
     w.type = 'number';
     w.min = '0';
-    w.step = '0.5';
-    w.value = String(mixState.promos[p.id] == null ? (p.weight || 1) : mixState.promos[p.id]);
+    w.max = '100';
+    w.step = '0.1';
+    w.value = String(mixState[key][p.id] == null ? (Number(p.weight) || 0) : mixState[key][p.id]);
     w.disabled = !chk.checked;
     chk.addEventListener('change', () => {
-      if (chk.checked) mixState.promos[p.id] = Number(w.value) || 1;
-      else delete mixState.promos[p.id];
-      w.disabled = !chk.checked;
-      updateMixNote(app);
+      if (chk.checked) mixState[key][p.id] = clampPct(w.value) || clampPct(p.weight) || 0;
+      else delete mixState[key][p.id];
+      renderMixPanel();
     });
     w.addEventListener('input', () => {
-      if (chk.checked) mixState.promos[p.id] = Math.max(0, Number(w.value) || 0);
+      if (chk.checked) mixState[key][p.id] = clampPct(w.value);
       updateMixNote(app);
     });
-    chk.title = '本任务是否发送该剧集';
-    const name = el('span', 'pname', p.name || p.id);
-    name.title = `${p.id} · ${p.c || ''}`;
-    row.append(chk, name, w);
-    pool.append(row);
+    w.addEventListener('change', () => {
+      if (!chk.checked) return;
+      mixState[key][p.id] = clampPct(w.value);
+      w.value = String(mixState[key][p.id]);
+      updateMixNote(app);
+    });
+    chk.title = '本任务是否发送该项';
+    const name = el('span', 'pname', nameOf(p));
+    name.title = titleOf(p);
+    row.append(chk, name, w, el('span', 'pct', '%'));
+    host.append(row);
   }
-  updateMixNote(app);
+  setTotal(
+    key === 'promos' ? '#run-mix-promo-total' : '#run-mix-pid-total',
+    Object.values(mixState[key]).map((v) => clampPct(v)),
+  );
 }
 
 /** Ask the server for the exact quota (the same code a task uses), so the
@@ -1444,9 +1480,10 @@ function updateMixNote(app) {
   const note = $('#run-mix-hint');
   if (!note) return;
   const total = Math.max(1, Number($('#run-count').value) || 0);
-  const arms = (app.armList || []).filter((a) => mixState.arms[a] > 0);
+  const arms = (app.armList || []).filter((a) => (mixState.arms[a] || 0) > 0);
   const sum = arms.reduce((x, a) => x + (mixState.arms[a] || 0), 0);
   const promos = Object.entries(mixState.promos).filter(([, w]) => w > 0);
+  const pids = Object.entries(mixState.pids).filter(([, w]) => w > 0);
   if (!sum) {
     // invalidate any request still in flight, or its answer would overwrite
     // this message a moment later
@@ -1457,21 +1494,26 @@ function updateMixNote(app) {
     return;
   }
   const seq = ++mixSeq;
+  const share = (pairs) => {
+    const ps = pairs.reduce((x, [, w]) => x + w, 0);
+    return pairs.map(([id, w]) => `${id.replace(/^zshi_/, '')} ≈ ${Math.floor((w / ps) * total)}`);
+  };
   const fallback = () => {
-    const psum = promos.reduce((x, [, w]) => x + w, 0);
-    const plist = !(app.promotions || []).length
-      ? ['剧集池为空，任务无法创建']
-      : promos.length
-        ? promos.map(([id, w]) => `${id.replace(/^zshi_/, '')} ≈ ${Math.floor((w / psum) * total)}`)
-        : ['沿用剧集池默认权重'];
-    note.textContent = `共 ${total} 条：${arms.map((a) => `${a.toUpperCase()} ≈ ${Math.floor((mixState.arms[a] / sum) * total)}`).join(' · ')}；剧集 ${plist.join(' · ')}。`;
+    const dramaText = !(app.promotions || []).length
+      ? '剧集池为空，任务无法创建'
+      : promos.length ? `剧集 ${share(promos).join(' · ')}` : '沿用剧集池默认比例';
+    const pidText = !(app.pids || []).length
+      ? 'PID 池为空'
+      : pids.length ? `PID ${share(pids).join(' · ')}` : '沿用 PID 池默认比例';
+    note.textContent = `共 ${total} 条：${arms.map((a) => `${a.toUpperCase()} ≈ ${Math.floor(((mixState.arms[a] || 0) / sum) * total)}`).join(' · ')}；${dramaText}；${pidText}。`;
   };
   const body = {
     count: total,
     armWeights: Object.fromEntries(arms.map((a) => [a, mixState.arms[a]])),
     promotionMix: promos.length ? Object.fromEntries(promos) : undefined,
+    pidMix: pids.length ? Object.fromEntries(pids) : undefined,
   };
-  // typing in a weight fires an input event per keystroke; only the last value
+  // typing a percentage fires an input event per keystroke; only the last value
   // matters, and each request walks the whole pool. `seq` still guards against
   // a slow answer overwriting a newer note.
   if (mixTimer) clearTimeout(mixTimer);
@@ -1481,17 +1523,20 @@ function updateMixNote(app) {
         if (seq !== mixSeq) return;
         const parts = out.arms.filter((a) => a.planned > 0).map((a) => `${a.arm.toUpperCase()} ${a.planned}`);
         const plist = out.promotions.map((p) => `${p.id.replace(/^zshi_/, '')} ${p.planned}`);
-        // "no drama picked" is legal only when the pool has rows (its own weights
-        // apply); an empty pool means the task will be refused, so say that
-        // instead of claiming the pool's weights will be used
+        const pidlist = (out.pids || []).map((p) => `${p.name || p.pid} ${p.planned}`);
+        // "no drama picked" is legal only when the pool has rows (its own
+        // percentages apply); an empty pool means the task will be refused
         const dramaText = out.promotions.length
           ? promos.length
             ? `剧集 ${plist.join(' · ')}`
-            : `未勾选剧集，沿用池内 ${out.promotions.length} 部剧的默认权重`
+            : `未勾选剧集，沿用池内 ${out.promotions.length} 部剧的默认比例`
           : '剧集池为空，任务会被拒绝：先在模板页添加剧集';
-        note.textContent = out.promotions.length
-          ? `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}。按权重精确分配（误差 < 1 条），同一槽位重试不换臂/剧集。`
-          : `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}。`;
+        const pidText = (out.pids || []).length
+          ? pids.length
+            ? `PID ${pidlist.join(' · ')}`
+            : `未勾选 PID，沿用池内 ${out.pids.length} 个渠道的默认比例`
+          : 'PID 池为空：带 pid 的臂会被拒绝，先在模板页添加渠道 PID';
+        note.textContent = `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}；${pidText}。按比例精确分配（误差 < 1 条），同一槽位重试不换臂/剧集/PID。`;
       })
       .catch(() => {
         if (seq === mixSeq) fallback();
@@ -1502,29 +1547,43 @@ function updateMixNote(app) {
 $('#mix-even').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
-  for (const id of Object.keys(mixState.promos)) mixState.promos[id] = 1;
+  const even = evenPcts((app.promotions || []).map((p) => p.id));
+  for (const id of Object.keys(even)) mixState.promos[id] = even[id];
   renderMixPanel();
 });
 $('#mix-all').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
-  for (const p of app.promotions || []) if (!(p.id in mixState.promos)) mixState.promos[p.id] = Number(p.weight) || 1;
+  const all = poolPcts(app.promotions);
+  for (const p of app.promotions || []) if (!(p.id in mixState.promos)) mixState.promos[p.id] = all[p.id] || 0;
   renderMixPanel();
 });
-/** Arm shares: one each, so the signal mix is even in the fewest clicks. */
+/** Arm shares: an even split in the fewest clicks. */
 $('#mix-arm-even').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
-  for (const arm of app.armList || []) mixState.arms[arm] = 1;
+  mixState.arms = evenPcts(app.armList || []);
   renderMixPanel();
 });
-/** Drama shares: every pool row at its own default weight (the pool editor's
- * number), so a task reproduces the app's default mix without editing each. */
+/** Drama shares: every pool row at its own default percentage (the pool
+ * editor's number), so a task reproduces the app's default mix. */
 $('#mix-pool-weight').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
-  mixState.promos = {};
-  for (const p of app.promotions || []) mixState.promos[p.id] = Number(p.weight) || 1;
+  mixState.promos = poolPcts(app.promotions);
+  renderMixPanel();
+});
+$('#mix-pid-even').addEventListener('click', () => {
+  const app = selectedApp();
+  if (!app) return;
+  mixState.pids = evenPcts((app.pids || []).map((p) => p.id));
+  renderMixPanel();
+});
+$('#mix-pid-all').addEventListener('click', () => {
+  const app = selectedApp();
+  if (!app) return;
+  const all = poolPcts(app.pids);
+  for (const p of app.pids || []) if (!(p.id in mixState.pids)) mixState.pids[p.id] = all[p.id] || 0;
   renderMixPanel();
 });
 
@@ -2192,13 +2251,15 @@ $('#run-start').addEventListener('click', async () => {
   }
   try {
     const app = selectedApp();
-    const promoWeights = app ? Object.fromEntries(Object.entries(mixState.promos).filter(([, w]) => w > 0)) : null;
+    if (!app) return toast('先选一个应用模板（没有就去「模板」页新建）', true);
+    const promoWeights = Object.fromEntries(Object.entries(mixState.promos).filter(([, w]) => w > 0));
+    const pidWeights = Object.fromEntries(Object.entries(mixState.pids).filter(([, w]) => w > 0));
     const body = {
       name: $('#run-name').value,
-      appTemplateId: app ? app.id : undefined,
-      templateId: app ? undefined : $('#run-template').value,
-      armWeights: app ? Object.fromEntries((app.armList || []).map((a) => [a, mixState.arms[a] || 0])) : undefined,
-      promotionMix: app && promoWeights && Object.keys(promoWeights).length ? promoWeights : undefined,
+      appTemplateId: app.id,
+      armWeights: Object.fromEntries((app.armList || []).map((a) => [a, mixState.arms[a] || 0])),
+      promotionMix: Object.keys(promoWeights).length ? promoWeights : undefined,
+      pidMix: Object.keys(pidWeights).length ? pidWeights : undefined,
       geoList: readGeos().map((g) => g.cc),
       geoWeights: readGeos().map((g) => g.weight),
       count: Number($('#run-count').value),
@@ -2464,6 +2525,7 @@ async function refreshDetail(reset, more = false) {
   fillGeoTable('#dt-geo', sum.byGeo);
   fillArmTable(run, sum.byArm || {});
   fillPromoTable(run, sum.byPromotion || {});
+  fillPidTable(run, sum.byPid || {});
 
   tbody.innerHTML = more ? tbody.innerHTML : '';
   for (const r of data.ledger.rows) {
@@ -2473,6 +2535,7 @@ async function refreshDetail(reset, more = false) {
       el('td', r.status === 'sent' ? 's-ok' : r.status === 'failed' ? 's-fail' : 's-err', STATUS_TEXT[r.status] || r.status),
       el('td', '', r.arm ? String(r.arm).toUpperCase() : '—'),
       el('td', '', r.promotion ? String(r.promotion).replace(/^zshi_/, '') : '—'),
+      el('td', 'mono', r.pid ? String(r.pid).replace(/^Social_/, '') : '—'),
       el('td', '', r.geo || '—'),
       el('td', '', r.localHour != null ? `${String(r.localHour).padStart(2, '0')}:00` : '—'),
       el('td', '', r.platform || '—'),
@@ -2488,7 +2551,7 @@ async function refreshDetail(reset, more = false) {
       box.textContent = [
         `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? `（${r.note || '未落盘'}）` : ''}`,
         `身份 ${r.identity}  地区 ${r.geo}  IP ${r.ip} (${r.ipSource})`,
-        r.arm || r.promotion ? `信号 ${r.arm ? String(r.arm).toUpperCase() : '—'}  剧集 ${r.promotion || '—'}${r.promotionName ? `（${r.promotionName}）` : ''}` : '',
+        r.arm || r.promotion ? `信号 ${r.arm ? String(r.arm).toUpperCase() : '—'}  剧集 ${r.promotion || '—'}${r.promotionName ? `（${r.promotionName}）` : ''}${r.pid ? `  PID ${r.pid}` : ''}` : '',
         `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms${r.localHour != null ? `  当地 ${String(r.localHour).padStart(2, '0')}:00（${r.tz || '?'}）` : ''}`,
         r.platform || r.cacheState ? `平台 ${r.platform || '—'}  缓存 ${r.cacheState || '—'}` : '',
         r.upstreamHeaders ? `上游头 ${Object.entries(r.upstreamHeaders).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : '',
@@ -2585,6 +2648,43 @@ function fillPromoTable(run, by) {
     if (seen.has(id)) continue;
     const tr = el('tr');
     tr.append(el('td', '', id), el('td', '', '—'), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
+    body.append(tr);
+  }
+}
+
+/** Per-pid table: planned (from the task's snapshot) next to what the ledger
+ * counted, so a pid mix can be checked at a glance. */
+function fillPidTable(run, by) {
+  const body = $('#dt-pid tbody');
+  if (!body) return;
+  body.innerHTML = '';
+  const planned = Array.isArray(run.pids) ? run.pids : [];
+  const seen = new Set();
+  for (const p of planned) {
+    const key = p.pid || p.id;
+    seen.add(key);
+    const got = by[key] || { ok: 0, fail: 0, err: 0, total: 0 };
+    const tr = el('tr');
+    tr.append(
+      el('td', '', p.name || p.pid || p.id),
+      el('td', 'mono', key),
+      el('td', '', String(p.planned)),
+      el('td', '', String(p.actual)),
+      el('td', 's-ok', String(got.ok)),
+      el('td', 's-fail', String(got.fail)),
+      el('td', 's-err', String(got.err)),
+    );
+    body.append(tr);
+  }
+  for (const [key, got] of Object.entries(by)) {
+    if (!key || key === 'null' || seen.has(key)) continue;
+    const tr = el('tr');
+    tr.append(el('td', '', key), el('td', 'mono', key), el('td', '', '—'), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
+    body.append(tr);
+  }
+  if (!body.children.length) {
+    const tr = el('tr');
+    tr.append(el('td', 'hint', '该任务没有 PID 池（不带 pid 的臂）'));
     body.append(tr);
   }
 }

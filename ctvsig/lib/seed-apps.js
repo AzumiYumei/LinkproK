@@ -1,6 +1,7 @@
 'use strict';
 /**
- * FlickReels application template — one app, three signal arms, seven dramas.
+ * FlickReels application template — one app, three signal arms, seven dramas,
+ * three channel pids.
  *
  * Values come from the SignalHub records the single-template library carries:
  *   - CTV/Facebook: `pid=Social_facebook_linkpro_10448`, 9hSQ impression host,
@@ -15,10 +16,19 @@
  *
  * The `promotions` list is the *app-wide* drama pool: every arm draws from the
  * same rows, so a task's drama mix applies to whichever signal arm a slot got.
- * Each row's `channels` block can override a channel's `c`/deep link (a TikTok
- * arm on the same app would need `linkpro-tk`, for example).
+ * Each row's `channels` block can override a channel's `c`/deep link.
+ *
+ * The `pids` list is the app's channel pool, independent of the drama pool.
+ * Every arm's `pid` slot is `{{promo_pid}}`, so one app can send the same
+ * request shape under Facebook, TikTok or YouTube pids and a task decides the
+ * pid split separately from the drama split. Only Facebook is enabled by
+ * default: the TikTok/YouTube handles are known (the single-template library
+ * carried all three) but their `c` prefixes are not measured, so they start at
+ * 0% and the operator opts in per task.
  */
 function flickreelsPromotions() {
+  // percent rows summing to exactly 100; the editor keeps the pool at 100
+  const weights = [14.29, 14.29, 14.29, 14.29, 14.29, 14.29, 14.26];
   return [
     ['zshi_2267338', 'Little Cowgirl and the Rejects · 2267338', 2267338],
     ['zshi_2504448', 'Dumped at the Altar, Crowned by My Billionaire Sister · 2504448', 2504448],
@@ -27,16 +37,28 @@ function flickreelsPromotions() {
     ['zshi_2504465', 'Third Wedding, Last Goodbye · 2504465', 2504465],
     ['zshi_2504472', 'Bully My Brother? Face His Three Powerful Protectors · 2504472', 2504472],
     ['zshi_2504477', 'My Son Helped My Husband Cheat—with His Teacher · 2504477', 2504477],
-  ].map(([id, name, n]) => ({
+  ].map(([id, name, n], i) => ({
     id,
     number: String(n),
     name,
     c: `linkpro-fb{zshi_${n}}`,
     deep_link_value: `home_${n}_0_0_`,
     url: `https://www.flickreels.net/app-landing_page/${n}`,
-    weight: 1,
+    weight: weights[i],
     channels: {},
   }));
+}
+
+/** The channel pids the app can send under. `Social_<channel>_linkpro_10448`
+ * is the handle shape the SignalHub library used; `cPrefix` is the campaign
+ * code prefix a slot on that channel must announce. Facebook stays the only
+ * channel at 100%; the others are present but zero until a task opts in. */
+function flickreelsPids() {
+  return [
+    { id: 'facebook', pid: 'Social_facebook_linkpro_10448', name: 'Facebook · linkpro_10448', weight: 100, cPrefix: '' },
+    { id: 'tiktok', pid: 'Social_tiktok_linkpro_10448', name: 'TikTok · linkpro_10448', weight: 0, cPrefix: 'linkpro-tk' },
+    { id: 'youtube', pid: 'Social_youtube_linkpro_10448', name: 'YouTube · linkpro_10448', weight: 0, cPrefix: 'linkpro-yt' },
+  ];
 }
 
 /** CTV arm: the verified `flickreels-facebook` recipe, verbatim.
@@ -65,7 +87,7 @@ function ctvArm() {
     url: 'https://impressions.onelink.me/9hSQ',
     query: [
       ['af_xp', 'social'],
-      ['pid', 'Social_facebook_linkpro_10448'],
+      ['pid', '{{promo_pid}}'],
       ['c', '{{promo_c}}'],
       ['deep_link_value', '{{promo_deep_link}}'],
       ['af_dp', 'playletszyhw://'],
@@ -110,7 +132,7 @@ function vtaArm() {
     url: 'https://impressions.onelink.me/9hSQ',
     query: [
       ['af_xp', 'social'],
-      ['pid', 'Social_facebook_linkpro_10448'],
+      ['pid', '{{promo_pid}}'],
       ['c', '{{promo_c}}'],
       ['deep_link_value', '{{promo_deep_link}}'],
       ['af_dp', 'playletszyhw://'],
@@ -154,7 +176,7 @@ function ctaArm() {
     url: 'https://flickreelsapp.onelink.me/9hSQ',
     query: [
       ['af_xp', 'social'],
-      ['pid', 'Social_facebook_linkpro_10448'],
+      ['pid', '{{promo_pid}}'],
       ['c', '{{promo_c}}'],
       ['deep_link_value', '{{promo_deep_link}}'],
       ['af_dp', 'playletszyhw://'],
@@ -189,17 +211,44 @@ function ctaArm() {
 
 /** The starter app template. `seedVersion` marks the seed shape so a boot-time
  * migration can upgrade an untouched copy of an older seed without touching an
- * operator's edits (see `isUntouchedV1`). */
+ * operator's edits (see `isUntouchedV2`). */
 function flickreels() {
   return {
     id: 'flickreels',
     name: 'FlickReels',
-    seedVersion: 2,
+    seedVersion: 3,
     app: { name: 'FlickReels', package: 'com.zyhwplatform.shortplay', platform: 'android' },
     arms: { ctv: ctvArm(), vta: vtaArm(), cta: ctaArm() },
+    pids: flickreelsPids(),
     promotions: flickreelsPromotions(),
-    notes: '来自 SignalHub 现有记录：Facebook 渠道 CTV 已验证配方（Tizen 上下文）+ 手机 VTA/CTA 臂；三条臂共用一个剧集池，比例在任务里分配。',
+    notes: '来自 SignalHub 现有记录：Facebook 渠道 CTV 已验证配方（Tizen 上下文）+ 手机 VTA/CTA 臂；三条臂共用一个剧集池和一个渠道 PID 池，信号 / 剧集 / PID 三种比例都在任务里分配。',
   };
+}
+
+/** True for a stored app that is still the *v2* seed, never edited.
+ *
+ * v2 had no pid pool (each arm carried the literal Facebook pid), a drama pool
+ * weighted `1` per row (a weight, not a percentage), and a `seedVersion` of 2.
+ * The panel flips `verified` to false on any hand edit, so a still-`true` CTV
+ * arm plus the v2 fingerprint means nobody has touched it: replacing it with the
+ * v3 seed (pid pool, percent pool) is safe. Anything else keeps what the
+ * operator has and is migrated field by field instead. */
+function isUntouchedV2(app) {
+  if (!app || app.id !== 'flickreels' || Number(app.seedVersion) !== 2) return false;
+  if (Array.isArray(app.pids) && app.pids.length) return false;
+  const ctv = app.arms && app.arms.ctv;
+  if (!ctv || ctv.verified !== true) return false;
+  const want = flickreelsPromotions();
+  const have = Array.isArray(app.promotions) ? app.promotions : [];
+  if (have.length !== want.length) return false;
+  const wantById = new Map(want.map((p) => [p.id, p]));
+  for (const p of have) {
+    const w = wantById.get(p.id);
+    if (!w || p.c !== w.c || p.deep_link_value !== w.deep_link_value) return false;
+    // v2 wrote weight 1 on every row; a hand edit changed the shape
+    if (Number(p.weight) !== 1) return false;
+  }
+  return true;
 }
 
 /** True for a stored app that is still the *v1* seed, never edited.
@@ -223,15 +272,25 @@ function isUntouchedV1(app) {
     && !vh.has('accept-encoding') && !ah.has('accept-encoding'))) return false;
   // the pool must still be the v1 seed pool, unchanged: the upgrade rebuilds the
   // whole app, so a hand-edited drama list must keep the operator's version
+  // (weights are not compared: both v1 and v2 wrote a flat 1 per row)
   const want = flickreelsPromotions();
   const have = Array.isArray(app.promotions) ? app.promotions : [];
   if (have.length !== want.length) return false;
   const wantById = new Map(want.map((p) => [p.id, p]));
   for (const p of have) {
     const w = wantById.get(p.id);
-    if (!w || p.c !== w.c || p.deep_link_value !== w.deep_link_value || Number(p.weight) !== Number(w.weight)) return false;
+    if (!w || p.c !== w.c || p.deep_link_value !== w.deep_link_value) return false;
   }
   return true;
 }
 
-module.exports = { flickreels, flickreelsPromotions, ctvArm, vtaArm, ctaArm, isUntouchedV1 };
+module.exports = {
+  flickreels,
+  flickreelsPromotions,
+  flickreelsPids,
+  ctvArm,
+  vtaArm,
+  ctaArm,
+  isUntouchedV1,
+  isUntouchedV2,
+};

@@ -31,21 +31,32 @@
         <label>信号来源<select id="run-template"></select></label>
         <div id="run-mix" class="mix-box hidden">
           <div class="row between">
-            <h4>信号比例</h4>
+            <h4>信号比例（%）</h4>
             <span class="row" style="margin:0">
+              <span class="hint mix-total" id="run-mix-arm-total"></span>
               <button type="button" class="mini" id="mix-arm-even">均分</button>
             </span>
           </div>
           <div class="row mix-arms" id="run-mix-arms"></div>
           <div class="row between">
-            <h4>剧集比例</h4>
+            <h4>剧集比例（%）</h4>
             <span class="row" style="margin:0">
+              <span class="hint mix-total" id="run-mix-promo-total"></span>
               <button type="button" class="mini" id="mix-even">均分</button>
               <button type="button" class="mini" id="mix-all">全选</button>
-              <button type="button" class="mini" id="mix-pool-weight">按池权重</button>
+              <button type="button" class="mini" id="mix-pool-weight">按池比例</button>
             </span>
           </div>
           <div id="run-mix-pool" class="mix-pool"></div>
+          <div class="row between">
+            <h4>PID 比例（%）</h4>
+            <span class="row" style="margin:0">
+              <span class="hint mix-total" id="run-mix-pid-total"></span>
+              <button type="button" class="mini" id="mix-pid-even">均分</button>
+              <button type="button" class="mini" id="mix-pid-all">全选</button>
+            </span>
+          </div>
+          <div id="run-mix-pid" class="mix-pool"></div>
           <p class="hint" id="run-mix-hint"></p>
         </div>
         <div id="run-fill" class="fill-box"></div>
@@ -98,7 +109,7 @@
     <div class="card">
       <h2>全部任务</h2>
       <table class="tbl" id="runs-tbl">
-        <thead><tr><th>开始</th><th>任务</th><th>模板</th><th>地区</th><th>进度</th><th>成功/失败</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>开始</th><th>任务</th><th>应用</th><th>地区</th><th>进度</th><th>成功/失败</th><th>状态</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
       <p class="hint">点「详情」到统计页查看该任务的统计与明细，明细附着在任务下。</p>
@@ -185,7 +196,7 @@
           <button id="app-del" class="mini danger">删除应用</button>
         </div>
       </div>
-      <p class="hint">一个应用 = 一个模板：内置 CTV / VTA / CTA 三种信号臂，共用同一批剧集参数；任务里分配信号比例与剧集比例。</p>
+      <p class="hint">一个应用 = 一个模板：内置 CTV / VTA / CTA 三种信号臂，共用同一批剧集参数和同一个渠道 PID 池。任务里分别分配信号比例、剧集比例与 PID 比例（都是 0–100%）。</p>
       <div class="row">
         <label>应用名<input id="a-name" placeholder="如 FlickReels"></label>
         <label>包名<input id="a-package" placeholder="com.example.app" spellcheck="false"></label>
@@ -193,10 +204,22 @@
       </div>
       <div class="grid3 arm-cards" id="app-arms"></div>
       <div class="row between" style="margin-top:10px">
-        <h3 style="margin:0">剧集池（CTV/VTA/CTA 共用）</h3>
-        <button id="app-pool-add" class="mini">+ 剧集</button>
+        <h3 style="margin:0">剧集池（CTV/VTA/CTA 共用）<span class="hint mix-total" id="app-pool-total"></span></h3>
+        <span class="row" style="margin:0">
+          <button id="app-pool-even" class="mini">均分</button>
+          <button id="app-pool-add" class="mini">+ 剧集</button>
+        </span>
       </div>
       <div id="app-pool" class="pool-editor"></div>
+      <div class="row between" style="margin-top:10px">
+        <h3 style="margin:0">渠道 PID 池（与剧集池独立）<span class="hint mix-total" id="app-pid-total"></span></h3>
+        <span class="row" style="margin:0">
+          <button id="app-pid-even" class="mini">均分</button>
+          <button id="app-pid-add" class="mini">+ PID</button>
+        </span>
+      </div>
+      <p class="hint" style="margin:0 0 4px">同一个应用可以挂多个渠道的 PID（Facebook / TikTok / YouTube…）。每条臂的 <code>pid</code> 一律绑定为 <code>{{promo_pid}}</code>，具体发哪个渠道由任务里的 PID 比例决定。</p>
+      <div id="app-pids" class="pool-editor"></div>
       <div class="row" style="margin-top:10px">
         <button id="app-save" class="primary">保存应用模板</button>
         <button id="app-preview" class="mini">预览三臂请求</button>
@@ -213,13 +236,13 @@
     <div class="grid2 wide-left">
       <div class="card">
         <div class="row between">
-          <h2>单臂模板（旧版）</h2>
-          <select id="tpl-list"></select>
+          <h2>信号臂请求编辑</h2>
+          <span class="hint" style="margin:0" id="arm-edit-target">在上方某个臂卡片点「编辑请求」</span>
         </div>
         <div id="tpl-form">
           <div class="row">
-            <label>名称<input id="t-name" placeholder="如 flickreels-vta-mobile"></label>
-            <label>臂<select id="t-arm"><option value="vta">VTA 曝光</option><option value="cta">CTA 点击</option><option value="cta_gaid">CTA+GAID</option><option value="ctv">CTV 跨平台</option></select></label>
+            <label>所属臂<input id="t-name" readonly placeholder="从上方选择"></label>
+            <label>臂<select id="t-arm" disabled><option value="vta">VTA 曝光</option><option value="cta">CTA 点击</option><option value="ctv">CTV 跨平台</option></select></label>
             <label>外壳权重<input id="t-os" placeholder="如 roku:9,tizen:1（空=各国等概率）" spellcheck="false"></label>
           </div>
           <label>接口地址<input id="t-url" placeholder="https://impressions.example.com/xxxx"></label>
@@ -252,9 +275,8 @@
           </div>
           <label>备注<textarea id="t-notes" rows="2"></textarea></label>
           <div class="row">
-            <button id="tpl-save" class="primary">保存模板</button>
-            <button id="tpl-new">新建</button>
-            <button id="tpl-del" class="danger">删除</button>
+            <button id="tpl-save" class="primary">写回草稿</button>
+            <button id="tpl-preview-btn">预览请求</button>
             <button id="tpl-probe">实发一次</button>
           </div>
           <p id="tpl-msg" class="msg"></p>
@@ -267,7 +289,6 @@
         <div id="field-list" class="fields"></div>
         <h3>预览</h3>
         <pre id="tpl-preview" class="preview">（点「预览」或实发查看）</pre>
-        <div class="row"><button id="tpl-preview-btn">预览请求</button></div>
         <h3>实测返回</h3>
         <pre id="tpl-probe-out" class="preview"></pre>
       </div>
@@ -282,7 +303,7 @@
         <button id="st-refresh" class="mini">刷新</button>
       </div>
       <table class="tbl" id="st-task-tbl">
-        <thead><tr><th>开始</th><th>任务</th><th>模板</th><th>进度</th><th>成功</th><th>判失败</th><th>异常</th><th>成功率</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>开始</th><th>任务</th><th>应用</th><th>进度</th><th>成功</th><th>判失败</th><th>异常</th><th>成功率</th><th>状态</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
       <p class="hint" id="st-empty">还没有任务。到「发射」页发起任务后，这里按任务列出统计。</p>
@@ -332,6 +353,8 @@
         </div>
         <h3>按剧集</h3>
         <table class="tbl" id="dt-promo"><thead><tr><th>剧集</th><th>预计</th><th>已发</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
+        <h3>按 PID</h3>
+        <table class="tbl" id="dt-pid"><thead><tr><th>渠道</th><th>PID</th><th>预计</th><th>已发</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
       </div>
       <div class="card">
         <div class="row between">
@@ -339,7 +362,7 @@
           <span class="hint" id="dt-scope"></span>
         </div>
         <table class="tbl" id="dt-log-tbl">
-          <thead><tr><th>时间</th><th>状态</th><th>信号</th><th>剧集</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
+          <thead><tr><th>时间</th><th>状态</th><th>信号</th><th>剧集</th><th>PID</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
           <tbody></tbody>
         </table>
         <div class="row"><button id="dt-more">更多</button></div>

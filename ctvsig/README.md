@@ -9,11 +9,11 @@ npm install          # 首次：链接同级 geoidentity SDK
 start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 ```
 
-只监听回环地址。首次启动自带一个 **FlickReels 应用模板**（CTV / VTA / CTA 三臂 + 7 部剧的共享剧集池）与六条旧版单臂模板（VTA、CTA、CTA-GAID 与三条 CTV 渠道臂）。
+只监听回环地址。首次启动自带一个 **FlickReels 应用模板**（CTV / VTA / CTA 三臂 + 7 部剧的共享剧集池 + 3 个渠道 PID 池）。**单臂模板已移除**：任务来源只有应用模板，任务页不再出现旧版下拉。
 
 ## 应用模板（一个应用 = 一个模板）
 
-现在的发射单位是**应用**：一个应用同时带 CTV、VTA、CTA 三条信号臂，加一个应用公用的**剧集池**（`promotions`）。任务里再分配「信号比例」与「剧集比例」，每条信号落到哪个臂、带哪部剧，都由任务配额决定。
+现在的发射单位是**应用**：一个应用同时带 CTV、VTA、CTA 三条信号臂，加一个应用公用的**剧集池**（`promotions`）和一个独立的**渠道 PID 池**（`pids`）。任务里再分配「信号比例」「剧集比例」「PID 比例」（都是 0–100%），每条信号落到哪个臂、带哪部剧、用哪个渠道 PID，都由任务配额决定。
 
 | 臂 | 设备形态 | 请求特征 | GAID |
 |---|---|---|---|
@@ -21,24 +21,25 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 | `vta` | 手机 | 常规手机 UA、`af_model`/`af_os_version`、无跨平台 | ✗ |
 | `cta` | 手机 | 点击链路 `redirect=false`、`advertising_id={{gaid}}`、机型/系统 | ✓ |
 
-每条臂有自己的接口、查询串、请求头与判据（`expect` 按实际发出的参数自动推导，也可手填整表替换）；三臂共用剧集池里的 `c` / `deep_link_value` / 落地页，某条臂若需要别的渠道码，在剧集行的 `channels.<臂>` 里覆盖即可。
+每条臂有自己的接口、查询串、请求头与判据（`expect` 按实际发出的参数自动推导，也可手填整表替换）；三臂共用剧集池里的 `c` / `deep_link_value` / 落地页，某条臂若需要别的渠道码，在剧集行的 `channels.<臂>` 里覆盖即可。每条臂的 `pid` 槽一律写成 `{{promo_pid}}`，值由任务的 PID 比例从应用的渠道池里抽——同一个应用可以同时打 Facebook / TikTok / YouTube 的 PID（种子默认只开 Facebook 100%，另两个 0%，按需在任务里调）。
 
-**内置 FlickReels 的 CTV 臂就是 SignalHub 已验证的那条 Facebook 配方（`flickreels-facebook`，2026-11-17 实测、11-29 复核），逐参数照搬**：`af_xp=social`、`pid=Social_facebook_linkpro_10448`、`af_dp=playletszyhw://`、`af_viewthrough_lookback=24h`、`af_xplatform=true`、`af_xplatform_vt_lookback=72h`，头是 `User-Agent` / `Accept: text/html` / `Accept-Language` / `X-Forwarded-For`。实测时替换的只有四项：`af_sub1`（每条新批次标记）、`af_ip` 与头 `X-Forwarded-For`（同一个申报 IP）、`af_ua` 与头 `User-Agent`（同一条设备 UA），外加语言；其余原样保留。
+**内置 FlickReels 的 CTV 臂就是 SignalHub 已验证的那条 Facebook 配方（`flickreels-facebook`，2026-11-17 实测、11-29 复核），逐参数照搬**：`af_xp=social`、`pid={{promo_pid}}`（默认抽到 `Social_facebook_linkpro_10448`）、`af_dp=playletszyhw://`、`af_viewthrough_lookback=24h`、`af_xplatform=true`、`af_xplatform_vt_lookback=72h`，头是 `User-Agent` / `Accept: text/html` / `Accept-Language` / `X-Forwarded-For`。实测时替换的只有四项：`af_sub1`（每条新批次标记）、`af_ip` 与头 `X-Forwarded-For`（同一个申报 IP）、`af_ua` 与头 `User-Agent`（同一条设备 UA），外加语言；其余原样保留。
 - **为什么只抽 Tizen**：原配方是**构造的 Tizen 电视上下文**（`af_source_platform=tizen`、`af_source_device_category=tv`），实测证据只覆盖这一种上下文。若仍按五种电视外壳随机抽，Roku / Fire TV 会发出 `af_source_platform=roku|android`、`category=set_top_box`，就不是那条被验证过的请求了。所以种子把该臂的 `os` 权重锁成 `{tizen: 1}`（26 国都有 Tizen 外壳，不会抽空）；在面板里改宽 `os` 会同时把这条臂标回「未实测」。
 - **没有 `clickid`**：已验证的曝光配方里没有点击 ID（那是点击臂的参数），种子里也不加。
-- 早期版本（种子 v1）曾按五外壳随机且带 `clickid`。启动时若发现线上那份仍是**没被改过**的 v1（`verified` 仍为 true、仍是旧指纹），会原地升级成当前配方；任何手改过的应用一律不动。VTA / CTA 两臂仍由手机形态推导，面板标「未实测」，上线前用模板页的「试发 VTA / CTA」单臂探针确认。
+- 早期版本（种子 v1）曾按五外壳随机且带 `clickid`；v2 没有 PID 池、每条臂写死 Facebook pid、剧集池用权重 1。启动时若发现线上那份仍是**没被改过**的旧种子（`verified` 仍为 true、仍是旧指纹），会原地升级成当前 v3 配方；任何手改过的应用一律不动，只就地补两件事：从臂上的 pid 字面量推导去重后的 PID 池并把该槽改写成 `{{promo_pid}}`，以及把不是 100% 的池按比例归一到百分比。VTA / CTA 两臂仍由手机形态推导，面板标「未实测」，上线前用模板页的「试发 VTA / CTA」逐臂探针确认。
 
-**任务里的两套比例**：
+**任务里的三套比例**（面板一律是 0–100 的百分比输入，`step 0.1`，越界即 clamp）：
 
-- **信号比例**：每个臂一个权重（`armWeights`，如 `ctv:3, vta:1, cta:1`）。任务按最大余数法算出每臂的整数配额，再用与槽位数互质的步长把配额铺到槽位索引上——长任务每臂误差 < 1 条，同一槽位重试/续跑不换臂。
-- **剧集比例**：勾选要发的剧，再给权重（`promotionMix`）。没勾的剧**整条任务都不发**（不是权重 0 抽不到）；权重按同样方式精确分到槽位，于是同一臂也会轮流带不同的剧。面板的「精确配额」提示由服务端 `POST /api/app-templates/:id/mix` 实算，和任务真正会发的数字一致。
-- **剧集池不能为空**：只要选中的臂里有一条绑定了 `{{promo_c}}` / `{{promo_deep_link}}`（三臂的常规形态都是），剧集池为空时任务会被**直接拒绝**并点名牌，而不是发一串 `c=` 的空信号；不绑定剧集的臂（只发 `cc`/`ip` 之类）不受限。面板的配额提示也会同步说「剧集池为空：添加剧集前任务无法创建」。
+- **信号比例**：每个臂一个百分比（`armWeights`，如 `ctv:50, vta:30, cta:20`）。任务按最大余数法算出每臂的整数配额，再用与槽位数互质的步长把配额铺到槽位索引上——长任务每臂误差 < 1 条，同一槽位重试/续跑不换臂。全 0 或未填时按启用臂均分。
+- **剧集比例**：勾选要发的剧，再给百分比（`promotionMix`）。没勾的剧**整条任务都不发**（不是 0% 抽不到）；比例按同样方式精确分到槽位，于是同一臂也会轮流带不同的剧。只勾两项时它们的比例会归一到 100%（30/30 视为各 50%），面板的「精确配额」提示由服务端 `POST /api/app-templates/:id/mix` 实算，和任务真正会发的数字一致。
+- **PID 比例**：与剧集池**完全独立**的另一套百分比（`pidMix`），从应用的渠道 PID 池里抽。同一个槽位独立抽一次臂、一次剧、一次 PID，所以 pid 和剧不相关；带 `cPrefix` 的 PID 行（如 TikTok 的 `linkpro-tk`）会把该槽剧集的 `c` 改写成 `linkpro-tk{剧集id}`，TikTok 的 pid 绝不会带 Facebook 的 campaign code。没勾的 PID 不发；全不填时沿用池内 >0% 的渠道。
+- **池不能为空**：只要选中的臂里有一条绑定了 `{{promo_c}}` / `{{promo_deep_link}}`，剧集池为空时任务会被**直接拒绝**并点名牌；同理，绑定 `{{promo_pid}}` 的臂在 PID 池为空时也会被拒绝，而不是发一串 `pid=` 的空信号。面板的配额提示会同步说明。
 
-任务创建时把**实际用的三条臂模板与剧集配额**冻结进 `def`（`appSnapshot` + `armWeights` + `promotionMix`），所以之后改应用、删应用都不影响已建任务，`重来` 仍按原臂、原剧集配额重开。任务详情多两张表：按信号臂（预计/成功/失败/异常）与按剧集（预计/已发/成功/失败/异常），明细逐行带 `arm`、`promotion`。剧集表的「已发」按**槽位结算**计数：一个槽位重试多次只算一条，所以它表示「有多少个槽落下时带着这部剧」，不会因为重试超过预计值。
+应用模板里的两个池也都是百分比：编辑器显示「合计 100%」，保存时不是 100 的池会按比例归一到 100（7 部剧的 `1,1,1…` 旧数据变成 `14.29%…`），所以显示的百分比就是实际占比。
 
-**单臂模板**仍在模板页下半部分维护，任务来源下拉里列为「单臂模板（旧版）」，行为与以前完全一致；旧任务、旧曲线、旧明细都照常。
+任务创建时把**实际用的臂模板、剧集配额与 PID 配额**冻结进 `def`（`appSnapshot` + `armWeights` + `promotionMix` + `pidMix`），所以之后改应用、删应用都不影响已建任务，`重来` 仍按原臂、原剧集、原 PID 配额重开。任务详情多三张表：按信号臂、按剧集、按 PID（预计/已发/成功/失败/异常），明细逐行带 `arm`、`promotion`、`pid`。「已发」按**槽位结算**计数：一个槽位重试多次只算一条。
 
-启动时的 `data/app-templates.json` 只在**文件不存在**时写入内置应用；删掉的空列表会保留（`[]` 表示不要内置应用）。
+启动时的 `data/app-templates.json` 只在**文件不存在**时写入内置应用；删掉的空列表会保留（`[]` 表示不要内置应用）。`data/templates.json`（旧单臂模板库）已不再读取，相关文件已从仓库移除。
 
 ## 交互模型
 
@@ -78,23 +79,23 @@ start.cmd            # 或 node server.js，然后开 http://127.0.0.1:8787
 
 **地址容量与去重**：每个国家的配额先按该国可枚举的住址容量（`geoidentity` 的 `capacity(cc)`，前缀段 × 64516 主机位）钳制，再把溢出量按权重分给仍有余量的国家（`schedule.clampQuota`）。各国用各自的顺序序号做 `index` 取唯一 IP，设备号/家庭号用全局槽位序号做 `deviceSeed` 取唯一 UUID——因此「IP / 设备 / 家庭」在同一任务内都两两不同，即便跨多国混合。26 个市场合计约 3.609 亿个不重复家庭地址，单任务请求 1000 万（乃至 1 亿）都在容量内、零重复；只有请求总量超过总容量时才会回绕并标记 `capped`。
 
-## FlickReels 模板
+## FlickReels 应用模板
 
-六条内置，同打 `9hSQ` 曝光口，按「臂」区分渠道与设备形态：
+内置一条应用：同打 `9hSQ` 曝光口，三条臂区分设备形态，共用一个剧集池与一个渠道 PID 池。
 
-| 模板 | 臂 | 形态 |
+| 臂 | 形态 |
+|---|---|
+| `ctv` | 电视 UA、`af_xplatform=true` + 72h 回看、Tizen 上下文、无设备 ID、无 `clickid`（SignalHub 已验证配方） |
+| `vta` | 手机 UA、`af_model`/`af_os_version`、无设备 ID、无跨平台 |
+| `cta` | 手机 UA、点击链路 `redirect=false`、`advertising_id={{gaid}}` |
+
+| PID 行 | 值 | 默认比例 |
 |---|---|---|
-| `flickreels-vta` | `vta` | mobile UA、普通曝光（不带 `af_xplatform`）、无设备 ID |
-| `flickreels-cta` | `cta` | mobile UA、点击（`clickid`），不带 `advertising_id` |
-| `flickreels-cta-gaid` | `cta_gaid` | 同 `cta`，另带 `advertising_id={{gaid}}` |
-| `flickreels-ctv` | `ctv` | 电视 UA、`af_xplatform=true` + 72h 回看、`af_source_platform`/`af_source_device_category` |
-| `flickreels-ctv-fb` | `ctv` | 同 CTV，但 `pid` 走 Facebook 链路（`linkpro-fb`）；`c`/`deep_link_value` 由 `promotions` 池逐条抽取（见下） |
-| `flickreels-ctv-yt` | `ctv` | 同 CTV-Facebook 形态，走 YouTube 链路（`linkpro-yt` · 2268959） |
+| Facebook | `Social_facebook_linkpro_10448` | 100% |
+| TikTok | `Social_tiktok_linkpro_10448`（`c` 前缀 `linkpro-tk`） | 0% |
+| YouTube | `Social_youtube_linkpro_10448`（`c` 前缀 `linkpro-yt`） | 0% |
 
-**臂决定 `kind`**（三个 mobile 臂 → `mobile`，`ctv` → `ctv`）与默认判据，不再手填：
-mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertising_id`/`gps_adid`/`af_uid`；
-`cta_gaid` 把 `advertising_id` 移进「必须绑定」；`ctv` 只要求 `af_ip`/`af_ua`，并禁止 `af_model`/`af_os_version`。
-面板的「必须绑定 / 必须不存在」留空即按臂默认，填了则整表替换。
+**臂决定 `kind`**（`ctv` → 电视，`vta`/`cta` → 手机）与默认判据：手机曝光臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertising_id`/`gps_adid`/`af_uid`；`cta` 把 `advertising_id` 移进「必须绑定」；`ctv` 只要求 `af_ip`/`af_ua`，并禁止 `af_model`/`af_os_version`。面板的「必须绑定 / 必须不存在」留空即按臂默认，填了则整表替换。
 
 判据是写死值比对而不只是「字段在不在」：`af_ip` 必须等于本条的声明 IP（头后面追加 `X-Forwarded-For` 会被同值覆写），`af_ua` 必须等于本条 UA，`af_source_platform`/`af_source_device_category` 也必须等于本条平台/类别。发出去的不一致就直接判失败，并在 `problems` 里点名字段和两侧值。
 
@@ -104,19 +105,18 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 
 - 响应头 `x-cache` 含 error（如 `Error from cloudfront`）时即使 200、正文是 `OK` 也算没发出去；这是硬判据，模板不能关掉。
 - 每条信号的 `af_sub1`、`clickid` 唯一，别复用已消费的。
-- 旧模板缺 `arm` 时按 `kind` 回填（`mobile→vta`、`ctv→ctv`）并在备注里提示；存一次就补齐了。
+- 臂上任何手改都会把「已验证配方」标记翻成未实测；改过 `os` 就等于换了设备上下文，需重新试发确认。
 
-### Facebook CTV 剧集推广池（`promotions`）
+### 剧集池（`promotions`）与渠道池（`pids`）
 
-`flickreels-ctv-fb` 模板带一个 `promotions` 池：SignalHub 退场前模板里的 7 部 FlickReels 短剧（`2267338 / 2504448 / 2504460 / 2504461 / 2504465 / 2504472 / 2504477`），每部含 `id`、`name`、`c`（`linkpro-fb{剧集号}`）、`deep_link_value`（`home_<号>_0_0_`）、落地页 `url` 与 `weight`。发信号时**逐条**从池里抽一部剧，把 `{{promo_c}}` / `{{promo_deep_link}}` 绑进 `c` / `deep_link_value`：
+剧集池是 SignalHub 退场前模板里的 7 部 FlickReels 短剧（`2267338 / 2504448 / 2504460 / 2504461 / 2504465 / 2504472 / 2504477`），每部含 `id`、`name`、`c`（`linkpro-fb{剧集号}`）、`deep_link_value`（`home_<号>_0_0_`）、落地页 `url` 与百分比 `weight`。
 
-- **确定性**：抽取由 `(槽位序号, 任务键)` 散列决定——同一槽位（含重试）恒定抽同一部剧，换任务整批重打散，不会两条信号串剧；
-- **按比例**：抽取按 `weight` 加权。权重相同=等概率；把某部剧的 `weight` 调大，长任务里它的占比就按比例升高（`template.pickPromotion`）；
-- 模板不写死 `c`/`deep_link_value` 常量，而是绑定 `{{promo_c}}` / `{{promo_deep_link}}`；没有 `promotions` 的模板行为不变（这两键解析为空，等价于旧模板）。
+- **确定性**：臂、剧集、PID 三个抽取都由任务配额 + 槽位索引决定——同一槽位（含重试、续跑）恒定得到同一臂/剧/PID，换任务按新配额重排；
+- **按比例**：三者都走 `lib/mix.js` 的精确配额（最大余数 + 互质步长），长任务每项误差 < 1 条；
+- **渠道前缀**：PID 行的 `cPrefix`（如 `linkpro-tk`）会把该槽剧集的 `c` 改写成 `linkpro-tk{剧集id}`，所以 TikTok 的 pid 不会带 Facebook 的 campaign code；
+- 臂不写死 `pid` 常量，而是绑定 `{{promo_pid}}`；没有 PID 池的应用按臂上原样发（旧数据迁移时会把字面量抽成池）。
 
-池在 `data/templates.json` 的 `flickreels-ctv-fb.promotions` 里维护；面板保存模板时原样保留，`/api/templates/:id/preview` 与 `/fill` 会渲染出当前抽取到的剧集，方便核对。
-
-这条旧路径**保持不变**：单臂模板仍用散列抽取。应用模板的剧集池走另一套（`lib/mix.js` 的精确配额），见上文「应用模板」——两者互不影响，旧任务重来也不会换抽取方式。
+两个池都在 `data/app-templates.json` 的应用里维护，面板保存时原样保留（不是 100% 的池会按比例归一）；`/api/app-templates/:id/app-preview` 会渲染出当前抽到的剧集与 PID，`/api/app-templates/:id/mix` 给出三种比例的精确配额，方便核对。
 
 ## 字段
 
@@ -134,15 +134,15 @@ mobile 臂要求 `af_ip`/`af_ua`/`af_model`/`af_os_version`、禁止 `advertisin
 ## 自测
 
 ```
-node test/selftest.js   # 60 项：SDK、电视 UA 识别、时区、调度、流式规划、容量钳制、曲线、账本上限、续跑控制、领取池、应用模板与混合、已验证配方逐参数对照
-node test/e2e.js        # 106 项：离线起假端点与临时 API 的完整 HTTP 面（含应用任务、混合比例、CTV 只发 Tizen 上下文、空池拒绝、应用试发）
-node test/panel.js      # 5 项：面板接线（id / CSS 类 / 路由）静态核对，不需要浏览器
+node test/selftest.js   # 61 项：SDK、电视 UA 识别、时区、调度、流式规划、容量钳制、曲线、账本上限、续跑控制、领取池、应用模板与三种混合、PID 池与频道前缀、已验证配方逐参数对照
+node test/e2e.js        # 123 项：离线起假端点与临时 API 的完整 HTTP 面（含开机迁移、应用任务、信号/剧集/PID 三种比例、CTV 只发 Tizen 上下文、空池拒绝、应用试发、旧接口已移除）
+node test/panel.js      # 7 项：面板接线（id / CSS 类 / 路由 / 三个百分比分区 / 旧单臂 UI 已移除）静态核对，不需要浏览器
 node --expose-gc test/scale.js   # 规模核验：1 亿槽位流式规划（堆平坦）+ 1000 万唯一身份 + NG 全空间穷举去重
 ```
 
 `scale.js` 分三段给出权威证据：① **流式规划** 1 亿槽位、逐块拉取，堆峰值 < 100MB（与槽位数无关）；② **多地区唯一身份** 1000 万条、每国 20 万抽样精确 Set 零碰撞；③ **穷举去重** 对最小国家 NG 的**全部 2,387,092 个序号**做精确 Set，IP/设备号/家庭号零重复（无抽样）。`feistel32`/`feistel254x254` 的逆置换 10 万次往返验证注入性。运行时调度态的界（`_markers`/`_active` ≤ 并发）由 `test/selftest.js` 的流式用例断言。
 
-`e2e` 离线驱动完整 HTTP 面：保存曲线 → 存模板 → 探针 → 同时开两条任务并断言并存 → 铺开任务不抢跑 → 任务详情统计与明细隔离 → 记录模式 → 内置策略目录（SignalHub 预设）与快照 → 噪声任务 → 落盘上限 → 停止→继续（不重发）→ 重来（按原参数新任务）→ 清空/删除任务。全程不发真实业务信号。
+`e2e` 离线驱动完整 HTTP 面：开机迁移旧种子/旧应用 → 保存曲线 → 存应用模板 → 探针 → 同时开两条任务并断言并存 → 铺开任务不抢跑 → 任务详情统计与明细隔离 → 记录模式 → 内置策略目录（SignalHub 预设）与快照 → 噪声任务 → 落盘上限 → 停止→继续（不重发）→ 重来（按原参数新任务）→ 应用任务按信号/剧集/PID 三种配额分发、渠道前缀、按 PID 汇总 → 清空/删除任务 → 旧单臂接口已移除。全程不发真实业务信号。
 
 `node test/capacity.js [条数]` 是流式容量探针（默认 50 万条，逐行写盘、分段读回，不拼大字符串），报每条字节数、IP 重复率、地区分布与载入/回查耗时。加 `CTVSIG_CAP_POOL=1` 时每条先走领取池取址（`ipSource` 记 `pool`，取不到才落回 SDK 直造），`ip dup` 因此反映真实池化效果。
 
@@ -150,8 +150,7 @@ node --expose-gc test/scale.js   # 规模核验：1 亿槽位流式规划（堆�
 
 | 文件 | 内容 |
 |---|---|
-| `data/app-templates.json` | 应用模板（三臂 + 剧集池）；文件不存在时按内置 FlickReels 播种，未改动的旧种子启动时就地升级 |
-| `data/templates.json` | 单臂信号模板（旧版，任务来源里仍可选） |
+| `data/app-templates.json` | 应用模板（三臂 + 剧集池 + PID 池）；文件不存在时按内置 FlickReels 播种，未改动的旧种子启动时就地升级，改过的应用补推导 PID 池并把比例归一到 100% |
 | `data/curves.json` | 保存的发射曲线（节点 + 时区） |
 | `data/runs.json` | 任务记录（最近 500 条） |
 | `data/ledger.jsonl` | 信号明细账本（按任务过滤读取） |

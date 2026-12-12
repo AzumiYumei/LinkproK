@@ -20,8 +20,8 @@ def post(path, obj):
     return json.load(urllib.request.urlopen(r, timeout=60))
 
 
-run = post('/api/runs', {'templateId': 'flickreels-ctv', 'count': 4000,
-                         'geoMode': 'all', 'concurrency': 400, 'windowHours': 0})
+run = post('/api/runs', {'appTemplateId': 'flickreels', 'count': 4000,
+                         'geoMode': 'all', 'concurrency': 400, 'days': 0})
 rid = run['run']['id']
 print('run', rid, 'total', run['run']['stats']['total'])
 

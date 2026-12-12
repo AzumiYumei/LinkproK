@@ -171,6 +171,11 @@ canvas { width: 100%; background: var(--panel2); border-radius: 6px; }
 .mix-pool .promo-row { display: flex; gap: 7px; align-items: center; font-size: 12px; }
 .mix-pool .promo-row input[type=number] { width: 62px; }
 .mix-pool .promo-row .pname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mix-pool .promo-row .pct, .mix-arms .pct { color: var(--dim); font-size: 11px; }
+.mix-total { margin: 0 6px 0 8px; font-weight: 400; }
+.mix-total.warn-hint, .hint.warn-hint { color: var(--fail); }
+.pool-row.pid-row { grid-template-columns: 22px 1.4fr 1fr .9fr .5fr 26px; }
+td.mono { font-family: Consolas, monospace; font-size: 11px; }
 .arm-card { border: 1px solid var(--line); border-radius: 8px; background: var(--panel2); padding: 8px 10px; }
 .arm-card.disabled { opacity: .55; }
 .arm-card h4 { margin: 0 0 6px; font-size: 12.5px; }

@@ -4,9 +4,12 @@
  *   node test/e2e.js
  *
  * Boots the fixture endpoint and the API on a temp port, then drives the real
- * HTTP surface exactly like the panel: save a curve -> save template -> probe
- * -> start several tasks at once -> inspect each task's stats and ledger ->
- * stop / clear / delete. Exits non-zero if any stage reports a bad result.
+ * HTTP surface exactly like the panel: save a curve -> save an app template ->
+ * probe -> start several tasks at once -> inspect each task's stats and ledger
+ * -> stop / clear / delete. Exits non-zero if any stage reports a bad result.
+ *
+ * The single-arm template library is gone, so every task here names an app
+ * template; each app keeps the shape the old template had (one fixture arm).
  */
 const assert = require('assert');
 const path = require('path');
@@ -33,12 +36,40 @@ const api = (base, p, method = 'GET', body) =>
   process.env.CTVSIG_DATA = tmp;
   const cfg = require('../lib/config');
   cfg.CONFIG.curvesFile = path.join(tmp, 'curves.json');
-  cfg.CONFIG.templatesFile = path.join(tmp, 'templates.json');
   cfg.CONFIG.ledgerFile = path.join(tmp, 'ledger.jsonl');
   cfg.CONFIG.runsFile = path.join(tmp, 'runs.json');
   cfg.CONFIG.claimIpsFile = path.join(tmp, 'claim-ips.json');
   cfg.CONFIG.appTemplatesFile = path.join(tmp, 'app-templates.json');
   cfg.CONFIG.port = 0;
+
+  // 0. boot migration: a v2 seed (no pid pool, flat 1-per-row pool, literal pid
+  // on the arm) is upgraded; a hand-edited app keeps its data but gains a pid
+  // pool derived from its arm literal and a percent pool
+  const seedApps = require('../lib/seed-apps');
+  const v2Seed = JSON.parse(JSON.stringify(seedApps.flickreels()));
+  delete v2Seed.pids;
+  v2Seed.seedVersion = 2;
+  for (const arm of Object.values(v2Seed.arms)) {
+    arm.query = arm.query.map(([k, v]) => (String(k).toLowerCase() === 'pid' ? [k, 'Social_facebook_linkpro_10448'] : [k, v]));
+  }
+  v2Seed.promotions.forEach((p) => { p.weight = 1; });
+  const legacyApp = {
+    id: 'legacy-app', name: '旧应用',
+    app: { name: '旧应用', package: 'com.example.legacy', platform: 'android' },
+    arms: {
+      ctv: {
+        enabled: true, url: `http://127.0.0.1:${fxPort}/ok`,
+        query: [['pid', 'Social_tiktok_linkpro_10448'], ['cc', '{{geo}}'], ['lang', '{{lang}}']],
+        headers: [['User-Agent', '{{ua}}']],
+        expect: { require: [], bound: [], forbid: [] },
+      },
+    },
+    promotions: [
+      { id: 'zshi_91', number: '91', name: '剧 91', c: 'linkpro-fb{zshi_91}', deep_link_value: 'home_91_0_0_', weight: 1 },
+      { id: 'zshi_92', number: '92', name: '剧 92', c: 'linkpro-fb{zshi_92}', deep_link_value: 'home_92_0_0_', weight: 1 },
+    ],
+  };
+  fs.writeFileSync(cfg.CONFIG.appTemplatesFile, JSON.stringify([v2Seed, legacyApp]), 'utf8');
 
   const app = require('../server');
   const info = await app.start();
@@ -49,6 +80,18 @@ const api = (base, p, method = 'GET', body) =>
     step.push([cond ? 'PASS' : 'FAIL', name, cond ? '' : detail]);
   };
   const EMPTY = { require: [], bound: [], forbid: [] };
+
+  /** Create a fixture-backed app with one arm (the old single-template shape). */
+  const makeApp = async (id, arm, extra = {}) => {
+    const row = {
+      id,
+      name: id,
+      app: { name: id, package: `com.example.${id}`, platform: 'android' },
+      arms: { ctv: { enabled: true, method: 'GET', url: `http://127.0.0.1:${fxPort}/ok`, headers: [['User-Agent', '{{ua}}']], successStatus: 200, successBody: 'OK', expect: EMPTY, ...arm } },
+      ...extra,
+    };
+    return api(base, '/api/app-templates', 'POST', row);
+  };
 
   // 1 curve library: save + edit in place (node model with timezone)
   const curve = await api(base, '/api/curves', 'POST', {
@@ -65,31 +108,37 @@ const api = (base, p, method = 'GET', body) =>
   });
   ok('曲线同 id 覆盖', curveEdit.data.row?.id === cid && curvesList.data.rows.length === 1 && curveEdit.data.row.tz === null, JSON.stringify(curveEdit.data).slice(0, 160));
 
-  // 2 template with bindings (smoke templates opt out of the arm's default
+  // 0a. the boot migration upgraded the v2 seed and derived a pid pool from the
+  // legacy arm's literal pid, rebinding the arm slot to the pool
+  const booted = (await api(base, '/api/app-templates')).data.rows || [];
+  const upgraded = booted.find((a) => a.id === 'flickreels');
+  const legacy = booted.find((a) => a.id === 'legacy-app');
+  ok('开机升级 v2 种子到 v3', upgraded?.seedVersion === 3 && (upgraded.pids || []).map((p) => p.id).join('/') === 'facebook/tiktok/youtube', JSON.stringify(upgraded && { v: upgraded.seedVersion, pids: upgraded.pids }));
+  ok('开机升级把剧集池归一为百分比', Math.round((upgraded.promotions || []).reduce((s, p) => s + p.weight, 0)) === 100, JSON.stringify((upgraded.promotions || []).map((p) => p.weight)));
+  ok('手改应用从臂字面量推导 PID 池', legacy?.pids?.length === 1 && legacy.pids[0].pid === 'Social_tiktok_linkpro_10448' && legacy.pids[0].cPrefix === 'linkpro-tk', JSON.stringify(legacy && legacy.pids));
+  const legacyPidSlot = (legacy?.arms?.ctv?.query || []).find(([k]) => k === 'pid');
+  ok('手改应用的臂 pid 改为 {{promo_pid}}', legacyPidSlot && legacyPidSlot[1] === '{{promo_pid}}', JSON.stringify(legacyPidSlot));
+  ok('手改应用的剧集池按比例归一', Math.round((legacy?.promotions || []).reduce((s, p) => s + p.weight, 0)) === 100, JSON.stringify((legacy?.promotions || []).map((p) => p.weight)));
+
+  // 2 an app template with bindings (smoke arms opt out of the default
   // require/bound: they only carry cc/lang/ip and must stay runnable as-is)
-  const tpl = await api(base, '/api/templates', 'POST', {
-    name: 'e2e',
-    url: `http://127.0.0.1:${fxPort}/ok`,
+  const tpl = await makeApp('e2e', {
     query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}']],
-    headers: [['User-Agent', '{{ua}}']],
     successJson: { status: 'OK' },
-    expect: EMPTY,
   });
-  ok('保存模板', tpl.code === 200 && tpl.data.row?.id, JSON.stringify(tpl.data));
-  const tid = tpl.data.row?.id;
+  ok('保存应用模板', tpl.code === 200 && tpl.data.row?.id === 'e2e', JSON.stringify(tpl.data));
+  const tid = 'e2e';
 
   // 3 probe one (unaffected by task modes, always persisted)
-  const probe = await api(base, `/api/templates/${tid}/probe`, 'POST', {});
+  const probe = await api(base, `/api/app-templates/${tid}/probe`, 'POST', { arm: 'ctv' });
   ok('实发一次成功', probe.data.ok === true && probe.data.body.includes('"status":"OK"'), JSON.stringify(probe.data).slice(0, 300));
 
-  // 3a. a roku-only template: probe keeps working on a country without Roku,
+  // 3a. a roku-only arm: probe keeps working on a country without Roku,
   // but says so (osFallback) instead of quietly minting a device JP never sells
-  const rTpl = await api(base, '/api/templates', 'POST', {
-    name: 'e2e roku', url: `http://127.0.0.1:${fxPort}/ok`, os: { roku: 1 }, query: [['ip', '{{ip}}']], expect: EMPTY,
-  });
-  const rid = rTpl.data.row && rTpl.data.row.id;
-  ok('roku 模板存盘', rTpl.code === 200 && JSON.stringify(rTpl.data.row.os) === '{"roku":1}', JSON.stringify(rTpl.data).slice(0, 200));
-  const pUS = await api(base, `/api/templates/${rid}/probe`, 'POST', { geo: 'US' });
+  const rTpl = await makeApp('e2e-roku', { os: { roku: 1 }, query: [['ip', '{{ip}}']] });
+  const rid = 'e2e-roku';
+  ok('roku 臂存盘', rTpl.code === 200 && JSON.stringify(rTpl.data.row.arms.ctv.os) === '{"roku":1}', JSON.stringify(rTpl.data).slice(0, 200));
+  const pUS = await api(base, `/api/app-templates/${rid}/probe`, 'POST', { arm: 'ctv', geo: 'US' });
   ok('有 Roku 的国家按 Roku 发', pUS.data.ok === true && pUS.data.identity.os === 'roku' && !pUS.data.osFallback, JSON.stringify({ os: pUS.data.identity && pUS.data.identity.os, fb: pUS.data.osFallback }));
   // the probe draws from the claim pool exactly like a run slot (a synthetic
   // af_ip no run ever sees would make probe results unrepresentative)
@@ -97,32 +146,30 @@ const api = (base, p, method = 'GET', body) =>
   await new Promise((r) => setTimeout(r, 400));
   const claimFile = JSON.parse(fs.readFileSync(cfg.CONFIG.claimIpsFile, 'utf8'));
   ok('领到的地址已记入池账', Boolean(claimFile.US && claimFile.US[pUS.data.identity.ip]), JSON.stringify(claimFile).slice(0, 200));
-  const pJP = await api(base, `/api/templates/${rid}/probe`, 'POST', { geo: 'JP' });
+  const pJP = await api(base, `/api/app-templates/${rid}/probe`, 'POST', { arm: 'ctv', geo: 'JP' });
   ok('无 Roku 的国家回落并标记', pJP.data.ok === true && pJP.data.osFallback === true && pJP.data.identity.os !== 'roku', JSON.stringify({ os: pJP.data.identity && pJP.data.identity.os, fb: pJP.data.osFallback }));
   ok('回落外壳也不为空', Boolean(pJP.data.identity.os));
-  ok('坏国家在 probe 报错不落空 id', (await api(base, `/api/templates/${rid}/probe`, 'POST', { geo: 'ZZ' })).code === 400);
+  ok('坏国家在 probe 报错不落空 id', (await api(base, `/api/app-templates/${rid}/probe`, 'POST', { arm: 'ctv', geo: 'ZZ' })).code === 400);
   // a country with no shell at all takes no address, so nothing is burnt there
   await new Promise((r) => setTimeout(r, 400));
   const afterZZ = JSON.parse(fs.readFileSync(cfg.CONFIG.claimIpsFile, 'utf8'));
-  const zzBefore = await api(base, '/api/templates', 'POST', {
-    name: 'e2e roku zz', url: `http://127.0.0.1:${fxPort}/ok`, os: { roku: 1 }, kind: 'mobile', query: [['ip', '{{ip}}']], expect: EMPTY,
-  });
-  const zzid = zzBefore.data.row && zzBefore.data.row.id;
-  const pZZ = await api(base, `/api/templates/${zzid}/probe`, 'POST', { geo: 'ZZ' });
-  ok('坏国家在 probe 报错', pZZ.code === 400);
+  const zzBefore = await makeApp('e2e-roku-zz', { os: { roku: 1 }, query: [['ip', '{{ip}}']] });
+  const zzid = 'e2e-roku-zz';
+  const pZZ = await api(base, `/api/app-templates/${zzid}/probe`, 'POST', { arm: 'ctv', geo: 'ZZ' });
+  ok('坏国家在 probe 报错', zzBefore.code === 200 && pZZ.code === 400);
   ok('坏国家不消耗池额度', !afterZZ.ZZ || Object.keys(afterZZ.ZZ).length === 0, JSON.stringify(afterZZ.ZZ));
-  const thRun = await api(base, '/api/runs', 'POST', { templateId: rid, geoMode: 'TH', count: 4, days: 0 });
+  const thRun = await api(base, '/api/runs', 'POST', { appTemplateId: rid, geoMode: 'TH', count: 4, days: 0 });
   ok('正式运行点名无外壳的国家', thRun.code === 400 && /TH/.test(thRun.data.error), JSON.stringify(thRun.data));
 
   // 4 two tasks at once: a fast volumetric one and a spread one, both running
   // concurrently; the fast one must finish while the spread one is still alive
   const fast = await api(base, '/api/runs', 'POST', {
-    name: '快速任务', templateId: tid, geoMode: 'all', count: 20, concurrency: 8, retries: 1, days: 0,
+    name: '快速任务', appTemplateId: tid, geoMode: 'all', count: 20, concurrency: 8, retries: 1, days: 0,
   });
   ok('启动任务 A（不铺开）', fast.code === 200 && fast.data.run?.stats.total === 20, JSON.stringify(fast.data));
   const fastId = fast.data.run?.id;
   const slow = await api(base, '/api/runs', 'POST', {
-    name: '铺开任务', templateId: tid, geoMode: 'DE', count: 40, concurrency: 6, retries: 0, days: 2,
+    name: '铺开任务', appTemplateId: tid, geoMode: 'DE', count: 40, concurrency: 6, retries: 0, days: 2,
     curve: {
       mode: 'custom', name: 'e2e 晚间', tz: 'Europe/Berlin',
       nodes: [[0, 0.05, 0.5], [6, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
@@ -201,7 +248,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 6 recordMode 'none': counters complete, rows stay session-only
   const quiet = await api(base, '/api/runs', 'POST', {
-    name: '静默', templateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'none',
+    name: '静默', appTemplateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'none',
   });
   const qid = quiet.data.run?.id;
   await waitState(qid, ['finished', 'stopped']);
@@ -211,17 +258,13 @@ const api = (base, p, method = 'GET', body) =>
   ok('不记录模式文件里零行', !diskLines.some((line) => line.includes(qid)), `文件 ${diskLines.length} 行`);
   ok('不记录模式统计仍完整', qDetail.data.summary.total === 6 && qDetail.data.summary.ok + qDetail.data.summary.fail + qDetail.data.summary.err === 6, JSON.stringify(qDetail.data.summary));
 
-  // 6b. recordMode 'fail' with a template that is judged failed: rows persist
-  const badTpl = await api(base, '/api/templates', 'POST', {
-    name: 'e2e-bad',
-    url: `http://127.0.0.1:${fxPort}/ok`,
-    query: [['cc', 'US'], ['lang', 'xx']],
-    expect: EMPTY,
-  });
-  const btid = badTpl.data.row?.id;
+  // 6b. recordMode 'fail' with an app that is judged failed: rows persist
+  const badTpl = await makeApp('e2e-bad', { query: [['cc', 'US'], ['lang', 'xx']] });
+  const btid = 'e2e-bad';
   const badRun = await api(base, '/api/runs', 'POST', {
-    name: '判失败', templateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, topup: 0, days: 0, recordMode: 'fail',
+    name: '判失败', appTemplateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, topup: 0, days: 0, recordMode: 'fail',
   });
+  ok('判失败应用存盘', badTpl.code === 200 && badRun.code === 200, JSON.stringify(badRun.data).slice(0, 200));
   const brid = badRun.data.run?.id;
   await waitState(brid, ['finished', 'stopped']);
   const bDetail = await api(base, `/api/runs/${brid}`);
@@ -231,18 +274,16 @@ const api = (base, p, method = 'GET', body) =>
 
   // 6c. a 200 + "OK" answer that carries x-cache: Error is a failure, not a send.
   // Proves the CDN error page cannot inflate the success count end to end.
-  const cacheTpl = await api(base, '/api/templates', 'POST', {
-    name: 'e2e-xcache-error',
+  const cacheTpl = await makeApp('e2e-xcache', {
     url: `http://127.0.0.1:${fxPort}/ok?xcache=error`,
     query: [['cc', '{{geo}}'], ['lang', '{{lang}}']],
-    successStatus: 200,
     successJson: { status: 'OK' },
-    expect: EMPTY,
   });
-  const ctid = cacheTpl.data.row?.id;
+  const ctid = 'e2e-xcache';
   const cacheRun = await api(base, '/api/runs', 'POST', {
-    name: '缓存错误页', templateId: ctid, geoMode: 'US', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'all',
+    name: '缓存错误页', appTemplateId: ctid, geoMode: 'US', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'all',
   });
+  ok('缓存错误页应用存盘', cacheTpl.code === 200 && cacheRun.code === 200, JSON.stringify(cacheRun.data).slice(0, 200));
   const crid = cacheRun.data.run?.id;
   await waitState(crid, ['finished', 'stopped']);
   const cDetail = await api(base, `/api/runs/${crid}?limit=50`);
@@ -267,7 +308,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 9 deleting a live task is rejected
   const slowAgain = await api(base, '/api/runs', 'POST', {
-    name: '再铺开', templateId: tid, geoMode: 'DE', count: 30, concurrency: 4, retries: 0, days: 1, curve: { mode: 'local' },
+    name: '再铺开', appTemplateId: tid, geoMode: 'DE', count: 30, concurrency: 4, retries: 0, days: 1, curve: { mode: 'local' },
   });
   const s2 = slowAgain.data.run?.id;
   const delLive = await api(base, `/api/runs/${s2}`, 'DELETE');
@@ -284,7 +325,7 @@ const api = (base, p, method = 'GET', body) =>
   const wSched = await api(base, '/api/schedule?geos=US:3,DE:1&count=400&days=1');
   ok('加权预览按权重分配', wSched.code === 200 && wSched.data.geos === 'US:3,DE:1' && wSched.data.perDay.reduce((a, d) => a + d.count, 0) === 400, JSON.stringify(wSched.data).slice(0, 200));
   const wRun = await api(base, '/api/runs', 'POST', {
-    name: '加权任务', templateId: tid, geoList: ['US', 'DE'], geoWeights: [3, 1], count: 40, concurrency: 4, retries: 0, days: 1,
+    name: '加权任务', appTemplateId: tid, geoList: ['US', 'DE'], geoWeights: [3, 1], count: 40, concurrency: 4, retries: 0, days: 1,
   });
   const wr = wRun.data.run;
   ok('加权任务冻结国家与权重', wRun.code === 200 && JSON.stringify(wr && wr.def && wr.def.geoList) === '["US","DE"]' && JSON.stringify(wr && wr.def && wr.def.geoWeights) === '[3,1]', JSON.stringify(wr && wr.def).slice(0, 200));
@@ -292,7 +333,7 @@ const api = (base, p, method = 'GET', body) =>
   const wPlan = await api(base, '/api/schedule?geos=US:3,DE:1&count=10&days=1');
   ok('多国锚定最重的国家', typeof wrTz === 'string' && wrTz === wPlan.data.tz, `run=${wrTz} preview=${wPlan.data.tz}`);
   if (wr && wr.id) await api(base, `/api/runs/${wr.id}/stop`, 'POST', {});
-  ok('未知地区被拒', (await api(base, '/api/runs', 'POST', { templateId: tid, geoList: ['ZZ'], count: 2 })).code === 400);
+  ok('未知地区被拒', (await api(base, '/api/runs', 'POST', { appTemplateId: tid, geoList: ['ZZ'], count: 2 })).code === 400);
   ok('坏预览地区被拒', (await api(base, '/api/schedule?geos=ZZ&count=2')).code === 400);
 
   // 10a. built-in strategy catalog: SignalHub's researched presets
@@ -312,7 +353,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 10c. a task created on a preset freezes the resolved nodes into its snapshot
   const presetRun = await api(base, '/api/runs', 'POST', {
-    name: '内置曲线任务', templateId: tid, geoMode: 'US', count: 24, concurrency: 24, retries: 0, days: 1,
+    name: '内置曲线任务', appTemplateId: tid, geoMode: 'US', count: 24, concurrency: 24, retries: 0, days: 1,
     curve: { mode: 'preset', id: 'us-tv-v1' }, noise: 0.3,
   });
   const pr = presetRun.data.run;
@@ -323,14 +364,14 @@ const api = (base, p, method = 'GET', body) =>
 
   // 10d. unknown preset is rejected, not silently downgraded
   const badPreset = await api(base, '/api/runs', 'POST', {
-    name: '坏内置曲线', templateId: tid, geoMode: 'US', count: 2, days: 1, curve: { mode: 'preset', id: 'nope' },
+    name: '坏内置曲线', appTemplateId: tid, geoMode: 'US', count: 2, days: 1, curve: { mode: 'preset', id: 'nope' },
   });
   ok('未知内置曲线被拒绝', badPreset.code === 400, JSON.stringify(badPreset.data));
 
   // 10e. noise on the same custom curve: the plan stays valid and conserved,
   // and the per-task persist cap keeps a runaway task off the disk
   const noisyA = await api(base, '/api/runs', 'POST', {
-    name: '噪声任务', templateId: tid, geoMode: 'US', count: 30, concurrency: 30, retries: 0, days: 0,
+    name: '噪声任务', appTemplateId: tid, geoMode: 'US', count: 30, concurrency: 30, retries: 0, days: 0,
     curve: { mode: 'custom', name: '噪声曲线', nodes: [[0, 0.2, 0.5], [8, 1, 0.5], [20, 1, 0.5], [24, 0.2, 0.5]] }, noise: 1,
   });
   ok('噪声任务可创建', noisyA.code === 200 && noisyA.data.run?.def?.noise === 1, JSON.stringify(noisyA.data).slice(0, 160));
@@ -340,14 +381,14 @@ const api = (base, p, method = 'GET', body) =>
 
   // 10f. custom curve with zero density over the whole span is rejected
   const zeroRun = await api(base, '/api/runs', 'POST', {
-    name: '零密度', templateId: tid, geoMode: 'US', count: 10, days: 1,
+    name: '零密度', appTemplateId: tid, geoMode: 'US', count: 10, days: 1,
     curve: { mode: 'custom', name: '零曲线', nodes: [[0, 0, 0.5], [24, 0, 0.5]] },
   });
   ok('全零曲线任务被拒绝', zeroRun.code === 400, JSON.stringify(zeroRun.data));
 
   // 10g. a flat custom curve anchored to UTC still plans over the civil day
   const flatRun = await api(base, '/api/runs', 'POST', {
-    name: '平台曲线', templateId: tid, geoMode: 'US', count: 10, days: 1,
+    name: '平台曲线', appTemplateId: tid, geoMode: 'US', count: 10, days: 1,
     curve: { mode: 'custom', tz: 'UTC', name: '平线', nodes: [[0, 1, 0.5], [24, 1, 0.5]] },
   });
   ok('UTC 平线任务可创建', flatRun.code === 200, JSON.stringify(flatRun.data).slice(0, 160));
@@ -357,30 +398,26 @@ const api = (base, p, method = 'GET', body) =>
   // multi-hundred-MB slot table is built
   const metaRes = await api(base, '/api/meta');
   ok('meta 暴露数量上限', metaRes.code === 200 && Number(metaRes.data.limits?.maxCount) > 0 && Number(metaRes.data.limits?.maxLiveSlots) > 0, JSON.stringify(metaRes.data.limits));
-  const overRun = await api(base, '/api/runs', 'POST', { templateId: tid, geoMode: 'US', count: metaRes.data.limits.maxCount + 1, days: 1 });
+  const overRun = await api(base, '/api/runs', 'POST', { appTemplateId: tid, geoMode: 'US', count: metaRes.data.limits.maxCount + 1, days: 1 });
   ok('超上限数量被拒且点名上限', overRun.code === 400 && /上限/.test(overRun.data.error), JSON.stringify(overRun.data));
 
   // 10i. live-slot budget: slot tables held by this session's tasks (a stopped
   // task keeps its table) count against one aggregate ceiling
   const prevBudget = cfg.CONFIG.maxLiveSlots;
   cfg.CONFIG.maxLiveSlots = 1;
-  const overLive = await api(base, '/api/runs', 'POST', { templateId: tid, geoMode: 'US', count: 2, days: 1 });
+  const overLive = await api(base, '/api/runs', 'POST', { appTemplateId: tid, geoMode: 'US', count: 2, days: 1 });
   cfg.CONFIG.maxLiveSlots = prevBudget;
   ok('并发槽位预算按会话累计拒绝', overLive.code === 400 && /预算/.test(overLive.data.error), JSON.stringify(overLive.data));
 
   // 11. stop → resume: a stopped task continues from where it stopped;
   // already-attempted slots are not re-fired
-  const slowTpl = await api(base, '/api/templates', 'POST', {
-    name: 'e2e-slow',
-    url: `http://127.0.0.1:${fxPort}/ok`,
-    query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['delay', '600']],
-  });
-  const stid = slowTpl.data.row?.id;
+  const slowTpl = await makeApp('e2e-slow', { query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['delay', '600']] });
+  const stid = 'e2e-slow';
   const rslow = await api(base, '/api/runs', 'POST', {
-    name: '断续任务', templateId: stid, geoMode: 'DE', count: 8, concurrency: 2, retries: 0, topup: 0, days: 0,
+    name: '断续任务', appTemplateId: stid, geoMode: 'DE', count: 8, concurrency: 2, retries: 0, topup: 0, days: 0,
   });
   const rslowId = rslow.data.run?.id;
-  ok('启动慢任务', rslow.code === 200 && rslow.data.run?.stats.total === 8, JSON.stringify(rslow.data).slice(0, 160));
+  ok('启动慢任务', slowTpl.code === 200 && rslow.code === 200 && rslow.data.run?.stats.total === 8, JSON.stringify(rslow.data).slice(0, 160));
   await new Promise((r) => setTimeout(r, 1800)); // the first wave is in flight now
   await api(base, `/api/runs/${rslowId}/stop`, 'POST', {});
   const stoppedMid = await waitState(rslowId, ['stopped']);
@@ -423,12 +460,12 @@ const api = (base, p, method = 'GET', body) =>
     JSON.stringify(seededApp?.armProfiles));
 
   // a fixture-backed app, so a run below hits the local endpoint and no
-  // outside network: CTV (TV device) + VTA (handset), three dramas
+  // outside network: CTV (TV device) + VTA (handset), three dramas, two pids
   const fxArm = (kind) => ({
     enabled: true,
     method: 'GET',
     url: `http://127.0.0.1:${fxPort}/ok`,
-    query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}'], ['c', '{{promo_c}}'], ['dl', '{{promo_deep_link}}'], ['pid', 'p_' + kind], ['plat', '{{platform}}'], ['cat', '{{category}}']],
+    query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['ip', '{{ip}}'], ['c', '{{promo_c}}'], ['dl', '{{promo_deep_link}}'], ['pid', '{{promo_pid}}'], ['plat', '{{platform}}'], ['cat', '{{category}}']],
     headers: [['User-Agent', '{{ua}}']],
     successStatus: 200,
     successBody: 'OK',
@@ -440,32 +477,48 @@ const api = (base, p, method = 'GET', body) =>
     name: 'e2e 应用',
     app: { name: 'e2e', package: 'com.example.e2e', platform: 'android' },
     arms: { ctv: fxArm('ctv'), vta: fxArm('mobile') },
+    pids: [
+      { id: 'fb', pid: 'e2e-facebook', name: 'Facebook', weight: 100, cPrefix: '' },
+      { id: 'tk', pid: 'e2e-tiktok', name: 'TikTok', weight: 0, cPrefix: 'linkpro-tk' },
+    ],
     promotions: [
-      { id: 'zshi_11', number: '11', name: '剧 11', c: 'linkpro-fb{zshi_11}', deep_link_value: 'home_11_0_0_', weight: 1 },
-      { id: 'zshi_12', number: '12', name: '剧 12', c: 'linkpro-fb{zshi_12}', deep_link_value: 'home_12_0_0_', weight: 1 },
-      { id: 'zshi_13', number: '13', name: '剧 13', c: 'linkpro-fb{zshi_13}', deep_link_value: 'home_13_0_0_', weight: 1 },
+      { id: 'zshi_11', number: '11', name: '剧 11', c: 'linkpro-fb{zshi_11}', deep_link_value: 'home_11_0_0_', weight: 34 },
+      { id: 'zshi_12', number: '12', name: '剧 12', c: 'linkpro-fb{zshi_12}', deep_link_value: 'home_12_0_0_', weight: 33 },
+      { id: 'zshi_13', number: '13', name: '剧 13', c: 'linkpro-fb{zshi_13}', deep_link_value: 'home_13_0_0_', weight: 33 },
     ],
   };
   const savedApp = await api(base, '/api/app-templates', 'POST', testApp);
   ok('保存应用模板', savedApp.code === 200 && savedApp.data.row?.id === 'e2e-app', JSON.stringify(savedApp.data).slice(0, 200));
+  ok('应用模板带 PID 池并按比例归一', savedApp.data.row?.pids?.length === 2 && Math.round(savedApp.data.row.pids.reduce((s, p) => s + p.weight, 0)) === 100, JSON.stringify(savedApp.data.row?.pids));
 
   const appPrev = await api(base, '/api/app-templates/e2e-app/app-preview', 'POST', { cc: 'us' });
-  ok('三臂预览一次给出各自请求', appPrev.code === 200 && appPrev.data.arms?.length === 2 && appPrev.data.arms.every((a) => a.url.includes('/ok')), JSON.stringify(appPrev.data).slice(0, 240));
+  ok('两臂预览一次给出各自请求', appPrev.code === 200 && appPrev.data.arms?.length === 2 && appPrev.data.arms.every((a) => a.url.includes('/ok')), JSON.stringify(appPrev.data).slice(0, 240));
   ok('预览的 CTV 臂带电视 UA、VTA 臂带手机 UA',
     appPrev.data.arms.find((a) => a.arm === 'ctv')?.headers['User-Agent'] !== appPrev.data.arms.find((a) => a.arm === 'vta')?.headers['User-Agent'],
     JSON.stringify(appPrev.data.arms.map((a) => [a.arm, a.headers['User-Agent']])));
+  ok('预览的 pid 来自 PID 池', appPrev.data.arms.every((a) => new URL(a.url).searchParams.get('pid') === 'e2e-facebook'), JSON.stringify(appPrev.data.arms.map((a) => new URL(a.url).searchParams.get('pid'))));
+  // a preview of the TikTok channel rewrites the campaign code to its prefix
+  const tkPrev = await api(base, '/api/app-templates/e2e-app/app-preview', 'POST', { cc: 'us', pid: 'tk' });
+  ok('TikTok pid 预览改写剧集 c 前缀', tkPrev.code === 200 && new URL(tkPrev.data.arms[0].url).searchParams.get('pid') === 'e2e-tiktok' && /^linkpro-tk\{/.test(new URL(tkPrev.data.arms[0].url).searchParams.get('c')), JSON.stringify(tkPrev.data.arms.map((a) => a.url)).slice(0, 260));
 
   const mixPrev = await api(base, '/api/app-templates/e2e-app/mix', 'POST', {
-    count: 40, armWeights: { ctv: 3, vta: 1 }, promotionMix: { zshi_11: 3, zshi_13: 1 },
+    count: 40, armWeights: { ctv: 75, vta: 25 }, promotionMix: { zshi_11: 75, zshi_13: 25 }, pidMix: { fb: 75, tk: 25 },
   });
-  ok('混合预览给出精确配额',
+  ok('混合预览给出精确配额（信号/剧集/PID）',
     mixPrev.code === 200 && mixPrev.data.arms.find((a) => a.arm === 'ctv').planned === 30
     && mixPrev.data.arms.find((a) => a.arm === 'vta').planned === 10
     && mixPrev.data.promotions.length === 2
-    && mixPrev.data.promotions.find((p) => p.id === 'zshi_11').planned === 30,
-    JSON.stringify(mixPrev.data).slice(0, 240));
-  const badMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, promotionMix: { zshi_nope: 1 } });
+    && mixPrev.data.promotions.find((p) => p.id === 'zshi_11').planned === 30
+    && mixPrev.data.pids.find((p) => p.id === 'fb').planned === 30
+    && mixPrev.data.pids.find((p) => p.id === 'tk').planned === 10,
+    JSON.stringify(mixPrev.data).slice(0, 300));
+  const badMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, promotionMix: { zshi_nope: 10 } });
   ok('未知剧集被点名拒绝', badMix.code === 400 && /zshi_nope/.test(badMix.data.error), JSON.stringify(badMix.data));
+  const badPid = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, pidMix: { nope: 100 } });
+  ok('未知 PID 被点名拒绝', badPid.code === 400 && /PID/.test(badPid.data.error), JSON.stringify(badPid.data));
+  // a non-numeric percentage is an error now that the panel promises a number
+  const nanMix = await api(base, '/api/app-templates/e2e-app/mix', 'POST', { count: 10, armWeights: { ctv: 'abc' } });
+  ok('非数字比例被拒绝', nanMix.code === 400 && /信号比例/.test(nanMix.data.error), JSON.stringify(nanMix.data));
   // an arm that binds `{{promo_c}}` cannot run on an empty pool: the task must
   // be refused, not created with `c=` on every row
   const emptyApp = await api(base, '/api/app-templates', 'POST', {
@@ -485,27 +538,40 @@ const api = (base, p, method = 'GET', body) =>
 
   const appRun = await api(base, '/api/runs', 'POST', {
     name: '应用混合任务', appTemplateId: 'e2e-app', geoList: ['US'], geoWeights: [1], count: 40, concurrency: 10, retries: 0, days: 0,
-    armWeights: { ctv: 3, vta: 1 }, promotionMix: { zshi_11: 3, zshi_13: 1 },
+    armWeights: { ctv: 75, vta: 25 }, promotionMix: { zshi_11: 75, zshi_13: 25 }, pidMix: { fb: 75, tk: 25 },
   });
   ok('应用任务可创建', appRun.code === 200 && appRun.data.run?.stats.total === 40, JSON.stringify(appRun.data).slice(0, 240));
   const appRunId = appRun.data.run?.id;
-  ok('任务冻结信号比例与剧集比例',
-    JSON.stringify(appRun.data.run?.def?.armWeights) === '{"ctv":3,"vta":1}'
-    && appRun.data.run?.def?.promotionMix?.length === 2,
-    JSON.stringify({ armWeights: appRun.data.run?.def?.armWeights, promotionMix: appRun.data.run?.def?.promotionMix }));
+  ok('任务冻结信号/剧集/PID 三种比例',
+    JSON.stringify(appRun.data.run?.def?.armWeights) === '{"ctv":75,"vta":25}'
+    && appRun.data.run?.def?.promotionMix?.length === 2
+    && appRun.data.run?.def?.pidMix?.length === 2
+    && appRun.data.run?.def?.appSnapshot?.pids?.length === 2,
+    JSON.stringify({ armWeights: appRun.data.run?.def?.armWeights, promotionMix: appRun.data.run?.def?.promotionMix, pidMix: appRun.data.run?.def?.pidMix }).slice(0, 300));
   const appFinal = await waitState(appRunId, ['finished', 'stopped'], 120);
   ok('应用任务跑完', appFinal && appFinal.state === 'finished' && appFinal.stats.done === 40, JSON.stringify(appFinal?.stats));
   ok('应用任务按比例分臂', appFinal && appFinal.arms.find((a) => a.arm === 'ctv')?.sent === 30 && appFinal.arms.find((a) => a.arm === 'vta')?.sent === 10, JSON.stringify(appFinal?.arms));
   ok('应用任务按比例分剧', appFinal && appFinal.promotions.find((p) => p.id === 'zshi_11')?.actual === 30, JSON.stringify(appFinal?.promotions));
+  ok('应用任务按比例分 PID', appFinal && appFinal.pids?.find((p) => p.id === 'fb')?.actual === 30 && appFinal.pids.find((p) => p.id === 'tk')?.actual === 10, JSON.stringify(appFinal?.pids));
   const appDetail = await api(base, `/api/runs/${appRunId}`);
   const ctvRows = appDetail.data.ledger.rows.filter((r) => r.arm === 'ctv');
   const vtaRows = appDetail.data.ledger.rows.filter((r) => r.arm === 'vta');
   ok('明细逐行带臂与剧集', appDetail.data.ledger.total === 40 && ctvRows.length === 30 && vtaRows.length === 10, JSON.stringify({ total: appDetail.data.ledger.total, ctv: ctvRows.length, vta: vtaRows.length }));
-  ok('明细每行 c 参数就是该行剧集的 c', appDetail.data.ledger.rows.every((r) => {
-    const c = new URL(r.request.url).searchParams.get('c');
-    return c === `linkpro-fb{${r.promotion}}`;
-  }), JSON.stringify(appDetail.data.ledger.rows[0]?.request?.url || '').slice(0, 200));
-  ok('明细汇总额外给出按臂与按剧集', appDetail.data.summary.byArm?.ctv?.total === 30 && appDetail.data.summary.byPromotion?.zshi_11?.total === 30, JSON.stringify({ byArm: appDetail.data.summary.byArm, byPromo: appDetail.data.summary.byPromotion }).slice(0, 240));
+  // a slot's pid, drama and campaign code agree: the TikTok channel never
+  // announces the Facebook campaign code
+  ok('明细每行的 pid / c 与渠道一致', appDetail.data.ledger.rows.every((r) => {
+    const q = new URL(r.request.url).searchParams;
+    if (r.pid === 'e2e-facebook') return q.get('c') === `linkpro-fb{${r.promotion}}`;
+    if (r.pid === 'e2e-tiktok') return q.get('c') === `linkpro-tk{${r.promotion}}`;
+    return false;
+  }), JSON.stringify(appDetail.data.ledger.rows.slice(0, 3).map((r) => [r.pid, new URL(r.request.url).searchParams.get('c')])).slice(0, 240));
+  ok('明细每行带 pid', appDetail.data.ledger.rows.every((r) => r.pid === 'e2e-facebook' || r.pid === 'e2e-tiktok'), JSON.stringify(appDetail.data.ledger.rows.slice(0, 3).map((r) => r.pid)));
+  ok('明细汇总额外给出按臂、按剧集与按 PID',
+    appDetail.data.summary.byArm?.ctv?.total === 30
+    && appDetail.data.summary.byPromotion?.zshi_11?.total === 30
+    && appDetail.data.summary.byPid?.['e2e-facebook']?.total === 30
+    && appDetail.data.summary.byPid?.['e2e-tiktok']?.total === 10,
+    JSON.stringify({ byArm: appDetail.data.summary.byArm, byPromo: appDetail.data.summary.byPromotion, byPid: appDetail.data.summary.byPid }).slice(0, 300));
   // a TV arm pinned to Tizen must never emit another platform context: the
   // measured recipe is `af_source_platform=tizen` + `category=tv`, and that is
   // the whole reason the shell list is locked
@@ -517,18 +583,26 @@ const api = (base, p, method = 'GET', body) =>
     JSON.stringify(ctvRows.slice(0, 2).map((r) => new URL(r.request.url).searchParams.toString())).slice(0, 240));
 
   // the app can be deleted; its task must still be rerunnable from the frozen
-  // arm templates + drama mix (no library lookup)
+  // arm templates + drama mix + pid pool (no library lookup)
   await api(base, '/api/app-templates/e2e-app', 'DELETE');
   const rerunApp = await api(base, `/api/runs/${appRunId}/rerun`, 'POST', {});
   ok('应用任务可重来（应用已删除也不受影响）', rerunApp.code === 200 && rerunApp.data.run?.stats.total === 40, JSON.stringify(rerunApp.data).slice(0, 240));
-  ok('重来保持原臂与剧集', rerunApp.data.run?.arms?.find((a) => a.arm === 'ctv')?.planned === 30 && rerunApp.data.run?.promotions?.find((p) => p.id === 'zshi_11')?.planned === 30, JSON.stringify(rerunApp.data.run?.arms));
+  ok('重来保持原臂、剧集与 PID', rerunApp.data.run?.arms?.find((a) => a.arm === 'ctv')?.planned === 30 && rerunApp.data.run?.promotions?.find((p) => p.id === 'zshi_11')?.planned === 30 && rerunApp.data.run?.pids?.find((p) => p.id === 'tk')?.planned === 10, JSON.stringify({ arms: rerunApp.data.run?.arms, pids: rerunApp.data.run?.pids }));
   await waitState(rerunApp.data.run?.id, ['finished', 'stopped'], 120);
+
+  // a task without an app is refused: the single-arm library no longer exists
+  const legacyTplRun = await api(base, '/api/runs', 'POST', { templateId: 'whatever', geoList: ['US'], count: 2 });
+  ok('单臂 templateId 任务被拒绝并说明原因', legacyTplRun.code === 400 && /应用模板/.test(legacyTplRun.data.error), JSON.stringify(legacyTplRun.data));
+  const legacyApi = await api(base, '/api/templates');
+  ok('旧单臂模板接口已移除', legacyApi.code === 404, String(legacyApi.code));
 
   // app probe: the arm must be named; an unknown arm is refused before sending
   const pNoArm = await api(base, '/api/app-templates/flickreels/probe', 'POST', {});
   ok('应用试发必须点名臂', pNoArm.code === 400 && /ctv/.test(pNoArm.data.error), JSON.stringify(pNoArm.data));
   const pBadArm = await api(base, '/api/app-templates/flickreels/probe', 'POST', { arm: 'banner' });
   ok('未知臂被拒', pBadArm.code === 400, JSON.stringify(pBadArm.data));
+  const pBadPid = await api(base, '/api/app-templates/flickreels/probe', 'POST', { arm: 'ctv', pid: 'nope' });
+  ok('未知 PID 试发被拒', pBadPid.code === 400 && /PID/.test(pBadPid.data.error), JSON.stringify(pBadPid.data));
 
   // 12. restart persistence: task records survive, live tasks come back as
   // interrupted, ledger rows of finished tasks remain readable

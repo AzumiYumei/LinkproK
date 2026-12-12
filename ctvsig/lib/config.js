@@ -20,7 +20,6 @@ const CONFIG = {
   port: Number(process.env.CTVSIG_PORT) || 8787,
   bind: process.env.CTVSIG_BIND || '127.0.0.1',
   curvesFile: path.join(DATA, 'curves.json'),
-  templatesFile: path.join(DATA, 'templates.json'),
   appTemplatesFile: path.join(DATA, 'app-templates.json'),
   ledgerFile: path.join(DATA, 'ledger.jsonl'),
   runsFile: path.join(DATA, 'runs.json'),
