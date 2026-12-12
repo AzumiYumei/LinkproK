@@ -80,6 +80,21 @@ function hourlyValues(nodes) {
   return out;
 }
 
+/**
+ * Dense samples of the curve over the civil day: `steps` segments from 0 to
+ * 24, so index `i` is hour `i / steps * 24`. The editor and every task chart
+ * draw this same list, so a node at 20.5 shows up at the same x wherever the
+ * curve is rendered.
+ */
+function denseValues(nodes, steps = 48) {
+  const n = Math.max(1, Math.floor(Number(steps) || 48));
+  const out = new Array(n + 1);
+  for (let i = 0; i <= n; i++) {
+    out[i] = Math.max(0, Math.min(1, curveAt(nodes, (i / n) * HOURS)));
+  }
+  return out;
+}
+
 /** Normalized hourly shares (%) for the panel's proportion table. */
 function hourlyShares(nodes) {
   const vals = hourlyValues(nodes);
@@ -115,6 +130,6 @@ function migrateFlatPoints(points) {
 }
 
 module.exports = {
-  curveAt, normalizeNodes, hourlyValues, hourlyShares, nodesFromHours, migrateFlatPoints,
+  curveAt, normalizeNodes, hourlyValues, hourlyShares, denseValues, nodesFromHours, migrateFlatPoints,
   HOURS, MAX_NODES,
 };

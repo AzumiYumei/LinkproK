@@ -201,7 +201,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 6 recordMode 'none': counters complete, rows stay session-only
   const quiet = await api(base, '/api/runs', 'POST', {
-    name: '静默', templateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, days: 0, recordMode: 'none',
+    name: '静默', templateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'none',
   });
   const qid = quiet.data.run?.id;
   await waitState(qid, ['finished', 'stopped']);
@@ -220,7 +220,7 @@ const api = (base, p, method = 'GET', body) =>
   });
   const btid = badTpl.data.row?.id;
   const badRun = await api(base, '/api/runs', 'POST', {
-    name: '判失败', templateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, days: 0, recordMode: 'fail',
+    name: '判失败', templateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, topup: 0, days: 0, recordMode: 'fail',
   });
   const brid = badRun.data.run?.id;
   await waitState(brid, ['finished', 'stopped']);
@@ -241,7 +241,7 @@ const api = (base, p, method = 'GET', body) =>
   });
   const ctid = cacheTpl.data.row?.id;
   const cacheRun = await api(base, '/api/runs', 'POST', {
-    name: '缓存错误页', templateId: ctid, geoMode: 'US', count: 6, concurrency: 3, retries: 0, days: 0, recordMode: 'all',
+    name: '缓存错误页', templateId: ctid, geoMode: 'US', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'all',
   });
   const crid = cacheRun.data.run?.id;
   await waitState(crid, ['finished', 'stopped']);
@@ -377,7 +377,7 @@ const api = (base, p, method = 'GET', body) =>
   });
   const stid = slowTpl.data.row?.id;
   const rslow = await api(base, '/api/runs', 'POST', {
-    name: '断续任务', templateId: stid, geoMode: 'DE', count: 8, concurrency: 2, retries: 0, days: 0,
+    name: '断续任务', templateId: stid, geoMode: 'DE', count: 8, concurrency: 2, retries: 0, topup: 0, days: 0,
   });
   const rslowId = rslow.data.run?.id;
   ok('启动慢任务', rslow.code === 200 && rslow.data.run?.stats.total === 8, JSON.stringify(rslow.data).slice(0, 160));

@@ -43,8 +43,13 @@ function unit(i, key) {
  * 5-minute steps weighted by the curve / local-hours shape, and cumulative
  * rounding turns the weights into a per-span count (`c`). The span list is
  * tiny (days × 288) and is all the zone needs to emit lazily.
+ *
+ * An anchored curve is read on its own anchor clock (`anchorTz`) for every
+ * zone, exactly like `schedule.planTask`: one civil day, one x-axis, the axis
+ * the editor draws. Local mode keeps each zone's own viewing table and clock.
+ * `expect` accumulates the curve's per-anchor-hour count for the chart.
  */
-function buildZones({ countries, weights, n, start, end, curve, tpl }) {
+function buildZones({ countries, weights, n, start, end, curve, tpl, anchored, anchorTz, expect }) {
   const groups = schedule.buildGroups(countries, weights);
   const zones = [];
   for (const g of groups) {
@@ -53,10 +58,9 @@ function buildZones({ countries, weights, n, start, end, curve, tpl }) {
   const zoneW = zones.map((z) => z.w);
   const zoneQ = schedule.maxRemainder(zoneW.map((w) => w * n), n);
 
-  const anchored = curve && (curve.mode === 'preset' || curve.mode === 'custom') && Array.isArray(curve.nodes) && curve.nodes.length >= 2;
   const nodes = anchored ? curve.nodes : null;
   const densityOf = anchored
-    ? (ms, z) => Math.max(0, curveLib.curveAt(nodes, schedule.localHourOf(z.tz, ms)))
+    ? (ms) => Math.max(0, curveLib.curveAt(nodes, schedule.hourFracAt(anchorTz, ms)))
     : (ms, z) => (z.hours[schedule.localHourOf(z.tz, ms)] || 0);
 
   const out = [];
@@ -82,6 +86,8 @@ function buildZones({ countries, weights, n, start, end, curve, tpl }) {
       const target = Math.round((acc / totalW) * q);
       s.c = target - cursor;
       cursor = target;
+      // expected count for this span's anchor-clock hour (the chart's curve)
+      if (expect) expect[schedule.hourAt(anchorTz, (s.lo + s.hi) / 2)] += (q * s.w) / totalW;
     }
     out.push({
       tz: z.tz,
@@ -144,7 +150,8 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
     : list.map(() => 1);
   const d = Math.max(1, Math.floor(Number(days) || 1));
   const base = Number(baseMs) || Date.now();
-  const tzAnchor = schedule.anchorTzFor(list, ws, curve && curve.mode && curve.mode !== 'local' ? curve : null);
+  const anchored = curve && (curve.mode === 'preset' || curve.mode === 'custom') && Array.isArray(curve.nodes) && curve.nodes.length >= 2;
+  const tzAnchor = schedule.anchorTzFor(list, ws, anchored ? curve : null);
 
   // civil range [base, midnight + days), extended like planTask so a late
   // creation still gets a workable span
@@ -163,7 +170,8 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
   // the (possibly reduced) total
   const total = clamped.quota.reduce((a, b) => a + b, 0);
   const effWeights = clamped.quota.slice();
-  const zones = buildZones({ countries: list, weights: effWeights, n: total, start: base, end, curve, tpl });
+  const expect = Array(24).fill(0);
+  const zones = buildZones({ countries: list, weights: effWeights, n: total, start: base, end, curve, tpl, anchored, anchorTz: tzAnchor, expect });
 
   // cumulative country quota for O(log k) geo lookup
   const cum = [];
@@ -326,7 +334,7 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
       }
       lastEmitted = at[want - 1];
     }
-    for (let j = 0; j < want; j++) bins[schedule.localHourOf(tzAt[j], at[j])] += 1;
+    for (let j = 0; j < want; j++) bins[schedule.hourAt(tzAnchor, at[j])] += 1;
     return { at, geo, shell, uidx };
   };
 
@@ -344,6 +352,10 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
     days: bounds.length - 1,
     bounds,
     bins,
+    expect: expect.map((v) => +v.toFixed(2)),
+    // the span skeleton, so the runner can answer "how many are due by now"
+    // without materializing a block
+    zones,
     block,
     countryAt,
     shellFor,

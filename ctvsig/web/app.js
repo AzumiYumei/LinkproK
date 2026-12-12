@@ -21,6 +21,7 @@ let fillSeq = 0;
 let currentTpl = null;
 let lastFocus = null;
 let detailId = null;
+let detailRun = null;
 let detailOffset = 0;
 
 const STATUS_TEXT = { sent: '成功', failed: '判失败', error: '异常' };
@@ -1046,8 +1047,10 @@ function useCurveForTask(c) {
   toast(`已选择曲线「${c.name}」`);
 }
 
-/* edit geometry: canvas maps 0..24 h horizontally and 0..1 vertically */
-const EDIT = { pad: { l: 34, r: 12, t: 14, b: 22 }, h: 230 };
+/* edit geometry: canvas maps 0..24 h horizontally and 0..1 vertically. The
+ * padding comes from CHART so the editor's drag handles land exactly on the
+ * same pixels as the shared renderer's curve. */
+const EDIT = { h: 230 };
 let curveSelected = 0;
 let dragIndex = null;
 
@@ -1055,64 +1058,26 @@ let dragIndex = null;
 function editorMetrics() {
   const canvas = $('#curve-canvas');
   const w = canvas.clientWidth || 600;
-  const plotW = w - EDIT.pad.l - EDIT.pad.r;
-  const plotH = EDIT.h - EDIT.pad.t - EDIT.pad.b;
-  return { w, plotW, plotH, x: (hh) => EDIT.pad.l + (hh / 24) * plotW, y: (v) => EDIT.pad.t + (1 - v) * plotH };
+  const pad = CHART.pad;
+  const plotW = w - pad.l - pad.r;
+  const plotH = EDIT.h - pad.t - pad.b;
+  return { w, plotW, plotH, x: (hh) => pad.l + (hh / 24) * plotW, y: (v) => pad.t + (1 - v) * plotH };
 }
 
 function drawEditor() {
   if (!curveNodes.length) return;
   const canvas = $('#curve-canvas');
-  const { w, plotW, plotH, x, y } = editorMetrics();
+  const { w, x, y } = editorMetrics();
   const dpr = window.devicePixelRatio || 1;
   canvas.width = w * dpr;
   canvas.height = EDIT.h * dpr;
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, EDIT.h);
-  // grid
-  ctx.strokeStyle = '#253040';
-  ctx.fillStyle = '#8496a8';
-  ctx.font = '9px sans-serif';
-  for (let q = 0; q <= 4; q++) {
-    const gy = EDIT.pad.t + (q / 4) * plotH;
-    ctx.beginPath();
-    ctx.moveTo(EDIT.pad.l, gy);
-    ctx.lineTo(EDIT.pad.l + plotW, gy);
-    ctx.stroke();
-    ctx.fillText(`${100 - q * 25}%`, 2, gy + 3);
-  }
-  for (let hh = 0; hh <= 24; hh += 3) {
-    const gx = x(hh);
-    ctx.beginPath();
-    ctx.moveTo(gx, EDIT.pad.t);
-    ctx.lineTo(gx, EDIT.pad.t + plotH);
-    ctx.stroke();
-    ctx.fillText(`${hh}:00`, gx - 8, EDIT.h - 6);
-  }
-  // the curve (sharp, sampled every 5 minutes)
-  ctx.strokeStyle = '#4ea1ff';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  for (let i = 0; i <= 288; i++) {
-    const hh = (i / 288) * 24;
-    const px = x(hh);
-    const py = y(Math.max(0, Math.min(1, curveAt(curveNodes, hh))));
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.stroke();
-  // filled area
-  ctx.fillStyle = 'rgba(78,161,255,0.10)';
-  ctx.beginPath();
-  ctx.moveTo(x(0), y(0));
-  for (let i = 0; i <= 288; i++) {
-    const hh = (i / 288) * 24;
-    ctx.lineTo(x(hh), y(Math.max(0, Math.min(1, curveAt(curveNodes, hh)))));
-  }
-  ctx.lineTo(x(24), y(0));
-  ctx.closePath();
-  ctx.fill();
+  // the curve is drawn by the same renderer as every task chart (dense 0..24
+  // samples over the same axis, 0..100% density), so the editor and the plan
+  // look alike regardless of which surface is showing
+  const shape = curveShape(curveNodes);
+  drawCurveChart(ctx, w, EDIT.h, { shape, mode: 'density', yMax: 1 });
   // handles
   curveNodes.forEach((n, i) => {
     const px = x(n[0]);
@@ -1166,8 +1131,8 @@ function syncEditorFields() {
       const rect = $('#curve-canvas').getBoundingClientRect();
       const px = ev.clientX - rect.left;
       const py = ev.clientY - rect.top;
-      const hh = Math.max(0, Math.min(24, ((px - EDIT.pad.l) / g.plotW) * 24));
-      const v = Math.max(0, Math.min(1, 1 - (py - EDIT.pad.t) / g.plotH));
+      const hh = Math.max(0, Math.min(24, ((px - CHART.pad.l) / g.plotW) * 24));
+      const v = Math.max(0, Math.min(1, 1 - (py - CHART.pad.t) / g.plotH));
       const nn2 = curveNodes[idx];
       nn2[1] = +v.toFixed(3);
       if (idx > 0 && idx < curveNodes.length - 1) {
@@ -1211,8 +1176,8 @@ function removeNode(i) {
     const rect = canvas.getBoundingClientRect();
     const px = ev.clientX - rect.left;
     const py = ev.clientY - rect.top;
-    const hh = ((px - EDIT.pad.l) / g.plotW) * 24;
-    const v = Math.max(0, Math.min(1, 1 - (py - EDIT.pad.t) / g.plotH));
+    const hh = ((px - CHART.pad.l) / g.plotW) * 24;
+    const v = Math.max(0, Math.min(1, 1 - (py - CHART.pad.t) / g.plotH));
     if (hh <= 0.05 || hh >= 23.95) return;
     if (curveNodes.some((n) => Math.abs(n[0] - hh) < 0.05)) return;
     curveNodes.push([+hh.toFixed(2), +v.toFixed(3), 0.5]);
@@ -1570,15 +1535,39 @@ async function refreshCurvePreview() {
   const note = $('#run-curve-note');
   const days = Number($('#run-days').value) || 0;
   const noisePct = Number($('#run-noise').value) || 0;
-  if (days <= 0) {
-    note.textContent = '铺开 0 天：尽快发，曲线只用于对照（不铺开）。';
+  // the same shape list the task will freeze, so the preview and the task's
+  // own chart are the same picture (curve on its anchor clock + planned counts)
+  const picked = sel === 'local' ? null : presets.find((p) => p.id === sel) || curves.find((c) => c.id === sel);
+  const shape = picked ? curveShape(picked.nodes || picked.curve) : null;
+  const paint = (bins, expect, now, label) => {
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || 600;
+    const height = 132;
     canvas.width = w * dpr;
-    canvas.height = 110 * dpr;
+    canvas.height = height * dpr;
     const ctx = canvas.getContext('2d');
-    ctx.scale(dpr, dpr);
-    drawHourBins(ctx, w, 110, Array(24).fill(0), Array(24).fill(0));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // put the curve on the count axis: its peak matches the expected peak, so
+    // "设定曲线" and "计划每小时" are the same line in count units
+    const scale = shape && expect && expect.length ? Math.max(...expect) / Math.max(...shape, 1e-9) : 0;
+    drawCurveChart(ctx, w, height, {
+      shape,
+      scale,
+      now,
+      series: [
+        { values: expect, color: '#9fc3e8', dashed: true },
+        { values: bins, color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
+      ],
+      mode: 'count',
+    });
+    note.textContent = label;
+    const legend = $('#run-curve-legend');
+    legend.innerHTML = shape
+      ? '<i class="ln curve"></i>设定曲线 <i class="ln sent"></i>计划每小时 <i class="ln act"></i>散点落位 <i class="ln now"></i>现在'
+      : '<i class="ln sent"></i>计划每小时 <i class="ln act"></i>散点落位 <i class="ln now"></i>现在（按当地作息，无单一曲线）';
+  };
+  if (days <= 0) {
+    paint(Array(24).fill(0), Array(24).fill(0), null, '铺开 0 天：尽快发，曲线只用于对照（不铺开）。');
     return;
   }
   const noiseNote = noisePct > 0 ? `；噪声 ±${noisePct}%` : '';
@@ -1591,64 +1580,197 @@ async function refreshCurvePreview() {
   try {
     const data = await api(`/api/schedule?${q.toString()}`);
     if (seq !== previewSeq) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 600;
-    canvas.width = w * dpr;
-    canvas.height = 110 * dpr;
-    const ctx = canvas.getContext('2d');
-    ctx.scale(dpr, dpr);
-    drawHourBins(ctx, w, 110, data.bins, Array(24).fill(0));
     let label;
     if (sel === 'local') label = `按涉入国家当地作息`;
     else if (presets.some((p) => p.id === sel)) label = `内置「${presets.find((p) => p.id === sel).name}」`;
     else label = `自定义「${(curves.find((x) => x.id === sel) || {}).name || sel}」`;
     const perDay = (data.perDay || []).map((d) => d.count);
-    note.textContent = `${label} · ${data.tz} · 铺开 ${data.days} 天 · 每天约 ${perDay.join(' / ') || count} 条${noiseNote}。`;
+    // "now" is only meaningful while a plan is live; the preview's clock is
+    // the same anchor zone the task will use
+    const now = data.nowHour != null ? data.nowHour : data.tz ? nowHourIn(data.tz) : null;
+    paint(data.bins, data.expect, now,
+      `${label} · ${data.tz} · 铺开 ${data.days} 天 · 每天约 ${perDay.join(' / ') || count} 条${noiseNote}。`);
   } catch (err) {
     if (seq === previewSeq) note.textContent = `预览失败：${err.message}`;
   }
 }
 
-/**
- * Hour-of-day line chart. `series` is an ordered list of
- * `{ values: number[24], color, fill?, label? }`; all series share one scale so
- * the plan/actual/failed curves are directly comparable. Drawn as smooth
- * polylines (no bars) with a light area under the first series.
- */
-function drawHourLines(ctx, w, h, series, opts = {}) {
-  ctx.clearRect(0, 0, w, h);
-  const all = [];
-  for (const s of series) for (const v of s.values || []) all.push(Number(v) || 0);
-  const max = Math.max(1, ...all);
-  const padL = opts.padL ?? 6;
-  const padR = 6;
-  const padT = 8;
-  const axisH = 16;
-  const plotW = Math.max(1, w - padL - padR);
-  const plotH = Math.max(1, h - padT - axisH);
-  const xOf = (i) => padL + (i / 23) * plotW;
-  const yOf = (v) => padT + plotH - (v / max) * plotH;
+/** The curve as 49 dense samples over 0..24 (same math as lib/curve.js). */
+function curveShape(nodes) {
+  const out = new Array(49);
+  for (let i = 0; i <= 48; i++) out[i] = Math.max(0, Math.min(1, curveAt(nodes, (i / 48) * 24)));
+  return out;
+}
 
-  // faint horizontal grid
-  ctx.strokeStyle = 'rgba(132,150,168,.16)';
-  ctx.lineWidth = 1;
-  for (let g = 0; g <= 3; g++) {
-    const y = padT + (plotH * g) / 3;
+/** Current local hour fraction in `tz` (0..24), for the "now" marker. */
+function nowHourIn(tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
+    }).formatToParts(new Date());
+    const o = Object.fromEntries(parts.filter((p) => p.type !== 'literal').map((p) => [p.type, p.value]));
+    return (Number(o.hour) % 24) + Number(o.minute) / 60;
+  } catch {
+    return null;
+  }
+}
+
+/* ================= charts: one renderer for every curve picture =================
+ *
+ * The editor, the run-page preview, each live card and the task-detail chart all
+ * call `drawCurveChart` with the same data shape:
+ *
+ *   shape   dense 0..24 samples of the curve the task was set to
+ *   series  hourly counts on that same 0..24 clock (plan / actual / fail)
+ *   scale   shape × scale = the curve in signals/hour (count mode)
+ *   now     where "now" sits on the clock (0..24), or null
+ *
+ * so a picture can never come from a different binning than the task itself.
+ * Both axes are labelled: x = anchor clock 0..24, y = signals/hour (or relative
+ * density when a caller only has a shape).
+ */
+const CHART = { pad: { l: 42, r: 10, t: 20, b: 22 }, yTicks: 4 };
+
+/** Nice y-axis max and step (1/2/2.5/5 × 10^n) for count charts. */
+function niceScale(max) {
+  const top = Math.max(1, max);
+  const pow = 10 ** Math.floor(Math.log10(top));
+  for (const m of [1, 2, 2.5, 5, 10]) {
+    const step = pow * m;
+    if (top / step <= CHART.yTicks) return { max: step * Math.ceil(top / step), step };
+  }
+  return { max: pow * 10, step: pow * 2.5 };
+}
+
+/** Short number for axis labels: 1234 → "1.2k". */
+function shortNum(v) {
+  const n = Number(v) || 0;
+  if (Math.abs(n) >= 1e9) return `${+(n / 1e9).toFixed(1)}G`;
+  if (Math.abs(n) >= 1e6) return `${+(n / 1e6).toFixed(1)}M`;
+  if (Math.abs(n) >= 1e3) return `${+(n / 1e3).toFixed(2).replace(/\.?0+$/, '')}k`;
+  return String(Math.round(n * 10) / 10);
+}
+
+/**
+ * Draw one curve chart, in CSS pixels (caller sets the device transform).
+ *
+ * `shape` is scaled by `opts.scale` when given, so the curve and the hourly
+ * counts share one y-axis. In density mode nothing is scaled and y labels read
+ * as percentages of the peak.
+ */
+function drawCurveChart(ctx, w, h, opts = {}) {
+  const { shape, series = [], now = null, scale = 0, mode = 'count', yMax: fixedMax = 0 } = opts;
+  ctx.clearRect(0, 0, w, h);
+  const padL = CHART.pad.l;
+  const padR = CHART.pad.r;
+  const padT = CHART.pad.t;
+  const padB = CHART.pad.b;
+  const plotW = Math.max(1, w - padL - padR);
+  const plotH = Math.max(1, h - padT - padB);
+  const xOf = (hh) => padL + (Math.max(0, Math.min(24, hh)) / 24) * plotW;
+
+  const counts = [];
+  for (const s of series) for (const v of s.values || []) counts.push(Number(v) || 0);
+  // `density` is for surfaces with no count series (the curve editor) and for a
+  // plan with nothing scheduled yet (0 days): then the curve is the subject and
+  // the y axis reads as percentages. A real plan always gets 信号/小时, even in
+  // local-hours mode where there is no frozen shape.
+  const hasCounts = counts.some((v) => v > 0);
+  const density = mode === 'density' || (!hasCounts && !(scale > 0));
+  const shapeMax = shape && shape.length ? Math.max(...shape) * (density ? 1 : scale) : 0;
+  let yMax;
+  if (density) {
+    yMax = fixedMax > 0 ? fixedMax : Math.max(0.0001, shapeMax);
+  } else {
+    yMax = niceScale(fixedMax > 0 ? fixedMax : Math.max(shapeMax, ...counts, 1)).max;
+  }
+  const yOf = (v) => padT + plotH - (Math.max(0, Math.min(yMax, Number(v) || 0)) / yMax) * plotH;
+  const yLabel = density ? (v) => `${Math.round((v / yMax) * 100)}%` : (v) => shortNum(v);
+
+  // horizontal grid + y ticks
+  ctx.font = '9px sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= CHART.yTicks; i++) {
+    const frac = i / CHART.yTicks;
+    const y = padT + plotH - frac * plotH;
+    ctx.strokeStyle = i === 0 ? 'rgba(132,150,168,.42)' : 'rgba(132,150,168,.13)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padL, y);
     ctx.lineTo(padL + plotW, y);
     ctx.stroke();
+    ctx.fillStyle = '#8496a8';
+    ctx.fillText(yLabel(frac * yMax), padL - 5, y);
   }
 
+  // vertical grid + x ticks every 3 hours (edge labels align inward so the
+  // "00:00" and "24:00" glyphs are never clipped by the plot edge)
+  for (let hh = 0; hh <= 24; hh += 3) {
+    const x = xOf(hh);
+    ctx.strokeStyle = hh % 6 === 0 ? 'rgba(132,150,168,.17)' : 'rgba(132,150,168,.07)';
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    ctx.fillStyle = '#8496a8';
+    ctx.textAlign = hh === 0 ? 'left' : hh === 24 ? 'right' : 'center';
+    ctx.fillText(`${String(hh).padStart(2, '0')}:00`, x, padT + plotH + 10);
+  }
+  ctx.textAlign = 'left';
+
+  // the curve, scaled into count units when a scale is given. In count mode
+  // it sits behind the hourly series as a light dashed reference; in density
+  // mode (the editor) it is the subject and gets the bright stroke + fill.
+  if (shape && shape.length > 1) {
+    const k = density ? 1 : scale || 1;
+    const seg = shape.length - 1;
+    ctx.beginPath();
+    for (let i = 0; i <= seg; i++) {
+      const x = xOf((i / seg) * 24);
+      const y = yOf(shape[i] * k);
+      if (i) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    }
+    if (density) {
+      // area under the curve (soft, so the bars/lines on top stay readable)
+      ctx.save();
+      ctx.lineTo(xOf(24), padT + plotH);
+      ctx.lineTo(xOf(0), padT + plotH);
+      ctx.closePath();
+      const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      g.addColorStop(0, 'rgba(78,161,255,.20)');
+      g.addColorStop(1, 'rgba(78,161,255,0)');
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.restore();
+      // stroke the curve itself (rebuild the path; the fill closed it)
+      ctx.beginPath();
+      for (let i = 0; i <= seg; i++) {
+        const x = xOf((i / seg) * 24);
+        const y = yOf(shape[i] * k);
+        if (i) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+      }
+    }
+    ctx.strokeStyle = density ? '#4ea1ff' : 'rgba(122,152,184,.75)';
+    ctx.lineWidth = density ? 2.2 : 1.2;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (!density) ctx.setLineDash([]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // hourly series: one point per clock hour, placed at that hour's middle
   for (const s of series) {
     const vals = s.values || [];
-    if (!vals.some((v) => v > 0)) continue;
+    if (!vals.some((v) => Number(v) > 0)) continue;
     if (s.fill) {
       ctx.beginPath();
-      ctx.moveTo(xOf(0), yOf(vals[0] || 0));
-      for (let i = 1; i < 24; i++) ctx.lineTo(xOf(i), yOf(vals[i] || 0));
-      ctx.lineTo(xOf(23), padT + plotH);
-      ctx.lineTo(xOf(0), padT + plotH);
+      ctx.moveTo(xOf(0), padT + plotH);
+      for (let i = 0; i < vals.length; i++) ctx.lineTo(xOf(i + 0.5), yOf(vals[i]));
+      ctx.lineTo(xOf(vals.length), padT + plotH);
       ctx.closePath();
       const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
       g.addColorStop(0, s.fill);
@@ -1657,9 +1779,9 @@ function drawHourLines(ctx, w, h, series, opts = {}) {
       ctx.fill();
     }
     ctx.beginPath();
-    for (let i = 0; i < 24; i++) {
-      const x = xOf(i);
-      const y = yOf(vals[i] || 0);
+    for (let i = 0; i < vals.length; i++) {
+      const x = xOf(i + 0.5);
+      const y = yOf(vals[i]);
       if (i) ctx.lineTo(x, y);
       else ctx.moveTo(x, y);
     }
@@ -1672,17 +1794,40 @@ function drawHourLines(ctx, w, h, series, opts = {}) {
     if (s.dashed) ctx.setLineDash([]);
   }
 
-  ctx.fillStyle = '#8496a8';
-  ctx.font = '9px sans-serif';
-  for (let i = 0; i < 24; i += 6) ctx.fillText(`${i}:00`, xOf(i) - 6, h - 4);
-}
+  // "now" marker: dashed vertical line + a small clock label
+  if (now != null && Number.isFinite(Number(now))) {
+    const hh = ((Number(now) % 24) + 24) % 24;
+    const x = Math.max(padL + 1, Math.min(padL + plotW - 1, xOf(hh)));
+    ctx.strokeStyle = 'rgba(240,225,90,.85)';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(x, padT, 2.4, 0, Math.PI * 2);
+    ctx.fillStyle = '#f0e15a';
+    ctx.fill();
+    const label = `现在 ${String(Math.floor(hh)).padStart(2, '0')}:${String(Math.round((hh % 1) * 60)).padStart(2, '0')}`;
+    ctx.font = '9px sans-serif';
+    const tw = ctx.measureText(label).width + 8;
+    const tx = Math.max(padL, Math.min(x - tw / 2, padL + plotW - tw));
+    ctx.fillStyle = 'rgba(240,225,90,.16)';
+    ctx.fillRect(tx, padT + 3, tw, 13);
+    ctx.fillStyle = '#f0e15a';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, tx + tw / 2, padT + 9.5);
+  }
 
-/** Back-compat shim: (plan, extra) hour arrays → two line series. */
-function drawHourBins(ctx, w, h, bins, extra) {
-  drawHourLines(ctx, w, h, [
-    { values: bins, color: '#3a5677', fill: 'rgba(78,161,255,.18)' },
-    { values: extra || [], color: '#4ea1ff' },
-  ]);
+  // axis caption (the clock ticks 00:00–24:00 already label the x axis); drawn
+  // above the top tick's row so it cannot collide with the peak y label
+  ctx.fillStyle = '#6f8296';
+  ctx.font = '9px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(density ? '相对密度' : '信号/小时', 2, 5);
+  ctx.textAlign = 'left';
 }
 
 /* live tasks: several may run at once, each with its own hour canvas and
@@ -1774,14 +1919,15 @@ function buildLiveCard(id) {
   const barInner = el('i');
   bar.append(barInner);
   const legend = el('div', 'chart-legend');
-  legend.innerHTML = '<i class="ln plan"></i>预计 <i class="ln sent"></i>已发送 <i class="ln fail"></i>失败';
+  legend.innerHTML = '<i class="ln curve"></i>设定曲线 <i class="ln sent"></i>计划每小时 <i class="ln act"></i>已发 <i class="ln fail"></i>失败 <i class="ln now"></i>现在';
   const canvas = el('canvas');
-  canvas.height = 120;
+  canvas.height = 132;
   const nextLine = el('div', 'meta');
+  const nextHint = el('div', 'meta warn');
   const armLine = el('div', 'meta arm-line');
   const stream = el('ul', 'stream');
-  card.append(head, kpis, armLine, bar, legend, canvas, nextLine, stream);
-  card._ui = { title, cells, barInner, canvas, nextLine, armLine, stream, meta: null };
+  card.append(head, kpis, armLine, bar, legend, canvas, nextLine, nextHint, stream);
+  card._ui = { title, cells, barInner, canvas, nextLine, nextHint, armLine, stream, meta: null };
   return card;
 }
 
@@ -1806,22 +1952,41 @@ function updateLiveCard(card, entry) {
     ui.barInner.style.width = `${(done / Math.max(1, total) * 100).toFixed(1)}%`;
   }
   {
-    // only repaint when the histograms actually moved (progress events fire
-    // every ~400 ms; the canvas is the most expensive part of the card)
-    const sig = `${(run.planBins || []).join(',')}|${(run.actualBins || []).join(',')}|${(run.failBins || []).join(',')}`;
+    // one chart source for every surface: the frozen curve shape (or the
+    // local-hours plan when the curve mode is local), the planned counts, what
+    // landed, what failed, and where "now" sits on the anchor clock
+    const timing = run.timing || {};
+    const shape = run.curveShape || null;
+    const sig = [
+      (run.expectBins || []).join(','),
+      (run.planBins || []).join(','),
+      (run.actualBins || []).join(','),
+      (run.failBins || []).join(','),
+      timing.nowHour == null ? '' : timing.nowHour,
+      shape ? shape.length : 0,
+    ].join('|');
     if (ui._chartSig !== sig) {
       ui._chartSig = sig;
       const dpr = window.devicePixelRatio || 1;
       const w = ui.canvas.clientWidth || 600;
+      const height = 132;
       ui.canvas.width = w * dpr;
-      ui.canvas.height = 120 * dpr;
+      ui.canvas.height = height * dpr;
       const ctx = ui.canvas.getContext('2d');
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawHourLines(ctx, w, 120, [
-        { values: run.planBins || [], color: '#3a5677', dashed: true },
-        { values: run.actualBins || [], color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
-        { values: run.failBins || [], color: '#f0a33a' },
-      ]);
+      const expect = run.expectBins || [];
+      const scale = shape && expect.length ? Math.max(...expect) / Math.max(...shape, 1e-9) : 0;
+      drawCurveChart(ctx, w, height, {
+        shape,
+        scale,
+        now: timing.nowHour,
+        series: [
+          { values: expect, color: '#9fc3e8', dashed: true },
+          { values: run.actualBins || [], color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
+          { values: run.failBins || [], color: '#f0a33a' },
+        ],
+        mode: 'count',
+      });
     }
   }
   const next = entry.nextAt || run.nextAt;
@@ -1829,6 +1994,33 @@ function updateLiveCard(card, entry) {
     ? `下一条信号 ${hhmm(next)}（按当地曲线等待）`
     : (isLive(run.state) ? '等待排程…' : '');
   if (ui.nextLine.textContent !== nextText) ui.nextLine.textContent = nextText;
+  // catch-up status: a late slot is never skipped, it is sent as soon as a
+  // worker frees — say so, with the backlog it is working through
+  const timing = run.timing || {};
+  const lateSec = Math.round((Number(timing.lateMaxMs) || 0) / 1000);
+  let hint = '';
+  if (isLive(run.state)) {
+    if (timing.backlog > 0) {
+      hint = `补发中：还有 ${timing.backlog} 条已到点、正在按并发逐条补发${timing.late ? `（已延迟发出 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`;
+    } else if (timing.late > 0) {
+      hint = `已补发 ${timing.late} 条到点信号（最长延迟 ${lateSec} 秒），发送量不减少`;
+    }
+  }
+  // failures that exhausted retries leave a real gap in delivered volume — say
+  // so here instead of letting 已发 quietly stop short of 预计. Attempt-level
+  // failures are not the gap: landed make-ups close it again.
+  const dl = run.delivery || {};
+  const shortfall = Number(dl.shortfall) || 0;
+  if (shortfall > 0) {
+    const made = Number(dl.topupMade) || 0;
+    const landed = Number(dl.topupOk) || 0;
+    const gap = `缺口 ${shortfall} 条${made ? `（已换设备补发 ${made} 次，成功 ${landed}）` : '（重试耗尽仍失败）'}`;
+    hint = hint ? `${hint}；${gap}` : gap;
+  }
+  if (ui.nextHint) {
+    if (ui.nextHint.textContent !== hint) ui.nextHint.textContent = hint;
+    ui.nextHint.classList.toggle('hidden', !hint);
+  }
   // per-arm counts on an app task (skip the DOM when no arm data arrived)
   if (ui.armLine) {
     const live = Array.isArray(run.arms) ? run.arms : [];
@@ -1966,8 +2158,7 @@ function renderRunsTable(rows) {
     tr.children[5].innerHTML = `<span class="s-ok">${r.stats.sent}</span> / <span class="s-fail">${r.stats.failed + r.stats.error}</span>`;
     const detail = el('button', 'mini', '详情');
     detail.addEventListener('click', () => {
-      $('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'stats'));
-      $('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-stats'));
+      $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'stats'));      $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-stats'));;
       openDetail(r.id);
     });
     const td = el('td');
@@ -2013,6 +2204,7 @@ $('#run-start').addEventListener('click', async () => {
       count: Number($('#run-count').value),
       concurrency: Number($('#run-conc').value),
       retries: Number($('#run-retry').value),
+      topup: Number($('#run-topup').value),
       recordMode: $('#run-record').value,
       taskRows: Number($('#run-rows').value) || 0,
       days: Number($('#run-days').value) || 0,
@@ -2241,11 +2433,34 @@ async function refreshDetail(reset, more = false) {
   const rangeNote = days > 0 && run.rangeStart && run.rangeEnd
     ? `计划区间 ${fmtDate(run.rangeStart)} → ${fmtDate(run.rangeEnd)}`
     : '';
+  const timing = run.timing || {};
+  const lateSec = Math.round((Number(timing.lateMaxMs) || 0) / 1000);
+  // Delivery accounting: `stats.failed` counts *attempts* (a retry that later
+  // succeeds still adds one), so it overstates the gap. `delivery.shortfall`
+  // is planned volume minus delivered volume, with landed make-ups subtracted.
+  const dl = run.delivery || {};
+  const shortfall = Number(dl.shortfall) || 0;
+  const made = Number(dl.topupMade) || 0;
+  const landed = Number(dl.topupOk) || 0;
+  const gapNote = shortfall > 0
+    ? `缺口 ${shortfall} 条（重试耗尽仍失败${made ? `；已换设备补发 ${made} 次，成功 ${landed}` : ''}）`
+    : made > 0
+      ? `失败已补发：换设备补发 ${made} 次，成功 ${landed}${shortfall ? `，仍缺 ${shortfall}` : '，投递量已追平计划'}`
+      : '';
+  const catchUp = timing.backlog > 0
+    ? `补发中：${timing.backlog} 条已到点待发${timing.late ? `（已延迟 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`
+    : timing.late > 0
+      ? `到点信号全部补发（${timing.late} 条延迟发出，最长 ${lateSec} 秒，未跳过）`
+      : '';
   $('#dt-plan-meta').textContent = [
     rangeNote,
     run.perDay && run.perDay.length ? `每天 ${run.perDay.map((d) => d.count).join(' / ')} 条` : '',
+    catchUp,
+    gapNote,
   ].filter(Boolean).join(' · ');
-  drawTaskCurve($('#dt-curve'), run, 130);
+  $('#dt-plan-meta').classList.toggle('warn', Boolean(gapNote));
+  drawTaskCurve($('#dt-curve'), run, 150);
+  detailRun = run;
   fillGeoTable('#dt-geo', sum.byGeo);
   fillArmTable(run, sum.byArm || {});
   fillPromoTable(run, sum.byPromotion || {});
@@ -2374,18 +2589,19 @@ function fillPromoTable(run, by) {
   }
 }
 
-/* planned vs actual vs failed on the 24-hour chart (plan = what the curve
- * scheduled, actual = what the households' own clocks reported, fail = the
- * subset that was judged failed) — three curves on one shared scale */
-function drawTaskCurve(canvas, run, height = 120) {
+/** The task-detail chart: the same picture the live card draws, from the same
+ * snapshot fields (curve shape + counts + now), for a finished or stopped task
+ * as well. */
+function drawTaskCurve(canvas, run, height = 132) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 600;
   canvas.width = w * dpr;
   canvas.height = height * dpr;
   const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, height);
   const plan = run.planBins && run.planBins.length ? run.planBins : Array(24).fill(0);
+  const expect = run.expectBins && run.expectBins.length ? run.expectBins : Array(24).fill(0);
   const actual = run.actualBins && run.actualBins.length ? run.actualBins : Array(24).fill(0);
   const fail = run.failBins && run.failBins.length ? run.failBins : Array(24).fill(0);
   if (run.instant || (!plan.some((v) => v > 0) && !actual.some((v) => v > 0))) {
@@ -2394,11 +2610,21 @@ function drawTaskCurve(canvas, run, height = 120) {
     ctx.fillText(run.instant ? '尽快发模式（未按曲线铺开）' : '等待开始…', 8, height / 2);
     return;
   }
-  drawHourLines(ctx, w, height, [
-    { values: plan, color: '#3a5677', dashed: true },
-    { values: actual, color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
-    { values: fail, color: '#f0a33a' },
-  ]);
+  const shape = run.curveShape || null;
+  const scale = shape && expect.length ? Math.max(...expect) / Math.max(...shape, 1e-9) : 0;
+  const timing = run.timing || {};
+  drawCurveChart(ctx, w, height, {
+    shape,
+    scale,
+    // a live task shows where "now" is; an ended one keeps its last position
+    now: timing.nowHour != null ? timing.nowHour : null,
+    series: [
+      { values: expect, color: '#9fc3e8', dashed: true },
+      { values: actual, color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
+      { values: fail, color: '#f0a33a' },
+    ],
+    mode: 'count',
+  });
 }
 
 /* ---------------- SSE ---------------- */
@@ -2424,6 +2650,8 @@ es.onmessage = (ev) => {
       if (e.pending != null) en.run.pending = e.pending;
       if (e.actualBins) en.run.actualBins = e.actualBins;
       if (e.failBins) en.run.failBins = e.failBins;
+      if (e.expectBins) en.run.expectBins = e.expectBins;
+      if (e.timing) en.run.timing = e.timing;
       if (e.arms) en.run.arms = en.run.arms.map((a) => { const f = e.arms.find((x) => x.arm === a.arm); return f ? { ...a, ...f } : a; });
       if (e.planBins && !(en.run.planBins || []).some((v) => v > 0)) en.run.planBins = e.planBins;
       queueRender();
@@ -2464,6 +2692,24 @@ es.onmessage = (ev) => {
 es.onerror = () => $('#live').classList.remove('on');
 
 boot().catch((err) => toast(`启动失败：${err.message}`, true));
+
+// A resized window (or an orientation change) changes every canvas's CSS width,
+// and the bitmap would otherwise keep stretching. Repaint whichever surface is
+// visible, debounced so a drag-resize does not redraw per pixel.
+let resizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if ($('#tab-curve').classList.contains('on')) drawEditor();
+    if ($('#tab-run').classList.contains('on')) {
+      for (const en of liveRuns.values()) en.ui && (en.ui._chartSig = '');
+      renderLive();
+    }
+    if ($('#tab-stats').classList.contains('on') && detailRun && !$('#task-detail').classList.contains('hidden')) {
+      drawTaskCurve($('#dt-curve'), detailRun, 150);
+    }
+  }, 180);
+});
 
 // 后台轮询：只在对应页签可见时拉取，避免隐藏页签白跑网络与重绘；SSE 已连上
 // 时实时数据由事件推送，这里的 4s 轮询只做兜底对账。

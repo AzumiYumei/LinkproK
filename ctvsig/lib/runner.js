@@ -41,6 +41,7 @@
 const crypto = require('crypto');
 const { sendSignal } = require('./sender');
 const schedule = require('./schedule');
+const curveLib = require('./curve');
 const template = require('./template');
 const streamLib = require('./stream');
 const mix = require('./mix');
@@ -154,19 +155,50 @@ class Run {
     this._stream = null;
     this._base = 0;
     this._win = null;
+    // make-up sends: a planned slot that failed even after its retries is
+    // settled (it can never fire twice), but delivered volume is short. Each
+    // such failure may be replaced by the same arm + drama on a fresh device
+    // placed at the same point of the clock, so the plan's volume is still
+    // reached. `def.topup` is how many replacement rounds a failure may have
+    // (default 1 = every failed slot gets one make-up; 0 turns it off). Total
+    // replacements never exceed `count × topup`.
+    this._topupQueue = [];
+    this._topupData = new Map();
+    this._topupCap = Math.max(0, Math.min(3, Math.floor(Number(this.def.topup ?? 1)) || 0));
+    this._topupMade = 0;
+    this._topupActive = 0;
+    this._topupSeq = 0;
+    // delivery accounting: a *planned slot* that exhausted its retries is a
+    // real shortfall; a make-up that lands erases it again. `stats.failed` is
+    // attempt-level (a retry that eventually succeeds still counted one
+    // failure), so it cannot answer "did the plan's volume arrive".
+    this._failedSlots = 0;
+    this._topupOk = 0;
     // in-flight slot indices live on the instance so a loop generation
     // resumed after a stop still counts pre-stop signals against the
     // concurrency limit; the cursor survives the seam too, so a resumed loop
     // does not rescan millions of already-dispatched slots
     this._active = new Set();
     this._cursor = 0;
-    // planned vs actual distribution over local hours [0..23] (the households'
-    // own clocks) — the same basis the ledger tallies, so plan and actual
-    // are directly comparable on the 24-hour chart
+    // planned vs actual distribution over the anchor clock [0..23] — the same
+    // axis the curve is drawn on (lib/schedule.hourAt), so the curve, the plan
+    // and what has landed are directly comparable on one chart
     this.planBins = Array(24).fill(0);
     this.actualBins = Array(24).fill(0);
-    /** failed + errored sends by the household's local hour (subset of actual) */
+    /** failed + errored sends on the same anchor clock (subset of actual) */
     this.failBins = Array(24).fill(0);
+    // the curve's own count per anchor hour (fractional) — the "设定曲线"
+    // line in count units, computed by the planner from the same spans
+    this.expectBins = Array(24).fill(0);
+    // catch-up accounting: a slot past its planned instant is never dropped.
+    // It fires as soon as concurrency frees up, and these numbers make the
+    // delay visible instead of silent (`due` = expected by now, `backlog` =
+    // already due but still waiting, `behind` = due − settled)
+    this._expectPlan = null;
+    this._lateFired = 0;
+    this._lateMaxMs = 0;
+    this._backlog = 0;
+    this._dueCache = { at: 0, now: 0, value: 0 };
     this._rangeStart = 0;
     this._rangeEnd = 0;
     this._instant = false;
@@ -220,6 +252,7 @@ class Run {
       const curve = this.def.curve || {};
       const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
       const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
+      const tz = mode !== 'local' && schedule.isValidTz(curve.tz) ? curve.tz : null;
       // the arm layout is index-only, so it can be asked about a slot before
       // the streaming plan clamps the total; mobile arms must skip TV shells
       this._makeMixes(n);
@@ -230,7 +263,7 @@ class Run {
         count: n,
         days: defDays,
         baseMs: base,
-        curve: mode === 'local' ? { mode: 'local' } : { mode, tz: curve.tz || null, nodes },
+        curve: mode === 'local' ? { mode: 'local' } : { mode, tz, nodes },
         tpl: shellTpl,
         noise: Math.max(0, Math.min(1, Number(this.def.noise) || 0)),
         mobileSlot,
@@ -245,6 +278,7 @@ class Run {
       this._retries = null;
       this._shell = null;
       this.planBins = plan.bins;
+      this.expectBins = plan.expect ? plan.expect.slice() : Array(24).fill(0);
       this._instant = false;
       this._rangeStart = plan.startMs;
       this._rangeEnd = plan.endMs;
@@ -272,6 +306,7 @@ class Run {
       plan = {
         at: new Float64Array(n).fill(base),
         bins: Array(24).fill(0),
+        expect: Array(24).fill(0),
         instant: true,
         startMs: base,
         endMs: base,
@@ -283,18 +318,20 @@ class Run {
       const curve = this.def.curve || {};
       const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
       const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
+      const tz = mode !== 'local' && schedule.isValidTz(curve.tz) ? curve.tz : null;
       plan = schedule.planTask({
         countries: list,
         weights,
         count: n,
         days: defDays,
         baseMs: base,
-        curve: mode === 'local' ? { mode: 'local' } : { mode, tz: curve.tz || null, nodes },
+        curve: mode === 'local' ? { mode: 'local' } : { mode, tz, nodes },
         noise: Math.max(0, Math.min(1, Number(this.def.noise) || 0)),
       });
     }
     const at = plan.at;
     this.planBins = plan.bins;
+    this.expectBins = plan.expect ? plan.expect.slice() : Array(24).fill(0);
     this._instant = plan.instant;
     this._rangeStart = plan.startMs;
     this._rangeEnd = plan.endMs;
@@ -377,6 +414,9 @@ class Run {
     const app = this.def.appTemplateId
       ? { id: this.def.appTemplateId, name: this.def.appName || this.def.templateName || null }
       : null;
+    const timing = this._timing();
+    const curve = this.def.curve || { mode: 'local' };
+    const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
     return {
       id: this.id,
       name: this.def.name || null,
@@ -403,10 +443,11 @@ class Run {
       startedAt: this.startedAt,
       endedAt: this.endedAt,
       def: this.def,
-      curve: this.def.curve || { mode: 'local' },
+      curve,
       stats: { ...this.stats },
       pending: this._pending,
       planBins: this.planBins.slice(),
+      expectBins: this.expectBins.slice(),
       shellBins: this._shellBins.slice(),
       actualBins: this.actualBins.slice(),
       failBins: this.failBins.slice(),
@@ -418,6 +459,27 @@ class Run {
       instant: this._instant,
       progress: this.stats.total ? +(done / this.stats.total * 100).toFixed(2) : 0,
       nextAt: this.state === 'running' ? this.nextAt : null,
+      // the curve the task was frozen with, as dense 0..24 samples; every
+      // chart (preview, live card, detail) draws this same list, so what the
+      // user set and what the task follows cannot be two different pictures
+      curveShape: this._curveShape(),
+      curveNodes: nodes ? nodes.map((n) => [...n]) : null,
+      // where "now" sits on the curve (anchor clock) and how far the task is
+      // running behind its own plan; `late` slots were sent after their planned
+      // instant (never skipped), `backlog` are due but still waiting on
+      // concurrency — both are 0 when the task keeps up
+      timing,
+      // delivery accounting for the volume question: `failedSlots` are planned
+      // slots that exhausted their retries, `topupMade`/`topupOk` what was
+      // re-sent and delivered on a fresh device, `shortfall` the remaining gap
+      // to the plan (planned volume minus delivered volume)
+      delivery: {
+        failedSlots: this._failedSlots,
+        topupMade: this._topupMade,
+        topupOk: this._topupOk,
+        topupCap: this._topupCap,
+        shortfall: Math.max(0, this._failedSlots - this._topupOk),
+      },
       // streaming tasks report the address-space clamp instead of holding a table
       streaming: Boolean(this._stream),
       capped: Boolean(this._capped),
@@ -426,6 +488,89 @@ class Run {
       // stopped; a released (finished) one cannot
       resumable: this.canResume(),
     };
+  }
+
+  /** The frozen curve as 49 dense samples over its 0..24 axis (null for the
+   * local-hours mode, whose per-hour shape is the plan itself). Computed once
+   * per plan, because every progress snapshot sends it. */
+  _curveShape() {
+    if (this._shapeCache !== undefined) return this._shapeCache;
+    const curve = this.def.curve || {};
+    const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
+    this._shapeCache = nodes ? curveLib.denseValues(nodes, 48) : null;
+    return this._shapeCache;
+  }
+
+  /**
+   * Chart/timing facts on the anchor clock:
+   *   nowHour   where the "now" marker sits (0..24; null after the span)
+   *   due       slots whose planned instant has passed
+   *   backlog   due but not yet settled (fire as soon as a worker frees)
+   *   behind    due − settled, i.e. honest "how far behind the curve"
+   *   late      slots actually sent after their instant
+   *   lateMaxMs longest such delay
+   *   running   the civil span is live right now
+   */  _timing() {
+    const now = Date.now();
+    const live = this.state === 'running' || this.state === 'pending';
+    const inSpan = Boolean(this._rangeStart) && now >= this._rangeStart && now < this._rangeEnd;
+    const settled = this.stats.done;
+    let due = 0;
+    if (this._instant) {
+      due = this._count;
+    } else if (this._at) {
+      // the table is sorted: count everything at or before `now`
+      const at = this._at;
+      let lo = 0;
+      let hi = at.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (at[mid] <= now) lo = mid + 1;
+        else hi = mid;
+      }
+      due = lo;
+    } else if (this._stream) {
+      due = this._streamDue(now);
+    } else {
+      // released (finished/stopped archived) task: its span is over or the
+      // table is gone, so the plan is judged complete
+      due = this.stats.total;
+    }
+    const backlog = Math.max(0, Math.min(this._count, due - settled));
+    return {
+      nowHour: this._tz && this._rangeStart && inSpan ? +schedule.hourFracAt(this._tz, now).toFixed(3) : null,
+      due,
+      backlog: live ? backlog : 0,
+      behind: live ? backlog : 0,
+      late: this._lateFired,
+      lateMaxMs: Math.round(this._lateMaxMs),
+      running: live && inSpan,
+    };
+  }
+
+  /** Slots whose planned instant has passed, for the streaming planner. The
+   * spans are monotone in time, so a prefix walk answers this; a small cache
+   * keeps the 400 ms progress path from re-walking the span skeleton. */
+  _streamDue(now) {
+    const p = this._stream;
+    if (!p || !p.zones) return this.stats.total;
+    const cached = this._dueCache;
+    if (cached.at === p && now - cached.now < 5000) return cached.value;
+    let due = 0;
+    for (const z of p.zones) {
+      for (const s of z.spans) {
+        if (s.lo >= now) break;
+        if (s.hi <= now) {
+          due += s.c;
+          continue;
+        }
+        // partial span: assume a uniform share of its count has matured
+        due += Math.round((s.c * (now - s.lo)) / Math.max(1, s.hi - s.lo));
+        break;
+      }
+    }
+    this._dueCache = { at: p, now, value: due };
+    return due;
   }
 
   /** Request a stop. Idempotent for a task that is not live: a second call
@@ -472,14 +617,19 @@ class Run {
     const now = Date.now();
     if (!force && now - this._lastProgress < PROGRESS_MS) return;
     this._lastProgress = now;
-    // carry the hour histograms so a live card's chart updates with progress
-    // instead of waiting for the 4 s /api/runs poll (3 × 24 small numbers)
+      // carry the hour histograms so a live card's chart updates with progress
+      // instead of waiting for the 4 s /api/runs poll (3 × 24 small numbers)
     this._event('progress', {
       stats: { ...this.stats },
       pending: this._pending,
       planBins: this.planBins,
+      expectBins: this.expectBins,
       actualBins: this.actualBins,
       failBins: this.failBins,
+      // "now" on the curve + catch-up status, so the marker moves with the
+      // 400 ms progress tick instead of the slow poll
+      timing: this._timing(),
+      now: new Date().toISOString(),
       arms: this.armTpls.map((t, i) => ({
         arm: t.arm || `arm${i}`,
         planned: this._armQuota[i] || 0,
@@ -561,9 +711,22 @@ class Run {
   }
 
   async _fire(i, data) {
-    const { geo, shell, idx, seed } = data || this._slotData(i);
-    const armIdx = this._armOf(i);
-    const tpl = this.armTpls[armIdx] || this.tpl;
+    const desc = data || this._slotData(i);
+    const { geo, shell, idx } = desc;
+    // A make-up send is not a planned slot: it carries its own template/drama
+    // and a distinct seed, and must not move the per-drama settlement counts.
+    // The flag is explicit because a make-up's id is a negative number, which
+    // `Number.isFinite` cannot distinguish from a planned index.
+    const isTopup = desc.topup === true;
+    const armIdx = isTopup ? Math.max(0, this.armTpls.indexOf(desc.tpl)) : this._armOf(i);
+    const tpl = desc.tpl || this.armTpls[armIdx] || this.tpl;
+    // make-up sends use a distinct seed, so the SDK mints a different household
+    // (a replacement on the dead device would reproduce the failure). Planned
+    // slots keep the streaming seed / synthetic flat-mode behaviour. The seed
+    // must be a number: the SDK's enumerator expects a 32-bit integer.
+    const deviceSeed = isTopup ? desc.seed : this._stream ? desc.seed : undefined;
+    // `key` feeds the marker/drama hash; make-ups use a value outside the plan
+    const key = isTopup ? -(1000001 + Number(desc.topupIdx || 0)) : i;
     // the device, and its one-shot markers, are made once per slot and reused
     // by every retry of it: a retry is the same household knocking again. The
     // entry lives in `_markers` only from here until the slot is done (or
@@ -586,13 +749,13 @@ class Run {
           ip,
           ipSource: !this.pool ? undefined : ip ? 'pool' : 'synthetic-dup',
           index: idx,
-          deviceSeed: this._stream ? seed : undefined,
+          deviceSeed,
           key: this._key,
         });
         reserved = undefined;
         // born here, goes when the slot settles (or when the loop folds it
         // away on an unexpected exit) — a retry is the same household
-        slot = { ...newMarkers(tpl, i, this._key, this._promoPick(i, tpl)), identity };
+        slot = { ...newMarkers(tpl, key, this._key, desc.promo !== undefined ? desc.promo : this._promoPick(i, tpl)), identity };
         this._markers.set(i, slot);
       }
       identity = slot.identity;
@@ -611,10 +774,21 @@ class Run {
       if (identity) localHour = schedule.localHourOf(identity.tz);
     }
 
-    // actual histogram over the household's own clock; failures split out so
-    // the panel can plot sent vs failed over the day
-    this.actualBins[localHour]++;
-    if (!out.ok) this.failBins[localHour]++;
+    // histograms on the anchor clock — the same axis the curve is drawn on, so
+    // the chart's plan/actual/fail lines really sit over the curve the user
+    // set (the household's own `localHour` still goes to the ledger row)
+    const anchorHour = identity && this._tz ? schedule.hourAt(this._tz, Date.now()) : localHour;
+    this.actualBins[anchorHour]++;
+    if (!out.ok) this.failBins[anchorHour]++;
+    // a make-up has no planned instant to be late against
+    const plannedAt = isTopup ? NaN : this._at ? this._at[i] : NaN;
+    if (Number.isFinite(plannedAt) && plannedAt < Date.now()) {
+      const late = Date.now() - plannedAt;
+      if (late > 500) {
+        this._lateFired++;
+        if (late > this._lateMaxMs) this._lateMaxMs = late;
+      }
+    }
     if (out.ok) this._armSent[armIdx]++;
     else if (out.status === 'failed') this._armFailed[armIdx]++;
     else this._armError[armIdx]++;
@@ -674,14 +848,14 @@ class Run {
       promotion: promo ? promo.id : null,
     });
 
-    if (!out.ok && !this._stream && this._retries[i] < this._maxRetries) {
+    if (!out.ok && !isTopup && !this._stream && this._retries[i] < this._maxRetries) {
       // parked: the retry re-announces the same device and markers later
       this._retries[i]++;
       this._at[i] = Date.now() + 400;
       return 'retry';
     }
     // streaming retry: count the attempt and re-park (the loop owns the timing)
-    if (!out.ok && this._stream) {
+    if (!out.ok && !isTopup && this._stream) {
       const n = (this._retryCount && this._retryCount.get(i)) || 0;
       if (n < this._maxRetries) {
         if (!this._retryCount) this._retryCount = new Map();
@@ -694,10 +868,82 @@ class Run {
     // the drama count is a settlement count, not an attempt count: a slot that
     // is retried announced the same drama repeatedly, and counting each attempt
     // would make 已发 exceed the planned quota
-    const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
-    if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
+    if (!isTopup) {
+      const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
+      if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
+      if (!out.ok) this._failedSlots++;
+    } else if (out.ok) {
+      this._topupOk++;
+    }
     this._markers.delete(i);
+    // a failed send gets a make-up chance: same arm and drama, fresh device,
+    // placed at the failure's own anchor hour so the make-up keeps the planned
+    // time-shape instead of bunching up at the end of the task. A make-up that
+    // fails again may itself be replaced while the round budget lasts, so
+    // `topup: 2` really means "two more tries", not a silent single pass.
+    if (!out.ok) {
+      const round = (Number(desc.topupRound) || 0) + 1;
+      if (round <= this._topupCap) this._queueTopup(tpl, slot, geo, shell, identity, anchorHour, round);
+    }
     return 'done';
+  }
+
+  /**
+   * Schedule one make-up send for a send that failed even after its retries.
+   *
+   * The failed planned slot itself is settled — it can never fire again, so
+   * `done`, `total` and the progress bar keep meaning "planned slots settled".
+   * A replacement rides beside the table on a *fresh* device (re-announcing the
+   * dead household would just reproduce the failure), with the same arm and
+   * drama so the task's mix does not shift, and counts only towards `sent` —
+   * which is what "delivered volume still reached the plan" means.
+   *
+   * Bounded by `count × topup` total replacements and by `topup` rounds per
+   * chain, so a permanently broken endpoint cannot loop forever.
+   */
+  _queueTopup(tpl, slot, geo, shell, identity, hour, round = 1) {
+    if (!(this._topupCap > 0)) return;
+    if (round > this._topupCap) return;
+    if (this._topupMade >= this._count * this._topupCap) return;
+    const idx = this._topupSeq++;
+    this._topupMade++;
+    // arm comes from the failed slot's own template; the drama too, so a
+    // make-up cannot shift the task's per-drama mix
+    const data = {
+      geo: identity ? identity.geo : geo,
+      shell: (tpl.kind || 'ctv') === 'mobile' ? null : shell,
+      idx: null,
+      topup: true,
+      topupIdx: idx,
+      // A distinct *numeric* seed is what makes the replacement a different
+      // household; reusing the slot index would reproduce the same IP/device,
+      // and the SDK requires a number here (a string is rejected outright).
+      // The offset keeps make-up seeds out of the plan's [0, count) range.
+      seed: (0x40000000 + (idx >>> 0)) | 0,
+      hour,
+      tpl,
+      promo: slot && slot.promo ? slot.promo : null,
+      // which make-up round this is (1..topup), so a failure can be replaced
+      // again while the budget lasts, and the count is visible in the snapshot
+      topupRound: round,
+    };
+    this._topupData.set(idx, data);
+    this._topupQueue.push(idx);
+  }
+
+  /** Launch queued make-up sends while concurrency is free. Each one is its own
+   * pseudo-slot id (`-1 - n`) so the marker map, the retry state and the stream
+   * row can all address it without touching the planned table. */
+  _drainTopups(launch, active, limit) {
+    while (this._topupQueue.length && active.size < limit) {
+      const idx = this._topupQueue.shift();
+      const data = this._topupData.get(idx);
+      this._topupData.delete(idx);
+      if (!data) continue;
+      const id = -1 - idx;
+      this._topupActive++;
+      launch(id, false, data);
+    }
   }
 
   /** Main loop: one dispatcher, parked on a timer until the next slot matures.
@@ -727,12 +973,23 @@ class Run {
     // already-dispatched slots.
     let cursor = this._cursor;
 
-    const launch = (i, fromRetry) => {
+    const launch = (i, fromRetry, data) => {
+      // a make-up send (negative id) has no row in the planned table: it is
+      // settled by decrementing its own counter, never `stats.done`
+      const topup = i < 0;
       active.add(i);
-      this._fire(i)
+      this._fire(i, data)
         .then((outcome) => {
+          if (topup) {
+            this._topupActive--;
+            return;
+          }
           if (outcome === 'retry') {
             st[i] = RETRY;
+            // a retry parks back on the same list. A `fromRetry` slot keeps its
+            // existing entry (updating it here would make the pass below drop
+            // it, because the state is checked again after the pass), so a
+            // repeated failure would be stranded forever with no timer.
             if (!fromRetry) retryList.push(i);
           } else {
             st[i] = DONE;
@@ -741,6 +998,12 @@ class Run {
           }
         })
         .catch(() => {
+          if (topup) {
+            this._topupActive--;
+            this.stats.error++;
+            this._markers.delete(i);
+            return;
+          }
           st[i] = DONE;
           this.stats.done++;
           this.stats.error++;
@@ -781,7 +1044,12 @@ class Run {
         }
         retryList.length = w;
         this._cursor = cursor; // saved for a possible resume
-        if (!this._pending && active.size === 0) return;
+        // make-up sends: replacements for planned slots that failed for good.
+        // They fire as soon as a worker frees (there is no plan instant to wait
+        // for). `!this._pending` keeps the tail honest: the loop only exits once
+        // every planned slot settled AND the make-up queue is empty/done.
+        this._drainTopups(launch, active, limit);
+        if (!this._pending && active.size === 0 && !this._topupActive && !this._topupQueue.length) return;
         let next = cursor < n ? at[cursor] : Infinity;
         for (const i of retryList) if (at[i] < next) next = at[i];
         this.nextAt = next === Infinity ? null : next;
@@ -847,10 +1115,15 @@ class Run {
     const nudge = () => { if (wake) { const w = wake; wake = null; w(); } };
 
     const launch = (i, data) => {
+      const topup = i < 0;
       active.add(i);
-      inFlight.set(i, data);
+      if (!topup) inFlight.set(i, data);
       this._fire(i, data)
         .then((outcome) => {
+          if (topup) {
+            this._topupActive--;
+            return;
+          }
           if (outcome === 'retry') {
             parked.set(i, { data, atMs: Date.now() + 400 });
           } else {
@@ -860,6 +1133,12 @@ class Run {
           }
         })
         .catch(() => {
+          if (topup) {
+            this._topupActive--;
+            this.stats.error++;
+            this._markers.delete(i);
+            return;
+          }
           this.stats.done++;
           this.stats.error++;
           this._pending--;
@@ -894,7 +1173,10 @@ class Run {
           launch(cursor - 1, data);
         }
         this._cursor = cursor;
-        if (!this._pending && active.size === 0 && parked.size === 0) return;
+        // make-up sends ride the same ceiling: they only fire when a worker is
+        // free, and the loop stays alive until their queue has drained
+        this._drainTopups(launch, active, limit);
+        if (!this._pending && active.size === 0 && parked.size === 0 && !this._topupActive && !this._topupQueue.length) return;
         // next wake: earliest of the next due slot or a parked retry
         let next = Infinity;
         if (cursor < n) {

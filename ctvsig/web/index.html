@@ -61,6 +61,7 @@
         <div class="row">
           <label>并发<input id="run-conc" type="number" min="1" max="400" value="24"></label>
           <label>失败重试<input id="run-retry" type="number" min="0" max="5" value="1"></label>
+          <label>失败补发<input id="run-topup" type="number" min="0" max="3" value="1" title="重试耗尽仍失败的槽，换新设备补发几次（每个失败槽最多补发这么多次），让实发量追平计划；0 = 不补发"></label>
         </div>
         <div class="row">
           <label>铺开天数<input id="run-days" type="number" min="0" max="30" step="1" value="1" title="按地区当地民用日铺开：从创建时刻起算的整整 N 天，N=0 表示尽快发（不铺开）"></label>
@@ -78,10 +79,11 @@
           </select></label>
         </div>
         <div class="curve-box">
-          <canvas id="run-curve-canvas" height="110"></canvas>
+          <canvas id="run-curve-canvas" height="132"></canvas>
+          <div class="chart-legend" id="run-curve-legend"></div>
           <p class="hint" id="run-curve-note"></p>
         </div>
-        <p class="hint" id="run-hint">任务按所选曲线在地区当地时钟上铺开信号：曲线横轴是当地 0–24 点，创建时快照冻结，之后改曲线不影响已建任务。铺开天数从创建时刻起算；填 0 表示尽快发。多条任务可同时进行。</p>
+        <p class="hint" id="run-hint">任务按所选曲线在曲线锚定时区的当地时钟上铺开信号：横轴是当地 0–24 点，纵轴是每小时信号数。创建时快照冻结，之后改曲线不影响已建任务。铺开天数从创建时刻起算；填 0 表示尽快发。多条任务可同时进行。</p>
         <div class="row">
           <button id="run-start" class="primary">开始任务</button>
         </div>
@@ -109,7 +111,7 @@
       <div class="card">
         <div class="row between">
           <h2>曲线编辑</h2>
-          <span class="hint" id="curve-axis-hint">横轴＝当地 0–24 点，纵轴＝相对密度</span>
+          <span class="hint" id="curve-axis-hint">横轴＝当地 0–24 点，纵轴＝相对密度（0–100%）；与任务图的「设定曲线」是同一条</span>
         </div>
         <div class="curve-editor">
           <canvas id="curve-canvas" height="230"></canvas>
@@ -313,10 +315,10 @@
         </div>
         <div class="meta" id="dt-meta"></div>
         <div class="row between">
-          <h3>计划 vs 已发送 vs 失败（按当地小时）</h3>
-          <span class="hint"><i class="swatch plan"></i>预计 <i class="swatch act"></i>已发送 <i class="swatch fail"></i>失败 · 横轴＝涉入地区的当地 0–23 时</span>
+          <h3>设定曲线 vs 计划每小时 vs 已发 vs 失败（锚定时区当地时刻）</h3>
+          <span class="hint"><i class="swatch plan"></i>设定曲线 <i class="swatch sent"></i>计划每小时 <i class="swatch act"></i>已发 <i class="swatch fail"></i>失败 · <i class="swatch now"></i>现在 · 横轴＝当地 0–24 时，纵轴＝每小时信号数</span>
         </div>
-        <canvas id="dt-curve" height="130"></canvas>
+        <canvas id="dt-curve" height="150"></canvas>
         <div class="meta" id="dt-plan-meta"></div>
         <div class="grid2">
           <div>

@@ -454,6 +454,9 @@ function startRun(rawDef) {
       days,
       recordMode,
       taskRows,
+      // make-up sends after retries are exhausted (default 1 pass). Clamped here
+      // so a rerun or API call cannot ask for an unbounded loop.
+      topup: Math.max(0, Math.min(3, Math.floor(Number(def.topup ?? 1)) || 0)),
       concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
       timeout: CONFIG.timeout,
     },
@@ -932,6 +935,12 @@ async function route(req, res, url) {
         curve: saved ? saved.id : null,
         noise,
         bins: plan.bins,
+        // the same two numbers a task's snapshot carries, so the preview and
+        // the task detail chart are built from one source and look the same
+        expect: plan.expect,
+        instant: plan.instant,
+        // burst mode has no civil span, so there is no "now" on the clock
+        nowHour: plan.instant ? null : +schedule.hourFracAt(plan.tz, Date.now()).toFixed(3),
         perDay: plan.perDay.map((d) => ({ start: new Date(d.start).toISOString(), end: new Date(d.end).toISOString(), count: d.count })),
         rangeStart: new Date(plan.startMs).toISOString(),
         rangeEnd: new Date(plan.endMs).toISOString(),

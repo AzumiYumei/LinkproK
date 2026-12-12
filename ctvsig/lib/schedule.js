@@ -109,6 +109,11 @@ function localHourOf(tz, ms = Date.now()) {
   return clockOf(tz, ms).h;
 }
 
+/** Local clock as a fraction of the day (e.g. 20.25 = 20:15 local). */
+function localHourFrac(tz, ms = Date.now()) {
+  return clockOf(tz, ms).hf;
+}
+
 // micro-cache: planners ask the same zone repeatedly for nearby instants
 const _clock = new Map();
 function clockOf(tz, ms) {
@@ -125,6 +130,36 @@ function clockOf(tz, ms) {
 function offsetMs(tz, ms) {
   const p = tzParts(tz, ms);
   return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000;
+}
+
+// Offset per 5-minute bucket: a DST jump happens on a bucket edge, so within
+// one bucket the offset is constant. Binning a multi-million-slot table by the
+// anchor clock then costs one Intl call per bucket, not per slot.
+const OFF_BUCKET_MS = 300 * 1000;
+const _offCache = new Map();
+function offsetAt(tz, ms) {
+  const b = Math.floor(ms / OFF_BUCKET_MS);
+  const key = `${tz}|${b}`;
+  let v = _offCache.get(key);
+  if (v === undefined) {
+    v = offsetMs(tz, ms);
+    if (_offCache.size > 8192) _offCache.clear();
+    _offCache.set(key, v);
+  }
+  return v;
+}
+
+/** Anchor-clock hour [0..24) of `ms` — the clock the curve is read against,
+ * and therefore the x-axis of every curve chart. */
+function hourAt(tz, ms) {
+  const local = ms + offsetAt(tz, ms);
+  return Math.floor((((local % DAY_MS) + DAY_MS) % DAY_MS) / HOUR_MS);
+}
+
+/** Anchor-clock day fraction (20.25 = 20:15) — where the "now" marker sits. */
+function hourFracAt(tz, ms) {
+  const local = ms + offsetAt(tz, ms);
+  return (((local % DAY_MS) + DAY_MS) % DAY_MS) / HOUR_MS;
 }
 
 /**
@@ -269,11 +304,13 @@ function pickShell(tpl, cc, withFallback = false, random = Math.random) {
 }
 
 /**
- * Anchor zone for civil-day bounds: a single country's primary zone; for a
- * multi-country list the heaviest country's; else the curve's own zone when it
- * has one; else UTC. Weight order only, no randomness, so it is stable.
+ * Anchor zone for civil-day bounds and for reading the curve: a curve that
+ * names its own zone is read on *that* clock (the editor's 锚定时区 — this is
+ * what the user drew against), else the heaviest country's primary zone, else
+ * UTC. Weight order only, no randomness, so it is stable.
  */
 function anchorTzFor(countries, weights, cv) {
+  if (cv && isValidTz(cv.tz)) return cv.tz;
   const list = countries && countries.length ? countries : [];
   let cc = list[0] || null;
   if (list.length > 1 && Array.isArray(weights) && weights.length === list.length) {
@@ -288,7 +325,6 @@ function anchorTzFor(countries, weights, cv) {
   }
   const tz = primaryZone(cc);
   if (tz && isValidTz(tz)) return tz;
-  if (cv && isValidTz(cv.tz)) return cv.tz;
   return 'UTC';
 }
 
@@ -381,9 +417,10 @@ function boundedJitter(at, strength, lower, end, rng) {
  *   random     injectable RNG for tests
  *
  * Returns:
- *   at      Float64Array — slot times, sorted
- *   bins    number[24]   — planned counts by each zone's own clock (the
- *                          households' local hours, same basis as the ledger)
+ *   at       Float64Array — slot times, sorted
+ *   bins     number[24]   — planned counts on the anchor clock (chart x-axis)
+ *   expect   number[24]   — the curve's own share of `count` per anchor hour,
+ *                           fractional: the target the plan rounds toward
  *   instant burst mode?
  *   startMs/endMs        — the civil range
  *   tz      anchor zone (null in burst mode)
@@ -397,12 +434,13 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
   }
   const at = new Float64Array(Math.max(0, n));
   const bins = Array(24).fill(0);
+  const expect = Array(24).fill(0);
   const base = Number(baseMs) || Date.now();
   const d = Math.max(0, Math.floor(Number(days) || 0));
-  if (!n) return { at, bins, instant: false, startMs: base, endMs: base, tz: null, days: d, perDay: [] };
+  if (!n) return { at, bins, expect, instant: false, startMs: base, endMs: base, tz: null, days: d, perDay: [] };
   if (d <= 0) {
     at.fill(base);
-    return { at, bins, instant: true, startMs: base, endMs: base, tz: null, days: 0, perDay: [] };
+    return { at, bins, expect, instant: true, startMs: base, endMs: base, tz: null, days: 0, perDay: [] };
   }
 
   const anchored = cv && (cv.mode === 'preset' || cv.mode === 'custom') && Array.isArray(cv.nodes) && cv.nodes.length >= 2;
@@ -419,8 +457,11 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
     end = addCivilDays(tzAnchor, mid0, dayCount);
   }
 
-  // zones with weights; anchored modes use the curve for every zone clock,
-  // local mode uses each country pack's own viewing table
+  // zones with weights; anchored modes read the curve on the anchor clock for
+  // every zone (one civil day, one x-axis — what the editor draws), while local
+  // mode reads each zone's own viewing table at that zone's own clock and lets
+  // each zone end at its own midnight (otherwise zones west of the anchor lose
+  // their last evening and the plan's tail sags away from the curve)
   const groups = buildGroups(countries, weights);
   const zones = [];
   for (const g of groups) for (const z of g.zones) zones.push({ tz: z.tz, w: g.share * z.w, hours: anchored ? null : z.hours });
@@ -429,7 +470,7 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
 
   const nodes = anchored ? cv.nodes : null;
   const densityOf = anchored
-    ? (ms, z) => Math.max(0, curve.curveAt(nodes, clockOf(z.tz, ms).hf))
+    ? (ms) => Math.max(0, curve.curveAt(nodes, hourFracAt(tzAnchor, ms)))
     : (ms, z) => (z.hours[clockOf(z.tz, ms).h] || 0);
 
   // per-zone placement into its own quota segment of the final table
@@ -453,7 +494,9 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
       throw new Error(`所选地区在计划时段内曲线权重为零（${z.tz}）：请换曲线或时区`);
     }
     // cumulative rounding + uniform placement inside each span; per-span sort
-    // keeps the segment sorted without a full pass later
+    // keeps the segment sorted without a full pass later. The same span weight
+    // is the curve's expected count for that clock hour — one number per hour,
+    // so the chart's "expected" line and the binning always agree.
     let acc = 0;
     let cursor = 0;
     let i = offset;
@@ -462,11 +505,12 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
       const target = Math.round((acc / totalW) * q);
       const c = target - cursor;
       cursor = target;
+      const mid = (lo + hi) / 2;
+      const h = hourAt(tzAnchor, mid);
+      expect[h] += (q * w) / totalW;
       if (c <= 0) continue;
       for (let j = 0; j < c; j++) at[i++] = lo + random() * (hi - lo);
       at.subarray(i - c, i).sort();
-      const mid = (lo + hi) / 2;
-      const h = clockOf(z.tz, mid).h;
       bins[h] += c;
     }
     offset += q;
@@ -476,7 +520,7 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
   at.sort();
   if (strength > 0) boundedJitter(at, strength, start, end, random);
 
-  // per-civil-day buckets
+  // per-civil-day buckets (anchor clock)
   const bounds = [mid0];
   while (bounds[bounds.length - 1] < end) bounds.push(addCivilDays(tzAnchor, bounds[bounds.length - 1], 1));
   const perDay = [];
@@ -490,7 +534,17 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
     perDay.push({ start: bounds[j], end: bounds[j + 1], count: c });
   }
 
-  return { at, bins, instant: false, startMs: start, endMs: end, tz: tzAnchor, days: bounds.length - 1, perDay };
+  return {
+    at,
+    bins,
+    expect: expect.map((v) => +v.toFixed(2)),
+    instant: false,
+    startMs: start,
+    endMs: end,
+    tz: tzAnchor,
+    days: bounds.length - 1,
+    perDay,
+  };
 }
 
 /** Unique households the SDK can enumerate for `cc` (0 when unknown). */
@@ -552,7 +606,7 @@ function clampQuota(weights, caps, n) {
 }
 
 module.exports = {
-  planTask, localHourOf, isValidTz, civilMidnight, dayBounds, addCivilDays,
+  planTask, localHourOf, localHourFrac, hourAt, hourFracAt, isValidTz, civilMidnight, dayBounds, addCivilDays,
   anchorTzFor, boundedJitter, buildGroups, primaryZone, maxRemainder, HOUR_MS,
   pickShell, shellsOf, capacityOf, clampQuota, MIN_SPAN_MS, sdk,
 };

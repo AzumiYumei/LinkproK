@@ -661,7 +661,7 @@ check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复'
     });
     const l = new Ledger(path.join(tmp, 'stream.jsonl'));
     const run = new Run({
-      def: { name: 'stream', count: 200, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'all', taskRows: 5000 },
+      def: { name: 'stream', count: 200, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'all', taskRows: 5000 },
       template: t, identities: new IdentityStore(), ledger: l, onEvent: () => {},
     });
     run.prepare();
@@ -1162,8 +1162,7 @@ check('应用模板：空剧集池时绑定剧集的臂会被拒绝，不绑定�
   }
 });
 
-check('应用模板：剧集“已发”按槽位结算，重试不重复计数', async () => {
-  const { Run } = require('../lib/runner');
+check('应用模板：剧集“已发”按槽位结算，重试不重复计数', async () => {  const { Run } = require('../lib/runner');
   const app = appTemplate.normalizeApp({
     id: 'retryapp', name: '重试应用',
     arms: { ctv: { url: 'http://127.0.0.1:1/ok', kind: 'ctv', query: [['c', '{{promo_c}}']], expect: EMPTY } },
@@ -1177,7 +1176,7 @@ check('应用模板：剧集“已发”按槽位结算，重试不重复计数'
     { id: 'r2', weight: 1 },
   ]);
   const run = new Run({
-    def: { name: 'retry', appTemplateId: 'retryapp', count: 6, geoList: ['US'], geoWeights: [1], retries: 1, days: 0, concurrency: 6, timeout: 1000, recordMode: 'none' },
+    def: { name: 'retry', appTemplateId: 'retryapp', count: 6, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 0, concurrency: 6, timeout: 1000, recordMode: 'none' },
     template: appTemplate.armRunnerTemplate(app, 'ctv', pool),
     arms: [appTemplate.armRunnerTemplate(app, 'ctv', pool)],
     armWeights: { ctv: 1 },
@@ -1193,6 +1192,136 @@ check('应用模板：剧集“已发”按槽位结算，重试不重复计数'
   const actual = snap.promotions.reduce((a, p) => a + p.actual, 0);
   assert.strictEqual(actual, 6, `已发按槽位结算，重试不翻倍：actual=${actual}`);
   assert.deepStrictEqual(snap.promotions.map((p) => p.planned), [3, 3]);
+});
+
+/* --- 14b. delivery top-up: a slot that fails for good is replaced once on a
+ * fresh device, so delivered volume still reaches the plan; a permanently
+ * failing endpoint cannot loop (bounded by count × topup) --- */
+check('失败补发：新设备补一次、有界、投递量追平计划', async () => {
+  const { Run } = require('../lib/runner');
+  // The fixture is not listening while queued checks run, so this check brings
+  // up its own endpoint: it judges by a header the sender sets per attempt, so
+  // a make-up sees a different answer than the original slot.
+  const http = require('http');
+  const hits = [];
+  const srv = http.createServer((req, res) => {
+    const ip = req.headers['x-forwarded-for'] || '';
+    hits.push(ip);
+    res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'Miss from cloudfront' });
+    res.end(JSON.stringify({ status: 'OK' }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const base = `http://127.0.0.1:${port}/ok`;
+  const tpl = template.normalize({
+    name: 'topup',
+    url: base,
+    query: [['cc', '{{geo}}']],
+    successStatus: 200,
+    successJson: { status: 'OK' },
+    expect: EMPTY,
+  });
+  // make the first attempt of every slot fail: `firstIp` marks the identities
+  // minted for planned slots, so the endpoint answers 400 to exactly those
+  const firstIps = new Set();
+  const failing = (ip) => firstIps.has(ip);
+  srv.removeAllListeners('request');
+  srv.on('request', (req, res) => {
+    const ip = req.headers['x-forwarded-for'] || '';
+    hits.push(ip);
+    if (failing(ip)) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'planned device rejected' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'Miss from cloudfront' });
+    res.end(JSON.stringify({ status: 'OK' }));
+  });
+
+  // 1) every attempt fails: the make-up must still be attempted exactly once per
+  // planned slot (5 → 10 requests on the wire), never looping, and must not
+  // inflate `done`. A 500 answer is judged failed by the template itself (the
+  // sender calls the module's judge, so overriding a template field would not
+  // change the verdict).
+  const failSrv = http.createServer((req, res) => {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end('no');
+  });
+  await new Promise((r) => failSrv.listen(0, '127.0.0.1', r));
+  const failTpl = template.normalize({
+    name: 'topup-fail',
+    url: `http://127.0.0.1:${failSrv.address().port}/ok`,
+    query: [['cc', '{{geo}}']],
+    successStatus: 200,
+    expect: EMPTY,
+  });
+  let failHits = 0;
+  failSrv.on('request', () => failHits++);
+  const off = new Ledger(path.join(tmp, 'topup-all-fail.jsonl'));
+  const run1 = new Run({
+    def: { name: 'topup-all-fail', count: 5, geoList: ['US'], geoWeights: [1], retries: 0, topup: 1, days: 0, concurrency: 3, timeout: 5000, recordMode: 'none' },
+    template: failTpl,
+    identities: new IdentityStore(),
+    ledger: off,
+    onEvent: () => {},
+  });
+  run1.prepare();
+  await run1.run();
+  assert.strictEqual(run1.state, 'finished', `应正常结束：${run1.state}`);
+  assert.strictEqual(run1.stats.done, 5, `计划槽结算数必须还是 5：${run1.stats.done}`);
+  assert.strictEqual(run1.stats.failed + run1.stats.error, 10, `5 个计划槽 + 5 次补发都失败：${run1.stats.failed}+${run1.stats.error}`);
+  assert.strictEqual(failHits, 10, `线上应恰好 10 次请求：${failHits}`);
+
+  // 2) topup 0 keeps the old behaviour: 5 attempts only
+  failHits = 0;
+  const off2 = new Ledger(path.join(tmp, 'topup-off.jsonl'));
+  const run2 = new Run({
+    def: { name: 'topup-off', count: 5, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 0, concurrency: 3, timeout: 5000, recordMode: 'none' },
+    template: failTpl,
+    identities: new IdentityStore(),
+    ledger: off2,
+    onEvent: () => {},
+  });
+  run2.prepare();
+  await run2.run();
+  assert.strictEqual(run2.stats.failed + run2.stats.error, 5, `关闭补发后恰好 5 次尝试：${run2.stats.failed + run2.stats.error}`);
+  assert.strictEqual(failHits, 5, `关闭补发后线上应只有 5 次请求：${failHits}`);
+
+  // 3) the planned device is rejected, the make-up lands: delivered volume still
+  // reaches the plan, and the make-up used a *different* identity
+  const seenDevices = [];
+  let mintSeq = 0;
+  const flakyIdentities = {
+    mint: (opts) => {
+      mintSeq++;
+      // a make-up passes a numeric `deviceSeed` ≥ 0x40000000; a planned slot
+      // mints without one (flat mode)
+      const isTopup = typeof opts.deviceSeed === 'number' && opts.deviceSeed >= 0x40000000;
+      const rec = identity.makeIdentity({ cc: 'US', seed: `flaky-${mintSeq}` });
+      // the planned household was blacklisted by the endpoint before the run
+      if (!isTopup) firstIps.add(rec.ip);
+      seenDevices.push({ ip: rec.ip, topup: isTopup });
+      return rec;
+    },
+  };
+  const l3 = new Ledger(path.join(tmp, 'topup-flaky.jsonl'));
+  const run3 = new Run({
+    def: { name: 'topup-flaky', count: 4, geoList: ['US'], geoWeights: [1], retries: 0, topup: 1, days: 0, concurrency: 1, timeout: 5000, recordMode: 'none' },
+    template: tpl,
+    identities: flakyIdentities,
+    ledger: l3,
+    onEvent: () => {},
+  });
+  run3.prepare();
+  await run3.run();
+  assert.strictEqual(run3.state, 'finished', `应正常结束：${run3.state}`);
+  assert.strictEqual(run3.stats.sent, 4, `补发后已发应追平计划：sent=${run3.stats.sent}`);
+  assert.strictEqual(run3.stats.done, 4, `计划槽数不变：done=${run3.stats.done}`);
+  const makeups = seenDevices.filter((d) => d.topup);
+  assert.strictEqual(makeups.length, 4, `应有 4 次换设备补发：${makeups.length}`);
+  assert.ok(makeups.every((d) => !firstIps.has(d.ip)), '补发不得复用被判失败的设备/IP');
+  srv.close();
+  failSrv.close();
 });
 
 check('种子升级：未改动的 v1 应用升级到现有配方，改过的不动', () => {
