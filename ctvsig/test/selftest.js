@@ -695,6 +695,152 @@ check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复'
   }
 });
 
+/* --- 10z-b. streaming make-up: a failed planned slot queues a replacement on a
+ * pseudo-slot id (-1). That id has no plan row, so the dispatcher must hand the
+ * make-up its own data — asking the planner for row -1 used to call
+ * block(-chunk, chunk), drain a real block and drag the plan cursor past slots
+ * that then never fired (task stuck 'running', every later signal delayed). --- */
+check('流式补发：伪槽位不向规划器要行、任务不卡死且计划槽全部结算', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  const { CONFIG } = require('../lib/config');
+  const prevFrom = CONFIG.streamFrom;
+  const prevChunk = CONFIG.streamChunk;
+  CONFIG.streamFrom = 10;
+  CONFIG.streamChunk = 8;
+  let srv;
+  try {
+    srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    let hits = 0;
+    const tpl = template.normalize({
+      name: 'stream-topup', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const l = new Ledger(path.join(tmp, 'stream-topup.jsonl'));
+    const run = new Run({
+      def: { name: 'stream-topup', count: 40, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 1, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none' },
+      template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
+    });    run.prepare();
+    assert.ok(run._stream, '应进入流式模式');
+    assert.strictEqual(run._count, 40);
+    // fail exactly the first attempt, then answer OK so the make-up can land
+    srv.removeAllListeners('request');
+    srv.on('request', (req, res) => {
+      hits++;
+      if (hits === 1) {
+        res.writeHead(500, { 'content-type': 'text/plain' });
+        res.end('no');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    // compress the plan into the past so the whole task is due at once
+    const plan = run._stream;
+    const orig = plan.block;
+    let negativeBlock = null;
+    plan.block = (start, len) => {
+      if (start < 0) negativeBlock = { start, len };
+      const b = orig(start, len);
+      for (let i = 0; i < b.at.length; i++) b.at[i] -= 2 * 86400000;
+      return b;
+    };
+    await run.run();
+    assert.strictEqual(negativeBlock, null, `补发不得向规划器要负索引块：${JSON.stringify(negativeBlock)}`);
+    assert.strictEqual(run.state, 'finished', `任务应正常结束，实得 ${run.state}`);
+    assert.strictEqual(run.stats.done, 40, `计划槽必须全部结算，实得 ${run.stats.done}`);
+    assert.strictEqual(run._pending, 0, `不得留下未结算槽位：${run._pending}`);
+    assert.strictEqual(run._topupMade, 1, `失败一次应补发一次：${run._topupMade}`);
+    assert.strictEqual(run._topupOk, 1, `补发应送达：${run._topupOk}`);
+    assert.strictEqual(run.stats.sent, 40, `补发后已发应追平计划：${run.stats.sent}`);
+    assert.strictEqual(run.stats.failed, 1, `只有首个计划槽失败：${run.stats.failed}`);
+    assert.ok(plan.cursor >= 40 && plan.cursor <= 40, `规划游标应走到计划末尾：${plan.cursor}`);
+    // retry/top-up bookkeeping must not leak per slot
+    assert.strictEqual(run._retryCount.size, 0, `重试计数应收尾清空：${run._retryCount.size}`);
+    assert.strictEqual(run._parked.size, 0, `驻留重试表应收尾清空：${run._parked.size}`);
+  } finally {
+    if (srv) srv.close();
+    CONFIG.streamFrom = prevFrom;
+    CONFIG.streamChunk = prevChunk;
+  }
+});
+
+/* --- 10z-c. streaming stop/resume: a slot parked for retry must survive the
+ * seam. The parked map used to live in the dispatcher loop, so stop() threw it
+ * away; the slot was then neither pending nor in flight, `_pending` never
+ * reached 0, and the resumed task polled forever — all later signals lost. --- */
+check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  const { CONFIG } = require('../lib/config');
+  const prevFrom = CONFIG.streamFrom;
+  const prevChunk = CONFIG.streamChunk;
+  CONFIG.streamFrom = 5;
+  CONFIG.streamChunk = 4;
+  let srv;
+  try {
+    let hits = 0;
+    srv = http.createServer((req, res) => {
+      hits++;
+      // slot 0 fails once and parks; every later attempt lands
+      if (hits === 1) { res.writeHead(500); res.end('no'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const tpl = template.normalize({
+      name: 'stream-resume', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const l = new Ledger(path.join(tmp, 'stream-resume.jsonl'));
+    const n = 12;
+    const run = new Run({
+      def: { name: 'stream-resume', count: n, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 1, concurrency: 1, timeout: 2000, recordMode: 'none' },
+      template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
+    });
+    run.prepare();
+    assert.ok(run._stream, '应进入流式模式');
+    // all slots due at once, so slot 1 onward pile up behind the failing slot 0
+    const plan = run._stream;
+    const orig = plan.block;
+    plan.block = (start, len) => {
+      const b = orig(start, len);
+      for (let i = 0; i < b.at.length; i++) b.at[i] -= 2 * 86400000;
+      return b;
+    };
+    const first = run.run();
+    const firstDone = first.then(() => null, () => null);
+    // stop inside slot 0's 400 ms retry window
+    const t0 = Date.now();
+    while (!run._parked.size && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 10));
+    const parkedAtStop = run._parked.size;
+    run.stop();
+    await firstDone;
+    assert.strictEqual(run.state, 'stopped', `应先停在 stopped：${run.state}`);
+    assert.ok(parkedAtStop >= 1, `停止时应有一个驻留重试：${parkedAtStop}`);
+    assert.strictEqual(run._parked.size, parkedAtStop, `驻留重试不得在停止时丢失：${run._parked.size}`);
+    assert.strictEqual(run.canResume(), true, '有驻留重试与剩余槽位时应可续跑');
+    run.resume();
+    await run.run();
+    assert.strictEqual(run.state, 'finished', `续跑应正常结束：${run.state}`);
+    assert.strictEqual(run.stats.done, n, `续跑后计划槽必须全部结算：${run.stats.done}`);
+    assert.strictEqual(run.stats.sent, n, `续跑后已发应追平计划：${run.stats.sent}`);
+    assert.strictEqual(run._pending, 0, `不得留下未结算槽位：${run._pending}`);
+    assert.strictEqual(run._parked.size, 0, `收尾后驻留表应清空：${run._parked.size}`);
+    assert.strictEqual(run._retryCount.size, 0, `收尾后重试计数应清空：${run._retryCount.size}`);
+  } finally {
+    if (srv) srv.close();
+    CONFIG.streamFrom = prevFrom;
+    CONFIG.streamChunk = prevChunk;
+  }
+});
+
 check('buildGroups 权重是一国一权重（不再二次除国家数）', () => {
   const g = schedule.buildGroups(['US', 'CA'], [3, 1]);
   const share = (cc) => g.filter((x) => x.cc === cc).reduce((a, x) => a + x.share, 0);

@@ -176,6 +176,11 @@ class Run {
     this._topupMade = 0;
     this._topupActive = 0;
     this._topupSeq = 0;
+    // streaming retries: attempt counts and parked slots live on the instance
+    // (not inside the dispatcher loop) so a stop/resume keeps them — a parked
+    // retry that was lost on resume would leave `pending` stuck forever
+    this._retryCount = new Map();
+    this._parked = new Map();
     // delivery accounting: a *planned slot* that exhausted its retries is a
     // real shortfall; a make-up that lands erases it again. `stats.failed` is
     // attempt-level (a retry that eventually succeeds still counted one
@@ -733,6 +738,12 @@ class Run {
 
   /** Ensure the block containing absolute slot `i` is materialized. */
   _ensureWindow(i) {
+    // planned slots only: a negative/out-of-range index is a pseudo-slot (or a
+    // bug) and must never reach the planner — `block(-chunk, chunk)` would
+    // silently consume real slots and advance the plan cursor past them
+    if (!Number.isInteger(i) || i < 0 || i >= this._count) {
+      throw new RangeError(`slot index out of range: ${i} (0..${this._count - 1})`);
+    }
     if (this._win && i >= this._win.start && i < this._win.start + this._win.len) return;
     const n = this._count;
     const chunk = Math.max(1, Number(CONFIG.streamChunk) || 2000000);
@@ -743,6 +754,16 @@ class Run {
   }
 
   async _fire(i, data) {
+    // a make-up (negative pseudo-slot id) must always carry its own slot data;
+    // asking the planner for row -1 would mint a make-up with a *planned*
+    // slot's geo/shell/seed — or, in streaming mode, drain a block and drag the
+    // plan cursor forward. Fail the send instead of corrupting the plan.
+    if (i < 0 && !data) {
+      // settle as an error so the top-up counter still releases the loop
+      this.stats.error++;
+      this._pushSlot({ slot: i, at: Date.now(), status: 'error', httpStatus: 0, ms: 0, geo: null, label: null, problems: ['补发缺少槽位数据，已跳过'], localHour: 0, arm: null, pid: null, promotion: null });
+      return 'done';
+    }
     const desc = data || this._slotData(i);
     const { geo, shell, idx } = desc;
     // A make-up send is not a planned slot: it carries its own template/drama
@@ -890,9 +911,8 @@ class Run {
     }
     // streaming retry: count the attempt and re-park (the loop owns the timing)
     if (!out.ok && !isTopup && this._stream) {
-      const n = (this._retryCount && this._retryCount.get(i)) || 0;
+      const n = this._retryCount.get(i) || 0;
       if (n < this._maxRetries) {
-        if (!this._retryCount) this._retryCount = new Map();
         this._retryCount.set(i, n + 1);
         return 'retry';
       }
@@ -912,6 +932,7 @@ class Run {
       this._topupOk++;
     }
     this._markers.delete(i);
+    if (this._stream) this._retryCount.delete(i); // settled: no per-slot leak
     // a failed send gets a make-up chance: same arm and drama, fresh device,
     // placed at the failure's own anchor hour so the make-up keeps the planned
     // time-shape instead of bunching up at the end of the task. A make-up that
@@ -969,8 +990,13 @@ class Run {
 
   /** Launch queued make-up sends while concurrency is free. Each one is its own
    * pseudo-slot id (`-1 - n`) so the marker map, the retry state and the stream
-   * row can all address it without touching the planned table. */
-  _drainTopups(launch, active, limit) {
+   * row can all address it without touching the planned table.
+   *
+   * `dispatch(id, data)` must be the *dispatcher's own* launcher: a make-up
+   * carries its slot data explicitly, so it never asks the planner for a row
+   * (index -1 does not exist — minting it would drain a whole stream block and
+   * corrupt the plan cursor). */
+  _drainTopups(dispatch, active, limit) {
     while (this._topupQueue.length && active.size < limit) {
       const idx = this._topupQueue.shift();
       const data = this._topupData.get(idx);
@@ -978,7 +1004,7 @@ class Run {
       if (!data) continue;
       const id = -1 - idx;
       this._topupActive++;
-      launch(id, false, data);
+      dispatch(id, data);
     }
   }
 
@@ -1084,7 +1110,7 @@ class Run {
         // They fire as soon as a worker frees (there is no plan instant to wait
         // for). `!this._pending` keeps the tail honest: the loop only exits once
         // every planned slot settled AND the make-up queue is empty/done.
-        this._drainTopups(launch, active, limit);
+        this._drainTopups((id, data) => launch(id, false, data), active, limit);
         if (!this._pending && active.size === 0 && !this._topupActive && !this._topupQueue.length) return;
         let next = cursor < n ? at[cursor] : Infinity;
         for (const i of retryList) if (at[i] < next) next = at[i];
@@ -1140,10 +1166,11 @@ class Run {
     const active = this._active;
     const n = this._count;
     // parked retries carry their own resolved slot data (they are few — at most
-    // concurrency + 1 — and a retry re-announces the same device)
-    const parked = new Map(); // absolute index -> { data, atMs }
+    // concurrency + 1 — and a retry re-announces the same device). The map is
+    // instance-level so a stop/resume seam does not strand a parked slot (the
+    // loop stays alive for it, so losing it would wait forever).
+    const parked = this._parked;
     let cursor = this._cursor;
-    const inFlight = new Map(); // absolute index -> data (for retries)
     // a completion wake: when a slot settles the loop is nudged immediately
     // instead of waiting out the poll interval, so throughput tracks the
     // send rate rather than the timer
@@ -1153,7 +1180,6 @@ class Run {
     const launch = (i, data) => {
       const topup = i < 0;
       active.add(i);
-      if (!topup) inFlight.set(i, data);
       this._fire(i, data)
         .then((outcome) => {
           if (topup) {
@@ -1182,7 +1208,6 @@ class Run {
         })
         .finally(() => {
           active.delete(i);
-          inFlight.delete(i);
           this._progress();
           nudge();
         });
@@ -1211,7 +1236,7 @@ class Run {
         this._cursor = cursor;
         // make-up sends ride the same ceiling: they only fire when a worker is
         // free, and the loop stays alive until their queue has drained
-        this._drainTopups(launch, active, limit);
+        this._drainTopups((id, data) => launch(id, data), active, limit);
         if (!this._pending && active.size === 0 && parked.size === 0 && !this._topupActive && !this._topupQueue.length) return;
         // next wake: earliest of the next due slot or a parked retry
         let next = Infinity;
@@ -1251,6 +1276,8 @@ class Run {
     this._stream = null;
     this._win = null;
     this._count = 0;
+    this._retryCount = new Map();
+    this._parked = new Map();
   }
 }
 
