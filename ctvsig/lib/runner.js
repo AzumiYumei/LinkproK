@@ -542,6 +542,9 @@ class Run {
         topupCap: this._topupCap,
         shortfall: Math.max(0, this._failedSlots - this._topupOk),
       },
+      // where the dispatcher got to, so a restart can continue past it instead
+      // of re-sending every slot (see resumeFrom)
+      cursor: this._cursor,
       // streaming tasks report the address-space clamp instead of holding a table
       streaming: Boolean(this._stream),
       capped: Boolean(this._capped),
@@ -663,6 +666,64 @@ class Run {
     this._lastIdleNext = null;
     this.state = 'running';
     return true;
+  }
+
+  /**
+   * Rebuild a task that was live when the process died, from its last saved
+   * snapshot, and leave it ready to continue: same id (so the drama/pid
+   * layouts and markers reproduce), same frozen definition, same clock. The
+   * cursor and every settled counter are restored so nothing before the
+   * checkpoint fires again.
+   *
+   * Flat tasks re-plan their table and mark slots `<= cursor` done; streaming
+   * tasks re-plan and the plan seeks back to the cursor on the first block.
+   * Both paths keep the plan's timing (a burst task re-fires overdue slots at
+   * once, a curved task waits for its own instants), so a restart costs the
+   * downtime, not the plan.
+   */
+  resumeFrom(snap) {
+    // the caller has already built the slot table from the same frozen def
+    this.id = snap.id;
+    this._key = schedule.sdk.util.hash32(this.id, 0x5f3a) | 0;
+    this.startedAt = snap.startedAt || this.startedAt;
+    this._rangeStart = snap.rangeStart ? Date.parse(snap.rangeStart) : this._rangeStart;
+    this._rangeEnd = snap.rangeEnd ? Date.parse(snap.rangeEnd) : this._rangeEnd;
+    const cursor = Math.max(0, Math.min(this._count, Math.floor(Number(snap.cursor) || 0)));
+    const done = Math.max(0, Math.min(cursor, Math.floor(Number(snap.stats && snap.stats.done) || 0)));
+    if (this._stream) {
+      // the first block seeks the plan back to the cursor for us
+      this._cursor = cursor;
+      this.stats.done = done;
+      this._pending = Math.max(0, this._count - done);
+    } else {
+      const st = this._state;
+      for (let i = 0; i < done; i++) st[i] = DONE;
+      // slots between `done` and `cursor` were sent but not settled at the
+      // crash. They are parked as due retries, not left as bare RETRY rows:
+      // the dispatch loop only re-fires RETRY slots that sit on the retry
+      // list, so a bare mark would count in `_pending` yet never fire.
+      const now = Date.now();
+      this._retryList.length = 0;
+      for (let i = done; i < cursor; i++) {
+        st[i] = RETRY;
+        this._at[i] = now;
+        this._retryList.push(i);
+      }
+      this._cursor = cursor;
+      this.stats.done = done;
+      this._pending = Math.max(0, this._count - done);
+    }
+    const s = snap.stats || {};
+    for (const k of ['sent', 'failed', 'error', 'skipped', 'recorded']) {
+      this.stats[k] = Math.max(0, Math.floor(Number(s[k]) || 0));
+    }
+    if (Array.isArray(snap.actualBins)) this.actualBins = snap.actualBins.slice(0, 24).map(Number);
+    if (Array.isArray(snap.failBins)) this.failBins = snap.failBins.slice(0, 24).map(Number);
+    this.state = 'running';
+    this.abort = new AbortController();
+    this.endedAt = null;
+    this._lastIdleNext = null;
+    return this;
   }
 
   _event(type, payload) {

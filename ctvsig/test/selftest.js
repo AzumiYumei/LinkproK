@@ -895,6 +895,61 @@ check('CDN 边缘命中：进冷却重放，重放送达且不耗普通重试', 
   }
 });
 
+/* --- 10z-f. restart resume: a task that was live at a crash is rebuilt from
+ * its checkpoint and continues past the slots that already settled — a
+ * restart must never stop a task on its own. --- */
+check('崩溃续跑：按快照重建，已结算槽位不重发', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  let srv;
+  let hits = 0;
+  try {
+    srv = http.createServer((req, res) => {
+      hits++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const tpl = template.normalize({
+      name: 'resume', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const mk = () => new Run({
+      def: { retries: 0, days: 0, concurrency: 1, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 6 },
+      template: tpl, identities: new IdentityStore(),
+      ledger: new Ledger(path.join(tmp, 'resume.jsonl')), onEvent: () => {},
+    });
+    const a = mk();
+    a.prepare();
+    for (let i = 0; i < 3; i++) {
+      assert.strictEqual(await a._fire(i), 'done');
+      a._state[i] = 3; // DONE
+      a.stats.done++;
+      a._pending--;
+      a._cursor = i + 1;
+    }
+    const snap = a.snapshot();
+    assert.strictEqual(snap.cursor, 3);
+    // a crash: the rebuilt task restores the id, cursor and counters
+    const b = mk();
+    b.prepare();
+    b.resumeFrom(snap);
+    assert.strictEqual(b.id, a.id, '续跑沿用原任务号');
+    assert.strictEqual(b._cursor, 3);
+    assert.strictEqual(b.stats.done, 3);
+    assert.strictEqual(b._pending, 3);
+    assert.strictEqual(b.state, 'running');
+    const before = hits;
+    await b.run();
+    assert.strictEqual(hits - before, 3, `只应补发剩余 3 槽：实发 ${hits - before}`);
+    assert.strictEqual(b.state, 'finished');
+    assert.strictEqual(b.stats.done, 6);
+  } finally {
+    if (srv) srv.close();
+  }
+});
+
 /* --- 10z-e. the cf-share gate: an edge-dominant run shrinks concurrency
  * toward a single probe, clean traffic grows it back, and the floor keeps at
  * least one slot even for a large base. --- */

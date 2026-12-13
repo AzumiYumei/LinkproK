@@ -184,7 +184,8 @@ function saveAppTemplates() {
 }
 
 /** Persist the task records (cap the archive list). Called on create/end/del
- * and stop, not on every progress event. */
+ * and stop, and on a slow timer while a task runs, so a crash leaves a
+ * checkpoint a restart can continue from instead of a lost task. */
 function saveRuns() {
   const archive = [...runs.values()]
     .map(snapshotOf)
@@ -195,8 +196,20 @@ function saveRuns() {
 
 const snapshotOf = (r) => (typeof r.snapshot === 'function' ? r.snapshot() : r);
 
+let saveTimer = null;
+/** Checkpoint a running task at most this often (a write is a full rewrite of
+ * the small runs file, so per-event saving would be wasteful). */
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveRuns();
+  }, 5000);
+}
+
 function broadcast(event) {
   if (event.type === 'end' || event.type === 'run-error') saveRuns();
+  else if (event.type === 'progress') scheduleSave();
   const frame = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of clients) {
     try {
@@ -218,11 +231,41 @@ function broadcast(event) {
   if (!Array.isArray(raw)) return;
   for (const snap of raw) {
     if (!snap || !snap.id) continue;
+    // a task that was live at the crash is rebuilt from its checkpoint and
+    // continued below; only a record that cannot be rebuilt falls back to a
+    // plain (unresumable) archive entry
+    if (LIVE_STATES.has(snap.state) || snap.state === 'interrupted') {
+      const rebuilt = rebuildRun(snap);
+      if (rebuilt) {
+        runs.set(snap.id, rebuilt);
+        continue;
+      }
+    }
     // an archived record has no slot table in this process, so it can never
     // be resumed — only re-issued (rerun) from its frozen definition
     runs.set(snap.id, { ...snap, state: reviveState(snap.state), resumable: false });
   }
 })();
+
+/** Rebuild a task that was live when the process died, from its saved
+ * snapshot. Reuses `startRun` for the frozen definition, then restores the id,
+ * cursor and counters so the continuation picks up where the checkpoint was.
+ * Returns null when the definition no longer plans (the record stays archived). */
+function rebuildRun(snap) {
+  try {
+    const prev = runs.get(snap.id);
+    runs.delete(snap.id);
+    const out = startRun({ ...snap.def, count: snap.def && snap.def.count }, { resume: true });
+    if (out.error) {
+      if (prev) runs.set(snap.id, prev);
+      return null;
+    }
+    out.run.resumeFrom(snap);
+    return out.run;
+  } catch {
+    return null;
+  }
+}
 
 /* ---------- static ---------- */
 
@@ -343,7 +386,7 @@ function parseGeos(raw, rawWeights) {
   return { list, weights: ws };
 }
 
-function startRun(rawDef) {
+function startRun(rawDef, { resume = false } = {}) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
   const appId = def.appTemplateId ? String(def.appTemplateId) : '';
   // the single-arm template library is gone: a task must name an app template.
@@ -364,6 +407,8 @@ function startRun(rawDef) {
   // streaming task, one block window (`streamChunk`); sum what the session
   // still holds so N concurrent big tasks cannot add up past the memory
   // ceiling. A streaming task counts by its block footprint, not its count.
+  // A restart rebuild is admitted regardless: the task already existed and
+  // its checkpoint must not be dropped just because the budget is tight.
   const willStream = count > CONFIG.streamFrom;
   const footprint = (c) => (willStream ? Math.min(c, CONFIG.streamChunk) : c);
   let liveSlots = 0;
@@ -372,7 +417,7 @@ function startRun(rawDef) {
     if (r._stream) liveSlots += Math.min(r._count || 0, CONFIG.streamChunk);
     else if (r._at) liveSlots += r._count || 0;
   }
-  if (liveSlots + footprint(count) > CONFIG.maxLiveSlots) {
+  if (!resume && liveSlots + footprint(count) > CONFIG.maxLiveSlots) {
     return { error: `并发槽位预算 ${CONFIG.maxLiveSlots} 已占 ${liveSlots}，再开 ${count} 条超预算；先跑完或删除已停任务，或拆小数量`, code: 400 };
   }
 
@@ -563,7 +608,8 @@ function startRun(rawDef) {
   }
   runs.set(run.id, run);
   saveRuns();
-  run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
+  // a rebuild is launched by the boot sequence once the server listens
+  if (!resume) run.run().catch((err) => broadcast({ type: 'run-error', run: run.id, error: err.message }));
   return { run };
 }
 
@@ -977,6 +1023,12 @@ function start() {
     pool.prune();
     server.listen(CONFIG.port, CONFIG.bind, () => {
       console.log(`ctvsig → http://${CONFIG.bind}:${CONFIG.port}`);
+      // continue every task the crash interrupted: a restart must never be a
+      // reason for a task to stop on its own
+      for (const r of runs.values()) {
+        if (typeof r.run !== 'function' || r.state !== 'running') continue;
+        r.run().catch((err) => broadcast({ type: 'run-error', run: r.id, error: err.message }));
+      }
       resolve(server.address());
     });
   });
