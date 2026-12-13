@@ -429,6 +429,14 @@ function judge(t, res, ctx) {
   const hdr = res.headers || {};
   const xcache = String(hdr['x-cache'] ?? hdr['X-Cache'] ?? '');
   let cacheState = null;
+  // An edge that answered for the origin (CloudFront with no upstream
+  // traceparent) is not a delivery: the origin was never reached. It is its
+  // own outcome so the runner can park it on the CDN cooldown instead of
+  // burning the short in-place retry against a broken edge.
+  let edge = false;
+  const serverHdr = String(hdr.server ?? hdr.Server ?? '');
+  const traced = String(hdr.traceparent ?? hdr.Traceparent ?? '').trim();
+  if (/cloudfront/i.test(serverHdr) && !traced) edge = true;
   if (xcache) {
     // A CDN error page is never a delivered signal, even when it answers 200
     // with the right body: the request never reached the business endpoint.
@@ -436,6 +444,7 @@ function judge(t, res, ctx) {
     // always fails the row so a cached error cannot inflate the success count.
     if (/\berror\b/i.test(xcache)) {
       cacheState = 'error';
+      edge = true;
       problems.push(`缓存错误页（x-cache: ${xcache.slice(0, 60)}）`);
     } else if (/\bhit\b/i.test(xcache)) {
       cacheState = 'hit';
@@ -469,7 +478,8 @@ function judge(t, res, ctx) {
       if (!pass) problems.push(`JSON 字段校验失败：${hits.filter((h) => !h.ok).map((h) => h.path).join(', ')}`);
     }
   }
-  return { ok: problems.length === 0 || problems.every((p) => p === 'cache hit'), problems, cacheState };
+  const ok = problems.length === 0 || problems.every((p) => p === 'cache hit');
+  return { ok, problems, cacheState, edge: edge && !ok };
 }
 
 /** Bindable key catalog paired with a sample value, for the binding picker. */

@@ -841,6 +841,82 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
   }
 });
 
+/* --- 10z-d. a CloudFront edge hit (no traceparent) is parked on the CDN
+ * cooldown, not the 400ms retry: the replay must land as a send, and one edge
+ * hit must not consume the slot's ordinary retry budget. --- */
+check('CDN 边缘命中：进冷却重放，重放送达且不耗普通重试', async () => {
+  const http = require('http');
+  const runner = require('../lib/runner');
+  let srv;
+  try {
+    let hits = 0;
+    srv = http.createServer((req, res) => {
+      hits++;
+      if (hits === 1) {
+        res.writeHead(200, { 'content-type': 'text/plain', 'x-cache': 'Error from cloudfront', server: 'CloudFront' });
+        res.end('OK');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'Hit from cloudfront', server: 'CloudFront' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const tpl = template.normalize({
+      name: 'edge', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const run = new runner.Run({
+      def: { retries: 0, days: 0, concurrency: 1, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1 },
+      template: tpl, identities: new IdentityStore(),
+      ledger: new Ledger(path.join(tmp, 'edge.jsonl')), onEvent: () => {},
+    });
+    run.prepare();
+    const verdict = await run._fire(0);
+    assert.strictEqual(verdict, 'edge', `边缘命中应返回 edge：${verdict}`);
+    assert.strictEqual(run.stats.failed, 1);
+    // park it, then let the (shortened) cooldown elapse and replay once
+    assert.strictEqual(run._parkEdge(0, null), true);
+    assert.strictEqual(run._edge.size, 1);
+    assert.strictEqual(run._retryCount.get(0) || 0, 0, '边缘命中不得耗普通重试');
+    run._edge.get(0).atMs = Date.now() - 1;
+    let dispatched = null;
+    run._drainEdge((id, data) => { dispatched = { id, data }; }, new Set(), 4);
+    assert.deepStrictEqual(dispatched, { id: 0, data: null }, '冷却到点应派发重放');
+    assert.strictEqual(run._edgeBusy, 1, '重放期间应占住串行位');
+    assert.strictEqual(run._drainEdge(() => {}, new Set(), 4) === undefined && run._edgeBusy, 1, '串行位占用时不再派发');
+    run._edgeBusy = 0;
+    const replay = await run._fire(0);
+    assert.strictEqual(replay, 'done', `重放送达应结算：${replay}`);
+    assert.strictEqual(run.stats.sent, 1);
+    assert.strictEqual(run._retryCount.get(0) || 0, 0);
+  } finally {
+    if (srv) srv.close();
+  }
+});
+
+/* --- 10z-e. the cf-share gate: an edge-dominant run shrinks concurrency
+ * toward a single probe, clean traffic grows it back, and the floor keeps at
+ * least one slot even for a large base. --- */
+check('CDN 占比门控：边缘连发降并发、干净连发恢复', async () => {
+  const { Run } = require('../lib/runner');
+  const run = new Run({
+    def: { retries: 0, days: 0, concurrency: 400, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1 },
+    template: template.normalize({ name: 'gate', url: 'http://127.0.0.1/ok' }),
+    identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'gate.jsonl')), onEvent: () => {},
+  });
+  run.prepare();
+  const base = 400;
+  const limitOf = (edge) => Math.max(1, Math.round(base * run._gate(edge, base) / 100));
+  for (let i = 0; i < 80; i++) limitOf(true);
+  assert.strictEqual(limitOf(true), 1, `边缘连发应压到单探针：factor=${run._factor}`);
+  for (let i = 0; i < 80; i++) limitOf(false);
+  assert.strictEqual(limitOf(false), base, `干净连发应回到全速：factor=${run._factor}`);
+  // a small base keeps at least one slot even at the floor
+  for (let i = 0; i < 64; i++) limitOf(true);
+  assert.strictEqual(Math.max(1, Math.round(4 * run._gate(true, 4) / 100)), 1, '小并发也不得降到 0');
+});
+
 check('buildGroups 权重是一国一权重（不再二次除国家数）', () => {
   const g = schedule.buildGroups(['US', 'CA'], [3, 1]);
   const share = (cc) => g.filter((x) => x.cc === cc).reduce((a, x) => a + x.share, 0);

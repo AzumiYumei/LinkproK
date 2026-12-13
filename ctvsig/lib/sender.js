@@ -55,6 +55,7 @@ async function sendSignal({ tpl, identity, markers, timeout = 25000 }) {
       body: '',
       problems: verdict.problems,
       cacheState: verdict.cacheState,
+      edge: false,
       request: { method: req.method, url: req.url, headers },
     };
   }
@@ -68,6 +69,9 @@ async function sendSignal({ tpl, identity, markers, timeout = 25000 }) {
     body: res.body,
     problems: verdict.problems,
     cacheState: verdict.cacheState,
+    // edge hit: the CDN answered for the origin; the runner parks it on the
+    // CDN cooldown rather than the short in-place retry
+    edge: Boolean(verdict.edge),
     request: { method: req.method, url: req.url, headers },
     upstreamHeaders: res.headers,
   };

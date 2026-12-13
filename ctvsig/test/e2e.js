@@ -287,10 +287,13 @@ const api = (base, p, method = 'GET', body) =>
   const crid = cacheRun.data.run?.id;
   await waitState(crid, ['finished', 'stopped']);
   const cDetail = await api(base, `/api/runs/${crid}?limit=50`);
-  ok('x-cache error：200+OK 仍全判失败', cDetail.data.summary.ok === 0 && cDetail.data.summary.fail === 6, JSON.stringify(cDetail.data.summary));
+  // every slot fails once, then the CDN cooldown re-announces it: still 6 failed
+  // slots, no success, and every row (first try + replay) is a cache error
+  ok('x-cache error：200+OK 仍全判失败', cDetail.data.summary.ok === 0 && cDetail.data.summary.fail === 12, JSON.stringify(cDetail.data.summary));
   ok('x-cache error：明细标缓存错误', cDetail.data.ledger.rows.every((r) => r.cacheState === 'error' && r.status === 'failed'), JSON.stringify(cDetail.data.ledger.rows.map((r) => [r.status, r.cacheState])).slice(0, 200));
+  ok('x-cache error：冷却后重放（6 槽各两次尝试）', cDetail.data.ledger.rows.length === 12, `rows=${cDetail.data.ledger.rows.length}`);
   const cRun = cDetail.data.run;
-  ok('x-cache error：失败直方图与该任务一致', (cRun.failBins || []).reduce((a, b) => a + b, 0) === 6 && (cRun.actualBins || []).reduce((a, b) => a + b, 0) === 6, JSON.stringify({ fail: cRun.failBins, act: cRun.actualBins }));
+  ok('x-cache error：失败直方图与该任务一致', (cRun.failBins || []).reduce((a, b) => a + b, 0) === 12 && (cRun.actualBins || []).reduce((a, b) => a + b, 0) === 12, JSON.stringify({ fail: cRun.failBins, act: cRun.actualBins }));
 
   // 7 clear one task's ledger: rows go, other tasks and the task record stay
   const cleared = await api(base, `/api/runs/${fastId}/ledger`, 'DELETE');
