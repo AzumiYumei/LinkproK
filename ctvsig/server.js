@@ -235,11 +235,8 @@ function broadcast(event) {
     // continued below; only a record that cannot be rebuilt falls back to a
     // plain (unresumable) archive entry
     if (LIVE_STATES.has(snap.state) || snap.state === 'interrupted') {
-      const rebuilt = rebuildRun(snap);
-      if (rebuilt) {
-        runs.set(snap.id, rebuilt);
-        continue;
-      }
+      // rebuildRun re-registers the task under the original id itself
+      if (rebuildRun(snap)) continue;
     }
     // an archived record has no slot table in this process, so it can never
     // be resumed — only re-issued (rerun) from its frozen definition
@@ -260,7 +257,13 @@ function rebuildRun(snap) {
       if (prev) runs.set(snap.id, prev);
       return null;
     }
+    // startRun registered the task under the freshly generated id; resumeFrom
+    // then adopts the original one, so move the map key across as well or the
+    // same task ends up listed twice (and persisted twice)
+    runs.delete(out.run.id);
     out.run.resumeFrom(snap);
+    runs.set(out.run.id, out.run);
+    saveRuns();
     return out.run;
   } catch {
     return null;
