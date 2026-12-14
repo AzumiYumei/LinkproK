@@ -76,6 +76,11 @@ class Ledger {
     // per-run count of persisted rows, for the per-task cap and so clearing a
     // task that never wrote to disk can skip the whole-file rewrite
     this._runPersisted = new Map();
+    // rows adopted from disk at boot for a task rebuilt after a restart: the
+    // pre-restart disk tail plus the disk row count, so a live task's detail
+    // view and its per-task persist cap survive the restart (the session ring
+    // and aggregates start empty in a new process)
+    this._adopted = new Map();
     // disk water level, checked on a short cache
     this._volAt = 0;
     this._volOk = true;
@@ -99,6 +104,60 @@ class Ledger {
   /** How many rows of `runId` reached disk this session. */
   persistedFor(runId) {
     return this._runPersisted.get(runId) || 0;
+  }
+
+  /**
+   * Adopt a rebuilt task's disk history at boot, once. Seeds the session
+   * aggregate (`_runAgg`), the per-task persist counter (`_runPersisted`, so
+   * the taskRows cap continues where it stopped) and a newest-first disk tail
+   * for the detail view. Without this, a task revived after a restart shows
+   * zero counters and no rows until new sends land — the session-only view
+   * loses every pre-restart record.
+   */
+  adoptRun(runId) {
+    if (!runId || this._runAgg.has(runId) || this._adopted.has(runId)) return;
+    const RETENTION = 1000;
+    const rows = [];
+    const s = this._blank();
+    let total = 0;
+    store.streamLines(this.file, (line) => {
+      let r;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (r && typeof r === 'object' && r.run === runId) {
+        total++;
+        this._tally(s, r);
+        rows.push(r);
+        if (rows.length > RETENTION) rows.splice(0, rows.length - RETENTION);
+      }
+    });
+    this._runAgg.set(runId, s);
+    this._runPersisted.set(runId, total);
+    rows.sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? 1 : -1));
+    this._adopted.set(runId, { rows, total });
+  }
+
+  /**
+   * Filter + paginate one live task's rows: this session's ring (newest rows,
+   * persisted or not) over the adopted pre-restart disk tail. `total` counts
+   * every row that exists for the task (adopted disk rows + session rows);
+   * `truncated` says the tail skipped older disk rows.
+   */
+  listLive(runId, opts = {}) {
+    const ring = this.ringRows(runId);
+    const adopted = this._adopted.get(runId);
+    if (!adopted || !adopted.rows.length) return this._page(ring, opts);
+    const merged = ring.concat(adopted.rows).sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? 1 : -1));
+    const page = this._page(merged, opts);
+    return {
+      total: adopted.total + ring.length,
+      rows: page.rows,
+      scope: 'merged',
+      truncated: adopted.total > adopted.rows.length,
+    };
   }
 
   /**
@@ -452,6 +511,7 @@ class Ledger {
     this._runCache.delete(runId);
     this._runAgg.delete(runId);
     this._runPersisted.delete(runId);
+    this._adopted.delete(runId);
     return removed;
   }
 }

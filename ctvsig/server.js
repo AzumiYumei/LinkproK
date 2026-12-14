@@ -185,13 +185,19 @@ function saveAppTemplates() {
 
 /** Persist the task records (cap the archive list). Called on create/end/del
  * and stop, and on a slow timer while a task runs, so a crash leaves a
- * checkpoint a restart can continue from instead of a lost task. */
+ * checkpoint a restart can continue from instead of a lost task. A failed
+ * write (a full disk, a transient IO error) must never take the service down
+ * from a timer callback — the next progress tick retries it. */
 function saveRuns() {
-  const archive = [...runs.values()]
-    .map(snapshotOf)
-    .sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))
-    .slice(0, ARCHIVE_LIMIT);
-  store.writeJson(CONFIG.runsFile, archive);
+  try {
+    const archive = [...runs.values()]
+      .map(snapshotOf)
+      .sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))
+      .slice(0, ARCHIVE_LIMIT);
+    store.writeJson(CONFIG.runsFile, archive);
+  } catch (err) {
+    console.error(`[runs] checkpoint failed: ${err && err.message}`);
+  }
 }
 
 const snapshotOf = (r) => (typeof r.snapshot === 'function' ? r.snapshot() : r);
@@ -263,6 +269,10 @@ function rebuildRun(snap) {
     runs.delete(out.run.id);
     out.run.resumeFrom(snap);
     runs.set(out.run.id, out.run);
+    // the rebuilt task's pre-crash rows are on disk only: adopt them into the
+    // session ledger so the detail view keeps its counters, rows and the
+    // per-task persist cap instead of showing a fresh zeroed task
+    ledger.adoptRun(snap.id);
     saveRuns();
     return out.run;
   } catch {
@@ -295,10 +305,11 @@ function serveStatic(req, res, pathname) {
 /* ---------- task helpers ---------- */
 
 /** Pending/in-flight rows of a task. A live task is served from the session
- * ring (never blocks on disk); an archive from disk (streamed once, cached). */
+ * ring merged with its adopted pre-restart disk tail (never blocks on disk
+ * per request); an archive from disk (streamed once, cached). */
 function taskRows(run, { status, offset = 0, limit = 100 } = {}) {
   const live = typeof run.snapshot === 'function' && LIVE_STATES.has(run.state);
-  if (live) return { ...ledger.listRing(run.id, { status, offset, limit }), scope: 'session' };
+  if (live) return { ...ledger.listLive(run.id, { status, offset, limit }) };
   const scan = ledger.runScan(run.id);
   const page = ledger.listRun(scan.rows, { status, offset, limit });
   return { ...page, scope: 'disk', truncated: scan.truncated };

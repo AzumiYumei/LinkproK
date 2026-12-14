@@ -722,6 +722,10 @@ check('流式补发：伪槽位不向规划器要行、任务不卡死且计划�
       successJson: { status: 'OK' }, expect: EMPTY,
     });
     const l = new Ledger(path.join(tmp, 'stream-topup.jsonl'));
+    // re-assert: sibling streaming tests restore these in their finally while
+    // this test sat at the listen await above (the async checks share CONFIG)
+    CONFIG.streamFrom = 10;
+    CONFIG.streamChunk = 8;
     const run = new Run({
       def: { name: 'stream-topup', count: 40, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 1, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none' },
       template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
@@ -804,6 +808,10 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
       def: { name: 'stream-resume', count: n, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 1, concurrency: 1, timeout: 2000, recordMode: 'none' },
       template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
     });
+    // re-assert: sibling streaming tests restore these in their finally while
+    // this test sat at the listen await above (the async checks share CONFIG)
+    CONFIG.streamFrom = 5;
+    CONFIG.streamChunk = 4;
     run.prepare();
     assert.ok(run._stream, '应进入流式模式');
     // all slots due at once, so slot 1 onward pile up behind the failing slot 0
@@ -883,13 +891,15 @@ check('CDN 边缘命中：进冷却重放，重放送达且不耗普通重试', 
     let dispatched = null;
     run._drainEdge((id, data) => { dispatched = { id, data }; }, new Set(), 4);
     assert.deepStrictEqual(dispatched, { id: 0, data: null }, '冷却到点应派发重放');
-    assert.strictEqual(run._edgeBusy, 1, '重放期间应占住串行位');
-    assert.strictEqual(run._drainEdge(() => {}, new Set(), 4) === undefined && run._edgeBusy, 1, '串行位占用时不再派发');
-    run._edgeBusy = 0;
+    // the replayed slot left the queue; nothing else is due, so a second
+    // drain has nothing to hand out
+    assert.strictEqual(run._edge.size, 0, '重放应离队');
+    assert.strictEqual(run._drainEdge(() => {}, new Set(), 4) === undefined && run._edge.size, 0, '队列为空时不再派发');
     const replay = await run._fire(0);
     assert.strictEqual(replay, 'done', `重放送达应结算：${replay}`);
     assert.strictEqual(run.stats.sent, 1);
     assert.strictEqual(run._retryCount.get(0) || 0, 0);
+    assert.strictEqual(run._edgeCount.has(0), false, '结算后应清掉边缘计数');
   } finally {
     if (srv) srv.close();
   }
@@ -948,6 +958,145 @@ check('崩溃续跑：按快照重建，已结算槽位不重发', async () => {
   } finally {
     if (srv) srv.close();
   }
+});
+
+/* --- streaming crash resume: slots between `done` and the cursor were in
+ * flight or parked when the process died; the plan can only seek forward, so
+ * they can never settle. They must be counted as skipped — otherwise
+ * `_pending` keeps them forever and a revived streaming task can never reach
+ * its own end (it stayed "running" with zero sends). --- */
+check('流式崩溃续跑：在飞槽位记为 skipped，pending 可归零不再卡死', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  const { CONFIG } = require('../lib/config');
+  const prevFrom = CONFIG.streamFrom;
+  const prevChunk = CONFIG.streamChunk;
+  CONFIG.streamFrom = 50;
+  CONFIG.streamChunk = 40;
+  let srv;
+  let hits = 0;
+  try {
+    srv = http.createServer((req, res) => {
+      hits++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const t = template.normalize({
+      name: 'streamresume', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const mk = () => {
+      // re-assert: sibling streaming tests restore these in their finally
+      // while this test waits on its own awaits (the async checks share CONFIG)
+      CONFIG.streamFrom = 50;
+      CONFIG.streamChunk = 40;
+      const run = new Run({
+        def: { name: 'streamresume', count: 100, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'none' },
+        template: t, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'streamresume.jsonl')), onEvent: () => {},
+      });
+      run.prepare();
+      // compress the plan into the past so the loop drains immediately
+      const plan = run._stream;
+      const orig = plan.block;
+      plan.block = (start, len) => {
+        const b = orig(start, len);
+        for (let i = 0; i < b.at.length; i++) b.at[i] -= 2 * 86400000;
+        return b;
+      };
+      return run;
+    };
+    const a = mk();
+    // simulate the crash checkpoint: 7 settled, cursor at 10 (3 in flight or
+    // parked for a retry when the process died)
+    a._cursor = 10;
+    a.stats.done = 7;
+    a.stats.sent = 7;
+    a._pending = a._count - 7;
+    const snap = a.snapshot();
+    const b = mk();
+    b.resumeFrom(snap);
+    assert.strictEqual(b._pending, 90, `pending 应为 100−cursor：实得 ${b._pending}`);
+    assert.strictEqual(b.stats.skipped, 3, `在飞槽位应记为 skipped：实得 ${b.stats.skipped}`);
+    const before = hits;
+    await b.run();
+    assert.strictEqual(hits - before, 90, `应补发剩余 90 槽：实发 ${hits - before}`);
+    assert.strictEqual(b.state, 'finished', '续跑必须能跑完（旧实现永远停在 running）');
+    assert.strictEqual(b.stats.done, 97);
+    assert.strictEqual(b.stats.skipped, 3);
+    assert.strictEqual(b._pending, 0);
+  } finally {
+    if (srv) srv.close();
+    CONFIG.streamFrom = prevFrom;
+    CONFIG.streamChunk = prevChunk;
+  }
+});
+
+/* --- the edge park queue is capped: once full, further edge outcomes settle
+ * through the ordinary failure path instead of growing the queue without
+ * bound (an edge storm used to park every slot of a large task, drain at one
+ * re-announce per cooldown, and leak one counter entry per parked slot). --- */
+check('边缘队列封顶：队列满后改走普通失败路径', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  let srv;
+  try {
+    srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain', 'x-cache': 'Error from cloudfront', server: 'CloudFront' });
+      res.end('OK');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const tpl = template.normalize({
+      name: 'edgecap', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const run = new Run({
+      def: { retries: 0, days: 0, concurrency: 4, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1, topup: 0 },
+      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'edgecap.jsonl')), onEvent: () => {},
+    });
+    run.prepare();
+    for (let k = 0; k < 200; k++) run._edge.set(1000 + k, { data: null, atMs: Date.now() + 60000 });
+    const verdict = await run._fire(0);
+    assert.strictEqual(verdict, 'done', `队列满应结算而非再入队：${verdict}`);
+    assert.strictEqual(run._edge.size, 200, '满队列不再吸收新槽位');
+    assert.strictEqual(run.stats.failed, 1);
+    assert.strictEqual(run._edgeCount.has(0), false, '改道结算应清掉边缘计数');
+    assert.strictEqual(run._markers.size, 0, '结算应释放设备');
+  } finally {
+    if (srv) srv.close();
+  }
+});
+
+/* --- boot adoption: a task rebuilt after a restart serves its pre-crash
+ * counters, rows and persist cap from disk — the detail view must not open
+ * as a zeroed task just because the session ledger started empty. --- */
+check('重启采纳：adoptRun 迁移磁盘计数与明细，落盘上限延续', () => {
+  const file = path.join(tmp, 'adopt.jsonl');
+  const l1 = new Ledger(file);
+  l1.add({ run: 'r1', status: 'sent', ok: true, httpStatus: 200, ms: 5, geo: 'US' }, { persist: true });
+  l1.add({ run: 'r1', status: 'failed', ok: false, httpStatus: 500, ms: 7, geo: 'US' }, { persist: true });
+  // a restart: a fresh ledger over the same file, then adopt the task
+  const l2 = new Ledger(file);
+  assert.strictEqual(l2.summaryFor('r1'), null, '新会话先无聚合');
+  l2.adoptRun('r1');
+  const s = l2.summaryFor('r1');
+  assert.strictEqual(s.total, 2, '磁盘历史应并入聚合');
+  assert.strictEqual(s.ok, 1);
+  assert.strictEqual(s.fail, 1);
+  assert.strictEqual(l2.persistedFor('r1'), 2, '落盘计数应恢复');
+  assert.strictEqual(l2.listLive('r1', {}).total, 2, '采纳后磁盘明细可见');
+  // a new session row merges over the adopted tail
+  l2.add({ run: 'r1', status: 'sent', ok: true, httpStatus: 200, ms: 3, geo: 'US' }, { persist: true });
+  const page = l2.listLive('r1', {});
+  assert.strictEqual(page.total, 3, '明细总数=磁盘历史+会话行');
+  assert.strictEqual(page.rows.length, 3);
+  assert.strictEqual(page.scope, 'merged');
+  // the per-task persist cap continues from the adopted count instead of
+  // giving the task a fresh budget after every restart
+  l2.add({ run: 'r1', status: 'sent', ok: true, httpStatus: 200, ms: 3, geo: 'US' }, { persist: true, taskRows: 3 });
+  assert.strictEqual(l2.ringRows('r1')[0].persisted, false, '到顶后仅保留会话明细');
 });
 
 /* --- 10z-e. the cf-share gate: an edge-dominant run shrinks concurrency

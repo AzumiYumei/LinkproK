@@ -22,7 +22,16 @@ const DEFAULT_COOLDOWN_HOURS = 96;
 const DEFAULT_MAX_USES = 1;
 const DEFAULT_MAX_PER_DAY = 500;
 const RETRIES = 8;
-const COLD_MS = 200;
+/** Debounce for flushing claims to disk. The whole state is re-serialised on
+ * every flush, and at a heavy send rate that JSON string used to be built
+ * every 200 ms — constant multi-megabyte large-object churn against a small
+ * heap. Two seconds keeps the file fresh enough (a crash loses at most the
+ * last two seconds of claims, which just re-reserve) at a tenth of the
+ * allocation pressure. */
+const COLD_MS = 2000;
+/** Sweep cooled-down, fully-spent claims hourly so the in-memory state and
+ * the file stop growing at the day cap between restarts. */
+const PRUNE_MS = 60 * 60 * 1000;
 
 class ClaimPool {
   constructor(file = CONFIG.claimIpsFile) {
@@ -34,6 +43,10 @@ class ClaimPool {
     this._today = this._dayKey();
     this._todayCount = this._countToday();
     this._timer = null;
+    if (typeof setInterval === 'function') {
+      const sweeper = setInterval(() => this.prune(), PRUNE_MS);
+      if (sweeper.unref) sweeper.unref();
+    }
   }
 
   _load() {

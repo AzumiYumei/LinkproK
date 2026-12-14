@@ -53,8 +53,11 @@ const CONFIG = {
    * task above it is memory-flat; smaller tasks keep the classic path. */
   streamFrom: num('CTVSIG_STREAM_FROM', 2000000),
   /** Slots per burst-mode stream block (8 B timestamp + 3×1 B geo/shell/state
-   * rows ≈ 11 B/slot, so 2M ≈ 22 MB per block). */
-  streamChunk: num('CTVSIG_STREAM_CHUNK', 2000000),
+   * rows ≈ 11 B/slot). The block the runner holds in `_win` is the streaming
+   * task's resident working set — 500k ≈ 5.5 MB per task, so several large
+   * tasks fit beside each other under the service memory cap; planning cost
+   * stays trivial because blocks are materialized one at a time. */
+  streamChunk: num('CTVSIG_STREAM_CHUNK', 500000),
   /** Live-slot budget across all tasks that still hold a table or a stream
    * plan (running or stopped-but-resumable): their tables share one process,
    * so the session total — not any single task — is what must fit the cap.

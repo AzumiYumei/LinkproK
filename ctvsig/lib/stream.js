@@ -74,26 +74,36 @@ function buildZones({ countries, weights, n, start, end, curve, tpl, anchored, a
       const hi = Math.min(end, lo + STEP_MS);
       const w = densityOf((lo + hi) / 2, z) * (hi - lo);
       if (w > 0) {
-        spans.push({ lo, hi, w, c: 0 });
+        spans.push({ lo, hi, w });
         totalW += w;
       }
     }
     if (!(totalW > 0)) continue;
+    // cumulative rounding turns the weights into a per-span count; the
+    // skeleton lands in parallel typed arrays (external memory, ~24 B per
+    // span) rather than ~72 B JS objects behind the whole task's life
+    const spanLo = new Float64Array(spans.length);
+    const spanHi = new Float64Array(spans.length);
+    const spanC = new Uint32Array(spans.length);
     let acc = 0;
     let cursor = 0;
-    for (const s of spans) {
-      acc += s.w;
+    for (let i = 0; i < spans.length; i++) {
+      acc += spans[i].w;
       const target = Math.round((acc / totalW) * q);
-      s.c = target - cursor;
+      spanC[i] = target - cursor;
       cursor = target;
+      spanLo[i] = spans[i].lo;
+      spanHi[i] = spans[i].hi;
       // expected count for this span's anchor-clock hour (the chart's curve)
-      if (expect) expect[schedule.hourAt(anchorTz, (s.lo + s.hi) / 2)] += (q * s.w) / totalW;
+      if (expect) expect[schedule.hourAt(anchorTz, (spans[i].lo + spans[i].hi) / 2)] += (q * spans[i].w) / totalW;
     }
     out.push({
       tz: z.tz,
       cc: z.cc,
       hours: z.hours,
-      spans,
+      spanLo,
+      spanHi,
+      spanC,
       q,
       // cursor over the span streams
       spanIdx: 0,
@@ -108,13 +118,18 @@ function buildZones({ countries, weights, n, start, end, curve, tpl, anchored, a
   return out;
 }
 
-/** Next timestamp of a zone without advancing it (Infinity once spent). */
+/** Next timestamp of a zone without advancing it (Infinity once spent). The
+ * span skeleton is three parallel typed arrays (`spanLo`/`spanHi`/`spanC`),
+ * so peeking reads by index instead of walking per-span objects — a 30-day
+ * plan holds ~8.6k spans per zone and dozens of zones, and objects would put
+ * tens of megabytes of live JS heap behind every streaming task. */
 function peek(zone) {
   if (zone.emitted >= zone.q) return Infinity;
-  while (zone.spanIdx < zone.spans.length) {
-    const s = zone.spans[zone.spanIdx];
-    if (zone.inSpan < s.c) {
-      return s.lo + ((zone.inSpan + zone.phase) / s.c) * (s.hi - s.lo);
+  const { spanLo, spanHi, spanC } = zone;
+  while (zone.spanIdx < spanLo.length) {
+    const c = spanC[zone.spanIdx];
+    if (zone.inSpan < c) {
+      return spanLo[zone.spanIdx] + ((zone.inSpan + zone.phase) / c) * (spanHi[zone.spanIdx] - spanLo[zone.spanIdx]);
     }
     zone.spanIdx++;
     zone.inSpan = 0;
@@ -297,13 +312,11 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
     const geo = new Uint8Array(want);
     const shell = new Uint8Array(want);
     const uidx = new Uint32Array(want);
-    const tzAt = new Array(want);
     // k-way merge via the heap: repeatedly take the smallest zone head
     for (let j = 0; j < want; j++) {
       const z = heapPop();
       const t = take(zones[z]);
       at[j] = t;
-      tzAt[j] = zones[z].tz;
       if (zones[z]._next !== Infinity) heapPush(z);
       const gi = countryAt(start + j);
       geo[j] = gi;
@@ -354,7 +367,7 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
     bins,
     expect: expect.map((v) => +v.toFixed(2)),
     // the span skeleton, so the runner can answer "how many are due by now"
-    // without materializing a block
+    // without materializing a block (three parallel typed arrays per zone)
     zones,
     block,
     countryAt,

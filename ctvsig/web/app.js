@@ -2642,7 +2642,7 @@ async function refreshDetail(reset, more = false) {
     `明细落盘 ${data.persisted}/${cap}${data.diskOk ? '' : '（磁盘余量不足，已暂停落盘）'}`,
     `开始 ${fmtDate(run.startedAt)}`,
     run.endedAt ? `结束 ${fmtDate(run.endedAt)}` : '',
-    `明细范围 ${data.ledger.scope === 'session' ? '本会话（运行中）' : '磁盘全量'}`,
+    `明细范围 ${data.ledger.scope === 'session' ? '本会话（运行中）' : data.ledger.scope === 'merged' ? '本会话+重启前磁盘' : '磁盘全量'}`,
   ].filter(Boolean).join(' · ');
   const rangeNote = days > 0 && run.rangeStart && run.rangeEnd
     ? `计划区间 ${fmtDate(run.rangeStart)} → ${fmtDate(run.rangeEnd)}`
@@ -2720,9 +2720,11 @@ async function refreshDetail(reset, more = false) {
   $('#dt-scope').textContent = data.lost
     ? `明细不完整：${data.lost} 行未落盘，已随会话明细修剪丢失（统计计数不受影响）`
     : data.sampled
-      ? data.capped
-        ? '运行中：明细仅保留本会话最近 2000 行（统计不受影响），落盘行结束后可见'
-        : '运行中：明细来自本会话（未落盘行也可见）'
+      ? data.ledger.scope === 'merged'
+        ? '运行中：明细含重启前磁盘记录与本会话新行（统计不受影响）'
+        : data.capped
+          ? '运行中：明细仅保留本会话最近 2000 行（统计不受影响），落盘行结束后可见'
+          : '运行中：明细来自本会话（未落盘行也可见）'
       : data.ledger.truncated
         ? '明细已截断：仅保留最近部分行（统计计数不受影响）'
         : '磁盘全量';

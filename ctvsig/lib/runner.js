@@ -65,6 +65,15 @@ const EDGE_COOLDOWN_MS = 15000;
 /** A slot that keeps hitting the edge is re-announced at most this many times
  * before it settles as failed (so one dead edge cannot stall a task). */
 const EDGE_MAX = 30;
+/** The park queue is capped: once this many slots wait on the CDN cooldown,
+ * further edge outcomes go through the ordinary retry/settle path instead of
+ * growing the queue without bound (an edge storm would otherwise park every
+ * slot of a large task and hold its data objects in the map). */
+const EDGE_QUEUE_MAX = 200;
+/** Park times chain one cooldown apart so a broken edge is probed, not
+ * flooded — but the chain never extends past this horizon, so a deep backlog
+ * still drains within minutes once the edge recovers. */
+const EDGE_QUEUE_SPAN_MS = 4 * EDGE_COOLDOWN_MS;
 /** Consecutive edge (or clean) outcomes before the cf-share gate steps the
  * concurrency factor; the factor never drops below 100/base (≈ one probe). */
 const EDGE_GATE_RUN = 8;
@@ -192,11 +201,11 @@ class Run {
     // retry that was lost on resume would leave `pending` stuck forever
     this._retryCount = new Map();
     this._parked = new Map();
-    // CDN edge queue: slots parked on the CDN cooldown. One re-announce runs
-    // at a time (`_edgeBusy`) so a broken edge is probed, not hammered; the
-    // map holds at most the slots that hit the edge, so it is bounded.
+    // CDN edge queue: slots parked on the CDN cooldown. Drain respects the
+    // (gate-shrunk) concurrency ceiling, so a broken edge is probed roughly
+    // one at a time while a recovered edge empties the backlog quickly; the
+    // map is capped (`EDGE_QUEUE_MAX`), so it is bounded.
     this._edge = new Map();
-    this._edgeBusy = 0;
     this._edgeNextAt = 0;
     this._edgeCount = new Map();
     // cf-share gate: consecutive edge outcomes vs clean ones, and the current
@@ -623,14 +632,15 @@ class Run {
     if (cached.at === p && now - cached.now < 5000) return cached.value;
     let due = 0;
     for (const z of p.zones) {
-      for (const s of z.spans) {
-        if (s.lo >= now) break;
-        if (s.hi <= now) {
-          due += s.c;
+      const { spanLo, spanHi, spanC } = z;
+      for (let k = 0; k < spanLo.length; k++) {
+        if (spanLo[k] >= now) break;
+        if (spanHi[k] <= now) {
+          due += spanC[k];
           continue;
         }
         // partial span: assume a uniform share of its count has matured
-        due += Math.round((s.c * (now - s.lo)) / Math.max(1, s.hi - s.lo));
+        due += Math.round((spanC[k] * (now - spanLo[k])) / Math.max(1, spanHi[k] - spanLo[k]));
         break;
       }
     }
@@ -694,7 +704,6 @@ class Run {
       // the first block seeks the plan back to the cursor for us
       this._cursor = cursor;
       this.stats.done = done;
-      this._pending = Math.max(0, this._count - done);
     } else {
       const st = this._state;
       for (let i = 0; i < done; i++) st[i] = DONE;
@@ -716,6 +725,23 @@ class Run {
     const s = snap.stats || {};
     for (const k of ['sent', 'failed', 'error', 'skipped', 'recorded']) {
       this.stats[k] = Math.max(0, Math.floor(Number(s[k]) || 0));
+    }
+    // streaming slots between `done` and the cursor were in flight or parked
+    // for a retry at the crash; their retry state cannot be rebuilt and the
+    // plan only seeks forward, so they can never settle. Count them as
+    // skipped — after the counter restore above, which would otherwise
+    // overwrite it — so `_pending` can still reach zero and a revived
+    // streaming task can reach its own end instead of running forever.
+    if (this._stream) {
+      // streaming slots between `done` and the cursor were in flight or parked
+      // for a retry at the crash; their retry state cannot be rebuilt and the
+      // plan only seeks forward, so they can never settle. Count them as
+      // skipped (after the counter restore above, which would otherwise
+      // overwrite it) and hang pending off the cursor — otherwise `_pending`
+      // keeps those slots forever and a revived streaming task can never
+      // reach its own end, staying "running" with nothing left to send.
+      this.stats.skipped += Math.max(0, cursor - this.stats.done);
+      this._pending = Math.max(0, this._count - cursor);
     }
     if (Array.isArray(snap.actualBins)) this.actualBins = snap.actualBins.slice(0, 24).map(Number);
     if (Array.isArray(snap.failBins)) this.failBins = snap.failBins.slice(0, 24).map(Number);
@@ -831,10 +857,15 @@ class Run {
       throw new RangeError(`slot index out of range: ${i} (0..${this._count - 1})`);
     }
     if (this._win && i >= this._win.start && i < this._win.start + this._win.len) return;
-    const n = this._count;
     const chunk = Math.max(1, Number(CONFIG.streamChunk) || 2000000);
-    const start = Math.floor(i / chunk) * chunk;
-    const len = Math.min(chunk, n - start);
+    // the merge can only emit forward from the plan's own cursor, so the
+    // window start never sits behind it: a chunk size that changed since the
+    // last block (env drift, or a test racing the shared config) must not
+    // rewind the merge — that would re-emit from the middle and run the heap
+    // dry past the plan's end
+    const planAt = this._stream.cursor;
+    let start = Math.max(Math.floor(i / chunk) * chunk, planAt);
+    const len = Math.min(chunk, this._count - start);
     const b = this._stream.block(start, len);
     this._win = { start, len, at: b.at, geo: b.geo, shell: b.shell, uidx: b.uidx };
   }
@@ -992,11 +1023,16 @@ class Run {
     // a CDN edge hit is not the household's fault and does not consume the
     // ordinary retry budget: the edge is down for everyone, so re-knocking 400ms
     // later just burns attempts against it. The slot keeps its device/markers
-    // and waits out the CDN cooldown before a single re-announce (the loop
-    // serialises these). A slot already re-announced on the edge path that
-    // succeeds settles normally; one that keeps hitting the edge is retried
-    // again after the next cooldown until it lands.
-    if (!out.ok && !isTopup && out.edge) return 'edge';
+    // and waits out the CDN cooldown before a single re-announce. A slot
+    // already re-announced EDGE_MAX times — or an edge queue at its cap —
+    // settles through the ordinary failure path below instead of parking, so
+    // neither the queue nor its per-slot counter can grow without bound.
+    if (!out.ok && !isTopup && out.edge) {
+      const n = (this._edgeCount.get(i) || 0) + 1;
+      this._edgeCount.set(i, n);
+      if (n <= EDGE_MAX && this._edge.size < EDGE_QUEUE_MAX) return 'edge';
+      this._edgeCount.delete(i);
+    }
     if (!out.ok && !isTopup && !this._stream && this._retries[i] < this._maxRetries) {
       // parked: the retry re-announces the same device and markers later
       this._retries[i]++;
@@ -1027,6 +1063,7 @@ class Run {
     }
     this._markers.delete(i);
     if (this._stream) this._retryCount.delete(i); // settled: no per-slot leak
+    this._edgeCount.delete(i); // an edge slot that finally settles: no leak
     // a failed send gets a make-up chance: same arm and drama, fresh device,
     // placed at the failure's own anchor hour so the make-up keeps the planned
     // time-shape instead of bunching up at the end of the task. A make-up that
@@ -1103,22 +1140,13 @@ class Run {
   }
 
   /** Park a slot that hit the CDN edge. It keeps its device/markers (the retry
-   * re-announces the same household) and waits out the shared cooldown; the
-   * next due time is pushed out so a burst of edge hits shares one probe
-   * rather than 400 of them. `data` is the slot's resolved row (streaming mode
-   * needs it; flat mode re-reads the table). A slot that has already been
-   * re-announced `EDGE_MAX` times settles as failed so a dead edge cannot
-   * stall the task forever. */
+   * re-announces the same household) and waits out the shared cooldown; park
+   * times chain one cooldown apart, capped at `EDGE_QUEUE_SPAN_MS` ahead, so
+   * the next wave of probes is never scheduled further out than that. Always
+   * succeeds — the over-budget checks live in `_fire`. */
   _parkEdge(i, data) {
-    const n = (this._edgeCount.get(i) || 0) + 1;
-    this._edgeCount.set(i, n);
-    if (n > EDGE_MAX) {
-      this._edgeCount.delete(i);
-      this._markers.delete(i);
-      return false;
-    }
-    const atMs = Math.max(Date.now() + EDGE_COOLDOWN_MS, this._edgeNextAt);
-    this._edgeNextAt = atMs;
+    const atMs = Math.max(Date.now() + EDGE_COOLDOWN_MS, Math.min(this._edgeNextAt, Date.now() + EDGE_QUEUE_SPAN_MS));
+    this._edgeNextAt = Math.max(this._edgeNextAt, atMs);
     this._edge.set(i, { data, atMs });
     return true;
   }
@@ -1145,17 +1173,21 @@ class Run {
     return Math.max(floor, this._factor);
   }
 
-  /** Launch at most one due edge re-announce (serialised). `dispatch(id, data)`
-   * is the dispatcher's own launcher so the re-announce rides its bookkeeping. */
+  /** Launch every due edge re-announce that fits the current concurrency
+   * ceiling (`dispatch(id, data)` is the dispatcher's own launcher so the
+   * re-announce rides its bookkeeping). The cf-share gate is what protects a
+   * dead edge: it steps the factor down to a single probe while edge outcomes
+   * dominate, and back up as soon as they run clean again — so the backlog
+   * drains at full width once the edge recovers instead of one slot per
+   * cooldown forever. */
   _drainEdge(dispatch, active, limit) {
-    if (this._edgeBusy || !this._edge.size || active.size >= limit) return;
+    if (!this._edge.size) return;
     const now = Date.now();
     for (const [i, rec] of this._edge) {
+      if (active.size >= limit) return;
       if (rec.atMs > now) continue;
       this._edge.delete(i);
-      this._edgeBusy = 1;
       dispatch(i, rec.data);
-      return;
     }
   }
 
@@ -1203,12 +1235,7 @@ class Run {
             // A slot already queued keeps its single entry; it is not on
             // `retryList`, so it is not dropped by the pass below.
             st[i] = RETRY;
-            this._edgeBusy = 0;
-            if (!this._parkEdge(i, data)) {
-              st[i] = DONE;
-              this.stats.done++;
-              this._pending--;
-            }
+            this._parkEdge(i, data);
           } else if (outcome === 'retry') {
             st[i] = RETRY;
             // a retry parks back on the same list. A `fromRetry` slot keeps its
@@ -1356,13 +1383,8 @@ class Run {
           }
           this._gate(outcome === 'edge', base);
           if (outcome === 'edge') {
-            this._edgeBusy = 0;
-            if (this._parkEdge(i, data)) {
-              nudge();
-            } else {
-              this.stats.done++;
-              this._pending--;
-            }
+            this._parkEdge(i, data);
+            nudge();
           } else if (outcome === 'retry') {
             parked.set(i, { data, atMs: Date.now() + 400 });
           } else {
@@ -1461,6 +1483,7 @@ class Run {
     this._retryCount = new Map();
     this._parked = new Map();
     this._edge = new Map();
+    this._edgeNextAt = 0;
     this._edgeCount = new Map();
   }
 }
