@@ -49,7 +49,7 @@ function unit(i, key) {
  * the editor draws. Local mode keeps each zone's own viewing table and clock.
  * `expect` accumulates the curve's per-anchor-hour count for the chart.
  */
-function buildZones({ countries, weights, n, start, end, curve, tpl, anchored, anchorTz, expect }) {
+function buildZones({ countries, weights, n, start, end, curve, tpl, anchored, anchorTz, expect, burst }) {
   const groups = schedule.buildGroups(countries, weights);
   const zones = [];
   for (const g of groups) {
@@ -59,43 +59,56 @@ function buildZones({ countries, weights, n, start, end, curve, tpl, anchored, a
   const zoneQ = schedule.maxRemainder(zoneW.map((w) => w * n), n);
 
   const nodes = anchored ? curve.nodes : null;
-  const densityOf = anchored
-    ? (ms) => Math.max(0, curveLib.curveAt(nodes, schedule.hourFracAt(anchorTz, ms)))
-    : (ms, z) => (z.hours[schedule.localHourOf(z.tz, ms)] || 0);
+  const densityOf = burst
+    ? null
+    : anchored
+      ? (ms) => Math.max(0, curveLib.curveAt(nodes, schedule.hourFracAt(anchorTz, ms)))
+      : (ms, z) => (z.hours[schedule.localHourOf(z.tz, ms)] || 0);
 
   const out = [];
   for (let zi = 0; zi < zones.length; zi++) {
     const z = zones[zi];
     const q = zoneQ[zi];
     if (q <= 0) continue;
-    const spans = [];
-    let totalW = 0;
-    for (let lo = start; lo < end; lo += STEP_MS) {
-      const hi = Math.min(end, lo + STEP_MS);
-      const w = densityOf((lo + hi) / 2, z) * (hi - lo);
-      if (w > 0) {
-        spans.push({ lo, hi, w });
-        totalW += w;
+    // 尽快发 (burst): every slot fires at the base instant — one span per
+    // zone, 1 ms wide so the emitted timestamps stay non-decreasing
+    const loList = [];
+    const hiList = [];
+    const wList = [];
+    if (burst) {
+      loList.push(start);
+      hiList.push(start + 1);
+      wList.push(1);
+    } else {
+      for (let lo = start; lo < end; lo += STEP_MS) {
+        const hi = Math.min(end, lo + STEP_MS);
+        const w = densityOf((lo + hi) / 2, z) * (hi - lo);
+        if (w > 0) {
+          loList.push(lo);
+          hiList.push(hi);
+          wList.push(w);
+        }
       }
     }
+    const totalW = wList.reduce((a, b) => a + b, 0);
     if (!(totalW > 0)) continue;
     // cumulative rounding turns the weights into a per-span count; the
     // skeleton lands in parallel typed arrays (external memory, ~24 B per
     // span) rather than ~72 B JS objects behind the whole task's life
-    const spanLo = new Float64Array(spans.length);
-    const spanHi = new Float64Array(spans.length);
-    const spanC = new Uint32Array(spans.length);
+    const spanLo = new Float64Array(loList.length);
+    const spanHi = new Float64Array(hiList.length);
+    const spanC = new Uint32Array(loList.length);
     let acc = 0;
     let cursor = 0;
-    for (let i = 0; i < spans.length; i++) {
-      acc += spans[i].w;
+    for (let i = 0; i < loList.length; i++) {
+      acc += wList[i];
       const target = Math.round((acc / totalW) * q);
       spanC[i] = target - cursor;
       cursor = target;
-      spanLo[i] = spans[i].lo;
-      spanHi[i] = spans[i].hi;
+      spanLo[i] = loList[i];
+      spanHi[i] = hiList[i];
       // expected count for this span's anchor-clock hour (the chart's curve)
-      if (expect) expect[schedule.hourAt(anchorTz, (spans[i].lo + spans[i].hi) / 2)] += (q * spans[i].w) / totalW;
+      if (expect) expect[schedule.hourAt(anchorTz, (loList[i] + hiList[i]) / 2)] += (q * wList[i]) / totalW;
     }
     out.push({
       tz: z.tz,
@@ -163,19 +176,30 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
   const ws = Array.isArray(weights) && weights.length === list.length
     ? weights.map((w) => Math.max(0, Number(w) || 0))
     : list.map(() => 1);
-  const d = Math.max(1, Math.floor(Number(days) || 1));
+  // 尽快发 (days <= 0): every slot fires at the base instant; the plan stays
+  // streaming so a 100M-slot burst task holds the same working set as a small
+  // one instead of materializing a ~12 B/slot table
+  const burst = Math.floor(Number(days) || 0) <= 0;
   const base = Number(baseMs) || Date.now();
-  const anchored = curve && (curve.mode === 'preset' || curve.mode === 'custom') && Array.isArray(curve.nodes) && curve.nodes.length >= 2;
+  const anchored = !burst && curve && (curve.mode === 'preset' || curve.mode === 'custom') && Array.isArray(curve.nodes) && curve.nodes.length >= 2;
   const tzAnchor = schedule.anchorTzFor(list, ws, anchored ? curve : null);
 
-  // civil range [base, midnight + days), extended like planTask so a late
-  // creation still gets a workable span
-  const mid0 = schedule.civilMidnight(tzAnchor, base);
-  let dayCount = d;
-  let end = schedule.addCivilDays(tzAnchor, mid0, dayCount);
-  while (end - base < schedule.MIN_SPAN_MS && dayCount < d + 14) {
-    dayCount++;
+  let start = base;
+  let end = base;
+  let bounds = [];
+  if (!burst) {
+    // civil range [base, midnight + days), extended like planTask so a late
+    // creation still gets a workable span
+    const d = Math.max(1, Math.floor(Number(days) || 1));
+    const mid0 = schedule.civilMidnight(tzAnchor, base);
+    let dayCount = d;
     end = schedule.addCivilDays(tzAnchor, mid0, dayCount);
+    while (end - base < schedule.MIN_SPAN_MS && dayCount < d + 14) {
+      dayCount++;
+      end = schedule.addCivilDays(tzAnchor, mid0, dayCount);
+    }
+    bounds = [mid0];
+    while (bounds[bounds.length - 1] < end) bounds.push(schedule.addCivilDays(tzAnchor, bounds[bounds.length - 1], 1));
   }
 
   // capacity clamp: never plan more per country than it has unique addresses
@@ -186,7 +210,7 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
   const total = clamped.quota.reduce((a, b) => a + b, 0);
   const effWeights = clamped.quota.slice();
   const expect = Array(24).fill(0);
-  const zones = buildZones({ countries: list, weights: effWeights, n: total, start: base, end, curve, tpl, anchored, anchorTz: tzAnchor, expect });
+  const zones = buildZones({ countries: list, weights: effWeights, n: total, start, end, curve, tpl, anchored, anchorTz: tzAnchor, expect, burst });
 
   // cumulative country quota for O(log k) geo lookup
   const cum = [];
@@ -239,9 +263,9 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
     return pool[pool.length - 1][0];
   };
 
-  // per-civil-day bounds for the runner's perDay display
-  const bounds = [mid0];
-  while (bounds[bounds.length - 1] < end) bounds.push(schedule.addCivilDays(tzAnchor, bounds[bounds.length - 1], 1));
+  // per-civil-day bounds for the runner's perDay display (burst keeps none:
+  // there is no civil span to chart)
+  if (!bounds.length) bounds = [];
 
   // global cursor over the merged zone streams
   let cursor = 0;
@@ -362,7 +386,7 @@ function planStream({ countries, weights, count, days, baseMs, curve, tpl, noise
     tz: tzAnchor,
     startMs: base,
     endMs: end,
-    days: bounds.length - 1,
+    days: burst ? 0 : bounds.length - 1,
     bounds,
     bins,
     expect: expect.map((v) => +v.toFixed(2)),

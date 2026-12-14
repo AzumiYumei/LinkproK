@@ -647,9 +647,7 @@ check('流式规划器：分块有序、总量守恒、按容量钳制', () => {
 check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复', async () => {
   const { Run } = require('../lib/runner');
   const { CONFIG } = require('../lib/config');
-  const prevFrom = CONFIG.streamFrom;
   const prevChunk = CONFIG.streamChunk;
-  CONFIG.streamFrom = 50;
   CONFIG.streamChunk = 40;
   try {
     // unreachable endpoint: every send errors, but the dispatch/counting path
@@ -661,7 +659,7 @@ check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复'
     });
     const l = new Ledger(path.join(tmp, 'stream.jsonl'));
     const run = new Run({
-      def: { name: 'stream', count: 200, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'all', taskRows: 5000 },
+      def: { name: 'stream', count: 200, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'all', taskRows: 5000, stream: true },
       template: t, identities: new IdentityStore(), ledger: l, onEvent: () => {},
     });
     run.prepare();
@@ -690,7 +688,6 @@ check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复'
     assert.ok(run._markers.size <= 8, `设备表应有界，实得 ${run._markers.size}`);
     assert.ok(run._active.size === 0, `收尾后不应有在飞槽位，实得 ${run._active.size}`);
   } finally {
-    CONFIG.streamFrom = prevFrom;
     CONFIG.streamChunk = prevChunk;
   }
 });
@@ -704,9 +701,7 @@ check('流式补发：伪槽位不向规划器要行、任务不卡死且计划�
   const http = require('http');
   const { Run } = require('../lib/runner');
   const { CONFIG } = require('../lib/config');
-  const prevFrom = CONFIG.streamFrom;
   const prevChunk = CONFIG.streamChunk;
-  CONFIG.streamFrom = 10;
   CONFIG.streamChunk = 8;
   let srv;
   try {
@@ -722,12 +717,9 @@ check('流式补发：伪槽位不向规划器要行、任务不卡死且计划�
       successJson: { status: 'OK' }, expect: EMPTY,
     });
     const l = new Ledger(path.join(tmp, 'stream-topup.jsonl'));
-    // re-assert: sibling streaming tests restore these in their finally while
-    // this test sat at the listen await above (the async checks share CONFIG)
-    CONFIG.streamFrom = 10;
     CONFIG.streamChunk = 8;
     const run = new Run({
-      def: { name: 'stream-topup', count: 40, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 1, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none' },
+      def: { name: 'stream-topup', count: 40, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 1, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none', stream: true },
       template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
     });    run.prepare();
     assert.ok(run._stream, '应进入流式模式');
@@ -769,7 +761,6 @@ check('流式补发：伪槽位不向规划器要行、任务不卡死且计划�
     assert.strictEqual(run._parked.size, 0, `驻留重试表应收尾清空：${run._parked.size}`);
   } finally {
     if (srv) srv.close();
-    CONFIG.streamFrom = prevFrom;
     CONFIG.streamChunk = prevChunk;
   }
 });
@@ -782,9 +773,7 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
   const http = require('http');
   const { Run } = require('../lib/runner');
   const { CONFIG } = require('../lib/config');
-  const prevFrom = CONFIG.streamFrom;
   const prevChunk = CONFIG.streamChunk;
-  CONFIG.streamFrom = 5;
   CONFIG.streamChunk = 4;
   let srv;
   try {
@@ -805,12 +794,9 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
     const l = new Ledger(path.join(tmp, 'stream-resume.jsonl'));
     const n = 12;
     const run = new Run({
-      def: { name: 'stream-resume', count: n, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 1, concurrency: 1, timeout: 2000, recordMode: 'none' },
+      def: { name: 'stream-resume', count: n, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 1, concurrency: 1, timeout: 2000, recordMode: 'none', stream: true },
       template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
     });
-    // re-assert: sibling streaming tests restore these in their finally while
-    // this test sat at the listen await above (the async checks share CONFIG)
-    CONFIG.streamFrom = 5;
     CONFIG.streamChunk = 4;
     run.prepare();
     assert.ok(run._stream, '应进入流式模式');
@@ -844,7 +830,6 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
     assert.strictEqual(run._retryCount.size, 0, `收尾后重试计数应清空：${run._retryCount.size}`);
   } finally {
     if (srv) srv.close();
-    CONFIG.streamFrom = prevFrom;
     CONFIG.streamChunk = prevChunk;
   }
 });
@@ -969,9 +954,7 @@ check('流式崩溃续跑：在飞槽位记为 skipped，pending 可归零不再
   const http = require('http');
   const { Run } = require('../lib/runner');
   const { CONFIG } = require('../lib/config');
-  const prevFrom = CONFIG.streamFrom;
   const prevChunk = CONFIG.streamChunk;
-  CONFIG.streamFrom = 50;
   CONFIG.streamChunk = 40;
   let srv;
   let hits = 0;
@@ -988,12 +971,8 @@ check('流式崩溃续跑：在飞槽位记为 skipped，pending 可归零不再
       successJson: { status: 'OK' }, expect: EMPTY,
     });
     const mk = () => {
-      // re-assert: sibling streaming tests restore these in their finally
-      // while this test waits on its own awaits (the async checks share CONFIG)
-      CONFIG.streamFrom = 50;
-      CONFIG.streamChunk = 40;
       const run = new Run({
-        def: { name: 'streamresume', count: 100, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'none' },
+        def: { name: 'streamresume', count: 100, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 1, concurrency: 8, timeout: 5000, recordMode: 'none', stream: true },
         template: t, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'streamresume.jsonl')), onEvent: () => {},
       });
       run.prepare();
@@ -1028,7 +1007,6 @@ check('流式崩溃续跑：在飞槽位记为 skipped，pending 可归零不再
     assert.strictEqual(b._pending, 0);
   } finally {
     if (srv) srv.close();
-    CONFIG.streamFrom = prevFrom;
     CONFIG.streamChunk = prevChunk;
   }
 });
@@ -1069,6 +1047,52 @@ check('边缘队列封顶：队列满后改走普通失败路径', async () => {
   }
 });
 
+/* --- 尽快发 streaming: a huge days=0 task streams too (one span per zone,
+ * every slot at the base instant) instead of materializing a ~12 B/slot
+ * table — 10M-slot burst tasks must hold the same working set as small ones
+ * and settle every slot exactly once. --- */
+check('流式尽快发：大 burst 任务按块发完、每槽恰好一次', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  const { CONFIG } = require('../lib/config');
+  const prevChunk = CONFIG.streamChunk;
+  CONFIG.streamChunk = 200;
+  let srv;
+  let hits = 0;
+  try {
+    srv = http.createServer((req, res) => {
+      hits++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK' }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const tpl = template.normalize({
+      name: 'burst-stream', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const run = new Run({
+      def: { name: 'burst-stream', count: 1000, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 0, concurrency: 16, timeout: 5000, recordMode: 'none', stream: true },
+      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'burst-stream.jsonl')), onEvent: () => {},
+    });
+    run.prepare();
+    assert.ok(run._stream, 'days=0 大任务应进入流式模式');
+    assert.strictEqual(run._count, 1000);
+    assert.ok(run._stream.zones.every((z) => z.spanHi[0] - z.spanLo[0] <= 1), 'burst 域应压到基点瞬间');
+    await run.run();
+    assert.strictEqual(run.state, 'finished');
+    assert.strictEqual(run.stats.done, 1000, '每槽恰好完成一次');
+    const attempts = run.stats.sent + run.stats.failed + run.stats.error;
+    assert.strictEqual(attempts, 1000, `每槽恰好一次尝试，实得 ${attempts}`);
+    const ips = new Set(run.ledger.ringRows(run.id).filter((r) => r.ip).map((r) => r.ip));
+    assert.strictEqual(ips.size, 1000, `IP 应全部不同，实得唯一 ${ips.size}`);
+    assert.strictEqual(run._pending, 0);
+  } finally {
+    if (srv) srv.close();
+    CONFIG.streamChunk = prevChunk;
+  }
+});
+
 /* --- boot adoption: a task rebuilt after a restart serves its pre-crash
  * counters, rows and persist cap from disk — the detail view must not open
  * as a zeroed task just because the session ledger started empty. --- */
@@ -1077,7 +1101,7 @@ check('边缘队列封顶：队列满后改走普通失败路径', async () => {
  * flows to the run with due slots, the budget bounds the sum (with a ramp-in
  * transient), and memory pressure sheds every ceiling before the OOM kill. --- */
 check('全局负载治理：斜坡上升、公平份额不饿死、预算收敛、水位降档', () => {
-  const { Governor, LEVELS } = require('../lib/governor');
+  const { Governor, LEVELS, SHED_HEAP } = require('../lib/governor');
   const { CONFIG } = require('../lib/config');
   const prevBudget = CONFIG.maxGlobalInflight;
   CONFIG.maxGlobalInflight = 32;
@@ -1115,7 +1139,7 @@ check('全局负载治理：斜坡上升、公平份额不饿死、预算收敛�
     g3.limitFor('old', 24, 24, t0);
     assert.strictEqual(g3.limitFor('new', 24, 0, t0 + 60000), 8, '僵尸条目过期后新任务照常斜坡');
     // memory shedding: pure level function of the heap/RSS ratio
-    const shed = (r) => LEVELS[g._levelFor(r)];
+    const shed = (r) => LEVELS[g._levelFor(r, SHED_HEAP)];
     assert.strictEqual(shed(0.5), 1);
     assert.strictEqual(shed(0.80), 0.6);
     assert.strictEqual(shed(0.88), 0.3);

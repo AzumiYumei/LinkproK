@@ -298,8 +298,11 @@ class Run {
 
     // streaming mode: a task too large for a flat table is planned block by
     // block, so prepare() itself is O(1) in `n` (only the span skeleton and
-    // per-country quotas are built, all tiny)
-    if (n > streamFrom && defDays > 0) {
+    // per-country quotas are built, all tiny). Covers 尽快发 (days = 0) too:
+    // a huge burst task stays memory-flat instead of materializing a
+    // ~12 B/slot table in one shot. `def.stream === true` forces the streaming
+    // path for any size (tests and ops debugging).
+    if (n > streamFrom || this.def.stream === true) {
       const curve = this.def.curve || {};
       const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
       const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
@@ -330,7 +333,7 @@ class Run {
       this._shell = null;
       this.planBins = plan.bins;
       this.expectBins = plan.expect ? plan.expect.slice() : Array(24).fill(0);
-      this._instant = false;
+      this._instant = Boolean(plan.burst);
       this._rangeStart = plan.startMs;
       this._rangeEnd = plan.endMs;
       this._tz = plan.tz;
@@ -347,7 +350,6 @@ class Run {
       this._requested = plan.requested;
       return this;
     }
-
     const geoIdx = quotaIndex(list.length, weights, n);
     const state = new Uint8Array(n);
     const tries = new Uint8Array(n);

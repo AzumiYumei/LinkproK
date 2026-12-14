@@ -30,8 +30,13 @@ const MEM_PROBE_MS = 2000;
 const RAMP_START = 8;
 /** Ramp doubling cadence. */
 const RAMP_STEP_MS = 2000;
-/** Shed thresholds: heap-or-RSS ratio above these drops one level each. */
-const SHED_AT = [0.92, 0.85, 0.75];
+/** Shed thresholds for the V8 heap: heapUsed past these fractions of the
+ * configured heap limit drops one level each (live-data growth → shed). */
+const SHED_HEAP = [0.92, 0.85, 0.75];
+/** Shed thresholds for RSS against `CTVSIG_RSS_BUDGET` (the cgroup cap):
+ * committed heap churn is expected to fill most of the box, so RSS sheds
+ * only near the kill line (the heap thresholds fire first for real leaks). */
+const SHED_RSS = [0.97, 0.94, 0.9];
 /** Levels: full speed, then 60%, 30%, 10% of the computed allowance. */
 const LEVELS = [1, 0.6, 0.3, 0.1];
 
@@ -110,7 +115,10 @@ class Governor {
       return; // no v8 stats: run at full level rather than guess
     }
     const ratio = Math.max(heapRatio, rssRatio);
-    const target = this._levelFor(ratio); // 0 = full speed
+    const target = Math.max(
+      this._levelFor(heapRatio, SHED_HEAP),
+      CONFIG.rssBudgetBytes > 0 ? this._levelFor(rssRatio, SHED_RSS) : 0,
+    ); // 0 = full speed
     if (target > this._levelIdx) {
       this._levelIdx = target;
       this._log(now, ratio, heapRatio, rssRatio, 'shedding');
@@ -123,10 +131,10 @@ class Governor {
     }
   }
 
-  /** Pure: the shed level for a heap/RSS ratio. 0 = full speed, then one
-   * level per threshold exceeded (60%, 30%, 10% of the allowance). */
-  _levelFor(ratio) {
-    return SHED_AT.reduce((n, t) => n + (ratio > t ? 1 : 0), 0);
+  /** Pure: the shed level for a ratio against a descending threshold list.
+   * 0 = full speed, then one level per threshold exceeded (60%, 30%, 10%). */
+  _levelFor(ratio, thresholds = SHED_HEAP) {
+    return thresholds.reduce((n, t) => n + (ratio > t ? 1 : 0), 0);
   }
 
   _log(now, ratio, heapRatio, rssRatio, what) {
@@ -149,12 +157,21 @@ class Governor {
     }
     let heapRatio = null;
     let rssRatio = null;
+    let mem = null;
     try {
       const v8 = require('v8');
       const hs = v8.getHeapStatistics();
       const mu = process.memoryUsage();
       heapRatio = mu.heapUsed / (hs.heap_size_limit || 1);
       if (CONFIG.rssBudgetBytes > 0) rssRatio = mu.rss / CONFIG.rssBudgetBytes;
+      const mb = (b) => Math.round(b / 1048576);
+      mem = {
+        rss: mb(mu.rss),
+        heapUsed: mb(mu.heapUsed),
+        heapCommitted: mb(hs.total_heap_size),
+        external: mb(mu.external),
+        arrayBuffers: mb(mu.arrayBuffers || 0),
+      };
     } catch {
       /* detail only */
     }
@@ -165,6 +182,7 @@ class Governor {
       runs,
       heapRatio: heapRatio == null ? null : +heapRatio.toFixed(3),
       rssRatio: rssRatio == null ? null : +rssRatio.toFixed(3),
+      mem,
     };
   }
 }
@@ -172,4 +190,4 @@ class Governor {
 /** The process-wide instance every Run shares (one budget per service). */
 const shared = new Governor();
 
-module.exports = { Governor, shared, LEVELS, SHED_AT, RAMP_START, RAMP_STEP_MS };
+module.exports = { Governor, shared, LEVELS, SHED_HEAP, SHED_RSS, RAMP_START, RAMP_STEP_MS };
