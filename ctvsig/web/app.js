@@ -2640,6 +2640,9 @@ async function refreshDetail(reset, more = false) {
     noisePct > 0 ? `噪声 ±${noisePct}%` : '',
     days > 0 ? `铺开 ${run.days || days} 天（${run.tz || 'UTC'}）` : '尽快发',
     `明细落盘 ${data.persisted}/${cap}${data.diskOk ? '' : '（磁盘余量不足，已暂停落盘）'}`,
+    data.systemLoad
+      ? `全局并发 ${data.systemLoad.inflight}/${data.systemLoad.budget}${data.systemLoad.level < 1 ? `（内存保护 ${Math.round(data.systemLoad.level * 100)}%）` : ''}`
+      : '',
     `开始 ${fmtDate(run.startedAt)}`,
     run.endedAt ? `结束 ${fmtDate(run.endedAt)}` : '',
     `明细范围 ${data.ledger.scope === 'session' ? '本会话（运行中）' : data.ledger.scope === 'merged' ? '本会话+重启前磁盘' : '磁盘全量'}`,

@@ -28,6 +28,7 @@ const mix = require('./lib/mix');
 const seedApps = require('./lib/seed-apps');
 const sdk = require('./lib/sdk');
 const schedule = require('./lib/schedule');
+const { shared: loadGovernor } = require('./lib/governor');
 const { Run, LIVE_STATES, reviveState } = require('./lib/runner');
 
 const WEB = path.resolve(__dirname, 'web');
@@ -341,6 +342,9 @@ function taskDetail(run, query) {
     persisted: ledger.persistedFor(run.id),
     taskRows: Number(run.def?.taskRows) || 0,
     diskOk: ledger.volumeOk(),
+    // process-wide load facts: the global in-flight budget, its current use,
+    // and the memory-shedding level the governor is applying
+    systemLoad: loadGovernor.snapshot(),
     runtime: snap.stats || null,
   };
 }

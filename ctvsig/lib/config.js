@@ -33,6 +33,16 @@ const CONFIG = {
   /** Below this much free space on the data volume, rows stop hitting disk
    * (tasks keep their in-session counters and detail ring). */
   minFreeBytes: num('CTVSIG_MIN_FREE_BYTES', 512 * 1024 * 1024),
+  /** Process-wide in-flight budget shared by every running task: a task's own
+   * concurrency is its ceiling, the governor divides the budget across the
+   * live tasks (fair floor + borrow of idle capacity) and ramps fresh tasks
+   * up instead of injecting their full concurrency at once. */
+  maxGlobalInflight: num('CTVSIG_MAX_GLOBAL_INFLIGHT', 192),
+  /** RSS bytes the load governor treats as the red line (0 = off): past the
+   * shed thresholds the governor scales every task's ceiling down (60% ->
+   * 30% -> 10%) and recovers one level per probe, so the process sheds load
+   * before the cgroup kills it. The deployed unit sets this to its 384M cap. */
+  rssBudgetBytes: num('CTVSIG_RSS_BUDGET', 0),
   /** Per-task detail cap default/max (rows persisted by one task; 0 = off). */
   defaultTaskRows: num('CTVSIG_TASK_ROWS', 5000),
   maxTaskRows: 200000,

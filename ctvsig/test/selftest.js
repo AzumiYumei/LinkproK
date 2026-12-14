@@ -1072,6 +1072,59 @@ check('边缘队列封顶：队列满后改走普通失败路径', async () => {
 /* --- boot adoption: a task rebuilt after a restart serves its pre-crash
  * counters, rows and persist cap from disk — the detail view must not open
  * as a zeroed task just because the session ledger started empty. --- */
+/* --- global load governor: one in-flight budget shared by every live run.
+ * A fresh task ramps up instead of injecting full concurrency, idle capacity
+ * flows to the run with due slots, the budget bounds the sum (with a ramp-in
+ * transient), and memory pressure sheds every ceiling before the OOM kill. --- */
+check('全局负载治理：斜坡上升、公平份额不饿死、预算收敛、水位降档', () => {
+  const { Governor, LEVELS } = require('../lib/governor');
+  const { CONFIG } = require('../lib/config');
+  const prevBudget = CONFIG.maxGlobalInflight;
+  CONFIG.maxGlobalInflight = 32;
+  try {
+    const g = new Governor();
+    const t0 = 1_000_000_000_000;
+    // a fresh task starts at the ramp floor, not at its full base
+    assert.strictEqual(g.limitFor('a', 400, 0, t0), 8, '新任务应从 8 并发起步');
+    assert.strictEqual(g.limitFor('a', 400, 8, t0 + 1000), 8, '斜坡期内不放大');
+    assert.strictEqual(g.limitFor('a', 400, 8, t0 + 2000), 16, '每 2s 翻倍');
+    assert.strictEqual(g.limitFor('a', 400, 16, t0 + 4000), 32, '爬到预算上限为止');
+    // a second live run: its fresh ramp is 8, and the first run's in-flight
+    // (16) leaves 16 borrowable — both stay within the budget
+    const b1 = g.limitFor('b', 400, 0, t0 + 4500);
+    assert.strictEqual(b1, 8, '第二个任务同样从斜坡起步');
+    const a1 = g.limitFor('a', 400, 16, t0 + 4600);
+    assert.ok(a1 <= 32, `预算不得被单任务突破：${a1}`);
+    // many tasks: the fair floor keeps everyone alive and the total in-flight
+    // converges to the budget instead of N × base (simulate ticks where each
+    // task fills its ceiling gradually, like real dispatchers do)
+    const g2 = new Governor();
+    const act = new Map();
+    for (let tick = 0; tick < 8; tick++) {
+      for (let k = 0; k < 10; k++) {
+        const active = act.get(`t${k}`) || 0;
+        const c = g2.limitFor(`t${k}`, 24, active, t0 + tick * 300);
+        act.set(`t${k}`, Math.min(c, active + 1));
+      }
+    }
+    assert.ok(Math.min(...act.values()) >= 1, `公平份额不得饿死任务：${[...act.values()].join(',')}`);
+    const sum = [...act.values()].reduce((x, y) => x + y, 0);
+    assert.ok(sum <= 48, `10 条任务的在飞总量应贴着预算 32：${sum}`);
+    // a task that stops ticking leaves the registry
+    const g3 = new Governor();
+    g3.limitFor('old', 24, 24, t0);
+    assert.strictEqual(g3.limitFor('new', 24, 0, t0 + 60000), 8, '僵尸条目过期后新任务照常斜坡');
+    // memory shedding: pure level function of the heap/RSS ratio
+    const shed = (r) => LEVELS[g._levelFor(r)];
+    assert.strictEqual(shed(0.5), 1);
+    assert.strictEqual(shed(0.80), 0.6);
+    assert.strictEqual(shed(0.88), 0.3);
+    assert.strictEqual(shed(0.95), 0.1);
+  } finally {
+    CONFIG.maxGlobalInflight = prevBudget;
+  }
+});
+
 check('重启采纳：adoptRun 迁移磁盘计数与明细，落盘上限延续', () => {
   const file = path.join(tmp, 'adopt.jsonl');
   const l1 = new Ledger(file);

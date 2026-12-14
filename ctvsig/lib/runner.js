@@ -47,6 +47,7 @@ const templateApp = require('./apptemplate');
 const streamLib = require('./stream');
 const mix = require('./mix');
 const { CONFIG } = require('./config');
+const governorLib = require('./governor');
 
 /** Shells in a fixed order: a slot stores the index, so `shellBins` can count
  * directly. mobile slots use 255. */
@@ -117,7 +118,7 @@ class Run {
    * carries in `tpl.promotions`. A single-arm task is not a supported shape any
    * more: an app always has at least one arm.
    */
-  constructor({ def, template: tpl, arms, armWeights, pids, identities, ledger, pool, onEvent }) {
+  constructor({ def, template: tpl, arms, armWeights, pids, identities, ledger, pool, onEvent, governor }) {
     // the *task's* history starts here: re-announcing a slot across retries is
     // the point, re-announcing it across a rerun is not. A random tail gives
     // the drama draw and the one-shot markers a fresh seed; the arm layout is
@@ -138,6 +139,9 @@ class Run {
     this.ledger = ledger;
     this.pool = pool || null;
     this.onEvent = onEvent || (() => {});
+    // the process-wide load governor (fair share of the global in-flight
+    // budget, fresh-task ramp, memory shedding); tests may inject their own
+    this.governor = governor || governorLib.shared;
     this.abort = new AbortController();
     this.startedAt = new Date().toISOString();
     this.endedAt = null;
@@ -1272,8 +1276,10 @@ class Run {
       for (;;) {
         if (controller.signal.aborted) return;
         const now = Date.now();
-        // the cf-share gate can shrink the effective ceiling below `base`
-        const limit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
+        // the ceiling is the tighter of the cf-share gate (edge storms) and
+        // the global governor (process-wide budget, ramp, memory shedding)
+        const gateLimit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
+        const limit = Math.min(gateLimit, this.governor.limitFor(this.id, base, active.size, now));
         // parked slots first — they are few and their time has usually passed
         for (let k = 0; k < retryList.length; k++) {
           const i = retryList[k];
@@ -1337,6 +1343,7 @@ class Run {
     // loop) must not overwrite the newest state — but the very first
     // generation still reports `finished` for a naturally drained task
     if (this.abort !== controller) return this.snapshot();
+    this.governor.forget(this.id); // stop holding a share of the budget
     this.state = controller.signal.aborted ? 'stopped' : 'finished';
     this.endedAt = new Date().toISOString();
     this.nextAt = null;
@@ -1416,8 +1423,10 @@ class Run {
       for (;;) {
         if (controller.signal.aborted) return;
         const now = Date.now();
-        // the cf-share gate can shrink the effective ceiling below `base`
-        const limit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
+        // the ceiling is the tighter of the cf-share gate (edge storms) and
+        // the global governor (process-wide budget, ramp, memory shedding)
+        const gateLimit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
+        const limit = Math.min(gateLimit, this.governor.limitFor(this.id, base, active.size, now));
         // due retries first — they are few and usually overdue
         for (const [i, rec] of parked) {
           if (active.size >= limit) break;

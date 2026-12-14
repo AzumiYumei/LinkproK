@@ -1,0 +1,175 @@
+'use strict';
+/**
+ * Global load governor — one process serves every task, so the SUM of the
+ * tasks' concurrency settings (not any single task) is what can saturate the
+ * box. Every dispatcher tick asks the governor for its ceiling instead of
+ * trusting its own `def.concurrency`:
+ *
+ *   - one process-wide in-flight budget is shared by the live runs: each gets
+ *     a fair floor (budget / live runs) and may borrow whatever the others
+ *     are not using, so capacity flows to whoever has due slots — a night-
+ *     curve task idles and its share flows to a peaking one automatically;
+ *   - a fresh task ramps up (starts at `RAMP_START`, doubles every step)
+ *     instead of injecting its full concurrency in one burst;
+ *   - when the heap or RSS runs toward the service memory cap, every task's
+ *     ceiling is scaled down (60% -> 30% -> 10%) and recovers one level per
+ *     probe, so the process sheds load BEFORE the OOM kill, not after it.
+ *
+ * The governor never blocks a send directly — it only shapes the ceiling each
+ * dispatcher already obeys, so retries, make-ups and edge re-announces all
+ * share the same budget naturally.
+ */
+const { CONFIG } = require('./config');
+
+/** A run that has not ticked this long leaves the registry (idle ticks can
+ * gap to 30 s; a finished task is forgotten explicitly anyway). */
+const STALE_MS = 45000;
+/** Heap/RSS probe cadence. */
+const MEM_PROBE_MS = 2000;
+/** A fresh task starts here (clamped to its own base), not at full base. */
+const RAMP_START = 8;
+/** Ramp doubling cadence. */
+const RAMP_STEP_MS = 2000;
+/** Shed thresholds: heap-or-RSS ratio above these drops one level each. */
+const SHED_AT = [0.92, 0.85, 0.75];
+/** Levels: full speed, then 60%, 30%, 10% of the computed allowance. */
+const LEVELS = [1, 0.6, 0.3, 0.1];
+
+class Governor {
+  constructor() {
+    this._runs = new Map(); // id -> { base, active, ramp, rampAt, at }
+    this._probeAt = 0;
+    this._levelIdx = 0;
+    this._lastDetail = '';
+  }
+
+  /**
+   * The dispatch ceiling for one run right now. `base` is the task's own
+   * concurrency setting, `active` its current in-flight count, both reported
+   * by the dispatcher on every tick.
+   */
+  limitFor(id, base, active, now = Date.now()) {
+    this._probe(now);
+    // capacity the other live runs are actually holding right now
+    let others = 0;
+    let live = 0;
+    for (const [k, r] of this._runs) {
+      if (now - r.at > STALE_MS) {
+        this._runs.delete(k);
+        continue;
+      }
+      if (k !== id) {
+        others += r.active;
+        live++;
+      }
+    }
+    // ramp: a fresh task starts small and doubles every step while it runs
+    const prev = this._runs.get(id);
+    let ramp;
+    let rampAt;
+    if (!prev) {
+      ramp = Math.min(base, RAMP_START);
+      rampAt = now;
+    } else if (prev.ramp < base && now - prev.rampAt >= RAMP_STEP_MS) {
+      ramp = Math.min(base, prev.ramp * 2);
+      rampAt = now;
+    } else {
+      ramp = prev.ramp;
+      rampAt = prev.rampAt;
+    }
+    // fair floor for every live run (this one included), then borrow: unused
+    // capacity of the others is mine on top of the floor
+    const share = Math.max(1, Math.floor(CONFIG.maxGlobalInflight / (live + 1)));
+    const borrow = Math.max(1, CONFIG.maxGlobalInflight - others);
+    const allowance = Math.max(1, Math.floor(
+      Math.min(base, ramp, Math.max(share, borrow)) * LEVELS[this._levelIdx],
+    ));
+    this._runs.set(id, { base, active, ramp, rampAt, at: now });
+    return allowance;
+  }
+
+  /** A finished/stopped run stops holding a share immediately. */
+  forget(id) {
+    this._runs.delete(id);
+  }
+
+  /** Heap + RSS probe, throttled; sheds a level at once, recovers gradually. */
+  _probe(now) {
+    if (now - this._probeAt < MEM_PROBE_MS) return;
+    const first = this._probeAt === 0;
+    this._probeAt = now;
+    let heapRatio = 0;
+    let rssRatio = 0;
+    try {
+      const v8 = require('v8');
+      const hs = v8.getHeapStatistics();
+      const mu = process.memoryUsage();
+      heapRatio = mu.heapUsed / (hs.heap_size_limit || 1);
+      if (CONFIG.rssBudgetBytes > 0) rssRatio = mu.rss / CONFIG.rssBudgetBytes;
+    } catch {
+      return; // no v8 stats: run at full level rather than guess
+    }
+    const ratio = Math.max(heapRatio, rssRatio);
+    const target = this._levelFor(ratio); // 0 = full speed
+    if (target > this._levelIdx) {
+      this._levelIdx = target;
+      this._log(now, ratio, heapRatio, rssRatio, 'shedding');
+    } else if (target < this._levelIdx) {
+      // one level back per probe window, so a burst does not oscillate
+      this._levelIdx--;
+      this._log(now, ratio, heapRatio, rssRatio, 'recovering');
+    } else if (first) {
+      this._log(now, ratio, heapRatio, rssRatio, 'watching');
+    }
+  }
+
+  /** Pure: the shed level for a heap/RSS ratio. 0 = full speed, then one
+   * level per threshold exceeded (60%, 30%, 10% of the allowance). */
+  _levelFor(ratio) {
+    return SHED_AT.reduce((n, t) => n + (ratio > t ? 1 : 0), 0);
+  }
+
+  _log(now, ratio, heapRatio, rssRatio, what) {
+    const pct = (r) => `${Math.round(r * 100)}%`;
+    const detail = `heap ${pct(heapRatio)}${CONFIG.rssBudgetBytes > 0 ? ` rss ${pct(rssRatio)}` : ''} -> level ${LEVELS[this._levelIdx]}`;
+    if (detail !== this._lastDetail || what !== 'watching') {
+      this._lastDetail = detail;
+      console.warn(`[governor] ${new Date(now).toISOString()} ${what}: ${detail}`);
+    }
+  }
+
+  /** Facts for the panel: current shed level and the global budget usage. */
+  snapshot(now = Date.now()) {
+    let inflight = 0;
+    let runs = 0;
+    for (const [, r] of this._runs) {
+      if (now - r.at > STALE_MS) continue;
+      inflight += r.active;
+      runs++;
+    }
+    let heapRatio = null;
+    let rssRatio = null;
+    try {
+      const v8 = require('v8');
+      const hs = v8.getHeapStatistics();
+      const mu = process.memoryUsage();
+      heapRatio = mu.heapUsed / (hs.heap_size_limit || 1);
+      if (CONFIG.rssBudgetBytes > 0) rssRatio = mu.rss / CONFIG.rssBudgetBytes;
+    } catch {
+      /* detail only */
+    }
+    return {
+      level: LEVELS[this._levelIdx],
+      inflight,
+      budget: CONFIG.maxGlobalInflight,
+      runs,
+      heapRatio: heapRatio == null ? null : +heapRatio.toFixed(3),
+      rssRatio: rssRatio == null ? null : +rssRatio.toFixed(3),
+    };
+  }
+}
+
+/** The process-wide instance every Run shares (one budget per service). */
+const shared = new Governor();
+
+module.exports = { Governor, shared, LEVELS, SHED_AT, RAMP_START, RAMP_STEP_MS };
