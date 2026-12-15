@@ -86,6 +86,9 @@ const CONFIG = {
   claimCooldownHours: num('CTVSIG_CLAIM_COOLDOWN_H', 96),
   claimMaxUsesPerIp: num('CTVSIG_CLAIM_MAX_USES', 1),
   claimMaxPerDay: num('CTVSIG_CLAIM_PER_DAY', 200000),
+  /** Debounce for flushing the claim pool to disk (the whole state is
+   * re-serialised per flush; see claimpool.js). */
+  claimFlushMs: num('CTVSIG_CLAIM_FLUSH_MS', 10000),
 };
 
 module.exports = { CONFIG, ROOT, DATA };

@@ -23,12 +23,12 @@ const DEFAULT_MAX_USES = 1;
 const DEFAULT_MAX_PER_DAY = 500;
 const RETRIES = 8;
 /** Debounce for flushing claims to disk. The whole state is re-serialised on
- * every flush, and at a heavy send rate that JSON string used to be built
- * every 200 ms — constant multi-megabyte large-object churn against a small
- * heap. Two seconds keeps the file fresh enough (a crash loses at most the
- * last two seconds of claims, which just re-reserve) at a tenth of the
- * allocation pressure. */
-const COLD_MS = 2000;
+ * every flush (tens of MB once the pool is full) — a crash loses at most the
+ * last few seconds of claims, which just re-reserve. Ten seconds keeps the
+ * allocation churn small against the service heap cap. */
+const COLD_MS = 10000;
+/** Effective debounce: CONFIG.claimFlushMs (tests shorten it). */
+const flushMs = () => Math.max(10, Number(CONFIG.claimFlushMs) || COLD_MS);
 /** Sweep cooled-down, fully-spent claims hourly so the in-memory state and
  * the file stop growing at the day cap between restarts. */
 const PRUNE_MS = 60 * 60 * 1000;
@@ -66,9 +66,12 @@ class ClaimPool {
   _countToday() {
     const day = this._today;
     let n = 0;
-    for (const per of Object.values(this.state)) {
-      for (const cell of Object.values(per)) {
-        if (this._dayKey(cell.at) === day) n++;
+    // for...in walks the property table in place: no Object.values() array of
+    // hundreds of thousands of cells allocated on the boot path
+    for (const cc in this.state) {
+      const per = this.state[cc];
+      for (const ip in per) {
+        if (this._dayKey(per[ip].at) === day) n++;
       }
     }
     return n;
@@ -128,7 +131,7 @@ class ClaimPool {
     this._timer = setTimeout(() => {
       this._timer = null;
       this._flush();
-    }, COLD_MS);
+    }, flushMs());
     if (this._timer.unref) this._timer.unref();
   }
 
@@ -143,12 +146,17 @@ class ClaimPool {
     }
   }
 
-  /** Drop entries that are both cooled down and fully used, shrink the file. */
+  /** Drop entries that are both cooled down and fully used, shrink the file.
+   * Walks with for...in (no Object.entries pair arrays): the pool can hold
+   * 600k+ addresses on the boot path and materialising them all at once
+   * exhausted the 192 MB service heap at startup. */
   prune() {
     const now = Date.now();
-    for (const [cc, per] of Object.entries(this.state)) {
-      for (const [ip, cell] of Object.entries(per)) {
-        if (now - cell.at > this.cooldownMs && cell.uses >= this.maxUses) delete per[ip];
+    for (const cc in this.state) {
+      const per = this.state[cc];
+      for (const ip in per) {
+        const cell = per[ip];
+        if (cell && now - cell.at > this.cooldownMs && cell.uses >= this.maxUses) delete per[ip];
       }
       if (!Object.keys(per).length) delete this.state[cc];
     }

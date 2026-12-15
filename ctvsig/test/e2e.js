@@ -39,6 +39,7 @@ const api = (base, p, method = 'GET', body) =>
   cfg.CONFIG.ledgerFile = path.join(tmp, 'ledger.jsonl');
   cfg.CONFIG.runsFile = path.join(tmp, 'runs.json');
   cfg.CONFIG.claimIpsFile = path.join(tmp, 'claim-ips.json');
+  cfg.CONFIG.claimFlushMs = 400;
   cfg.CONFIG.appTemplatesFile = path.join(tmp, 'app-templates.json');
   cfg.CONFIG.port = 0;
 
@@ -145,7 +146,7 @@ const api = (base, p, method = 'GET', body) =>
   ok('probe 也走领取池', pUS.data.identity.ip_source === 'pool' && /^\d+\.\d+\.\d+\.\d+$/.test(pUS.data.identity.ip), JSON.stringify({ src: pUS.data.identity.ip_source, ip: pUS.data.identity.ip }));
   // the claim flush is debounced 2 s (a crash loses at most the last two
   // seconds of claims), so wait past that window before reading the file
-  await new Promise((r) => setTimeout(r, 2200));
+  await new Promise((r) => setTimeout(r, 900));
   const claimFile = JSON.parse(fs.readFileSync(cfg.CONFIG.claimIpsFile, 'utf8'));
   ok('领到的地址已记入池账', Boolean(claimFile.US && claimFile.US[pUS.data.identity.ip]), JSON.stringify(claimFile).slice(0, 200));
   const pJP = await api(base, `/api/app-templates/${rid}/probe`, 'POST', { arm: 'ctv', geo: 'JP' });
@@ -153,7 +154,7 @@ const api = (base, p, method = 'GET', body) =>
   ok('回落外壳也不为空', Boolean(pJP.data.identity.os));
   ok('坏国家在 probe 报错不落空 id', (await api(base, `/api/app-templates/${rid}/probe`, 'POST', { arm: 'ctv', geo: 'ZZ' })).code === 400);
   // a country with no shell at all takes no address, so nothing is burnt there
-  await new Promise((r) => setTimeout(r, 2200));
+  await new Promise((r) => setTimeout(r, 900));
   const afterZZ = JSON.parse(fs.readFileSync(cfg.CONFIG.claimIpsFile, 'utf8'));
   const zzBefore = await makeApp('e2e-roku-zz', { os: { roku: 1 }, query: [['ip', '{{ip}}']] });
   const zzid = 'e2e-roku-zz';
