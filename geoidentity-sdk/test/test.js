@@ -33,6 +33,8 @@ check('所有国家包可生成且字段自洽', () => {
       assert.ok(_.isIPv4(r.ip), `${cc} IP 非法 ${r.ip}`);
       assert.ok(r.ua.includes('Mozilla/5.0') || /^Roku[A-Za-z0-9]*\/DVP-/.test(r.ua), `${cc} UA 形态异常 ${r.ua}`);
       assert.ok(p.hours.length === 24);
+      assert.strictEqual(r.offset, _.offsetMinutes(r.tz), `${cc} 偏移应跟随当前夏令时 ${r.tz}`);
+      assert.strictEqual(r.gmt, _.gmt(r.offset), `${cc} GMT 拼写应与偏移一致`);
       // 型号必须在该国在售清单里，且系统外壳与型号配对
       const pair = p.model[r.brand] && p.model[r.brand].find(([m]) => m === r.model);
       assert.ok(pair, `${cc} 型号不在售 ${r.brand} ${r.model}`);
@@ -41,6 +43,13 @@ check('所有国家包可生成且字段自洽', () => {
       assert.ok(['tv', 'set_top_box', 'mobile_phone'].includes(r.category), `${cc} 类别非法 ${r.category}`);
     }
   }
+});
+
+check('时区偏移跟随夏令时', () => {
+  assert.strictEqual(_.offsetMinutes('America/New_York', Date.UTC(2026, 0, 15, 12)), 300, '冬季应为 GMT-5');
+  assert.strictEqual(_.offsetMinutes('America/New_York', Date.UTC(2026, 6, 15, 12)), 240, '夏季应为 GMT-4');
+  assert.strictEqual(_.offsetMinutes('Asia/Shanghai', Date.UTC(2026, 6, 15, 12)), -480, '上海应为 GMT+8');
+  assert.strictEqual(_.offsetMinutes('Not/AZone'), null, '未知时区应回退');
 });
 
 /* 2. 合成 IP 前缀必须是该国 ISP 段 */
@@ -62,6 +71,16 @@ check('prefixes 暴露段表且 ipSource 可覆盖', () => {
   assert.deepStrictEqual(api.prefixes('ZZ'), [], '未知国家应为空数组');
   assert.strictEqual(api.generate({ country: 'US' }).ip_source, 'synthetic');
   assert.strictEqual(api.generate({ country: 'US', ip: '73.1.2.3', ipSource: 'pool' }).ip_source, 'pool');
+  // 外部指定的池 IP 必须带出它所在前缀的运营商，而不是随机抽一个 ISP
+  for (const idx of [0, Math.floor(us.length / 2), us.length - 1]) {
+    const [pre, op] = us[idx];
+    const ip = `${pre}.77.88`;
+    const r = api.generate({ country: 'US', ip, ipSource: 'pool', seed: idx });
+    assert.strictEqual(r.ip, ip);
+    assert.strictEqual(r.geo, 'US');
+    assert.strictEqual(r.isp, op, `IP ${ip} 应归 ${op}，得到 ${r.isp}`);
+    assert.strictEqual(r.org, op);
+  }
 });
 
 /* 3. 邮编按样式生成 */

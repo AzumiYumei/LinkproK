@@ -78,8 +78,10 @@ function makeIdentity(opts = {}) {
     ipSource = opts.ipSource || 'enum';
   } else {
     const [ispPrefix, name] = _.pick(r, p.isp);
-    ispName = name;
     ip = opts.ip || opts.proxy || _.addressIn(ispPrefix, r);
+    // 指定出口（领取池或真实代理）时，运营商名必须来自该 IP 所在的前缀行；
+    // 只有段表里查不到时才保留随机抽到的那一行。
+    ispName = (opts.ip || opts.proxy ? operatorForIp(p.isp, ip) : null) || name;
     ipSource = opts.ipSource || (_.isIPv4(opts.ip || opts.proxy) ? 'real' : 'synthetic');
   }
 
@@ -124,7 +126,6 @@ function makeIdentity(opts = {}) {
   // mobile 恒 mobile_phone（忽略机型位与 opts.category）；电视取 opts.category > 机型位 > tv
   category = isMobile ? 'mobile_phone' : opts.category || category || 'tv';
 
-  const offset = _.TZ_OFFSET_MIN[tz];
   // 枚举模式：设备/家庭号由「全局唯一序号」(deviceSeed 优先，否则 index) 双射
   // 推得——同任务不重复、跨任务不重样；IP 用每国序号，设备号用全局序号，避免
   // 不同国家同一序号撞号
@@ -136,8 +137,11 @@ function makeIdentity(opts = {}) {
 
   const geoCoords = require('./coords').COORDS[cityName];
   const jitter = (v) => v == null ? null : Number((v + (r() - 0.5) * 0.06).toFixed(4));
-  // JS getTimezoneOffset 同号（西为正）；表里缺失时给一个合理默认
-  const offsetMin = offset == null ? (isMobile ? -480 : 0) : offset;
+  // JS getTimezoneOffset 同号（西为正）。优先按当前时刻算真实偏移（含夏令时），
+  // 无 Intl 数据时回退 SDK 固定表，再缺就给一个合理默认。
+  const liveOffset = _.offsetMinutes(tz);
+  const fixedOffset = _.TZ_OFFSET_MIN[tz];
+  const offsetMin = liveOffset != null ? liveOffset : fixedOffset == null ? (isMobile ? -480 : 0) : fixedOffset;
 
   const rec = {
     kind: isMobile ? 'mobile' : 'ctv',
@@ -201,6 +205,33 @@ function makeIdentity(opts = {}) {
   rec.id = recipeId(cc, `${ip}|${deviceId}`);
   if (opts.withFingerprint) rec.fingerprint = fingerprint(rec, _.rng(opts.seed == null ? undefined : [opts.seed, 17]));
   return rec;
+}
+
+/** 在国家的 ISP 段表里找覆盖该 IP 的最长前缀，返回对应运营商名（无则 null）。 */
+function operatorForIp(rows, ip) {
+  const parts = String(ip).split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  const value = ((parts[0] * 256 + parts[1]) * 256 + parts[2]) * 256 + parts[3];
+  let best = null;
+  let bestBits = -1;
+  for (const [prefix, name] of rows || []) {
+    const text = String(prefix);
+    const slash = text.lastIndexOf('/');
+    const addr = slash === -1 ? text : text.slice(0, slash);
+    // 与 util.addressIn 同口径：无掩码的 `a.b` 视为 /16
+    const bits = slash === -1 ? 16 : Number(text.slice(slash + 1));
+    const octets = addr.split('.').map(Number);
+    if (octets.length < 2 || octets.length > 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) continue;
+    if (!Number.isInteger(bits) || bits < 8 || bits > 32) continue;
+    while (octets.length < 4) octets.push(0);
+    const base = ((octets[0] * 256 + octets[1]) * 256 + octets[2]) * 256 + octets[3];
+    const size = Math.pow(2, 32 - bits);
+    if (Math.floor(value / size) === Math.floor(base / size) && bits > bestBits) {
+      bestBits = bits;
+      best = name;
+    }
+  }
+  return best;
 }
 
 /** 在品牌 × 机型清单里找第一个匹配外壳的机型，返回 [品牌, 机型, 外壳, 类别]。

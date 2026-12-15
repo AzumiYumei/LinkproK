@@ -124,14 +124,23 @@ check('领取池不重复、不越境、断供返回 null', () => {
   const pool = new ClaimPool(path.join(tmp, 'claims.json'));
   const prefixes = geo.pack('US').isp;
   const seen = new Set();
+  let firstIp = null;
   for (let i = 0; i < 300; i++) {
     const ip = pool.reserve('US');
     assert.ok(ip, `第 ${i} 条断供`);
+    if (!firstIp) firstIp = ip;
     assert.ok(!seen.has(ip), `冷却期内重复 ${ip}`);
     seen.add(ip);
     const prefix = ip.slice(0, ip.indexOf('.', ip.indexOf('.') + 1) + 1);
     assert.ok(prefixes.some(([pre]) => prefix.startsWith(pre)), `段外 IP ${ip}`);
   }
+  // 池 IP 交给身份层后，运营商 / 国家都必须随这条 IP 的前缀走
+  const firstRow = prefixes.find(([pre]) => firstIp.startsWith(`${pre}.`));
+  const poolRec = identity.makeIdentity({ cc: 'US', ip: firstIp, ipSource: 'pool' });
+  assert.strictEqual(poolRec.geo, 'US');
+  assert.strictEqual(poolRec.ip, firstIp);
+  assert.strictEqual(poolRec.isp, firstRow[1], `池 IP ${firstIp} 的运营商应为 ${firstRow[1]}，得到 ${poolRec.isp}`);
+  assert.strictEqual(poolRec.org, firstRow[1]);
   // a spent pool falls back to null, not a throw
   pool.maxPerDay = 0;
   assert.strictEqual(pool.reserve('US'), null);
@@ -642,6 +651,23 @@ check('流式规划器：分块有序、总量守恒、按容量钳制', () => {
   const clamped = require('../lib/schedule').clampQuota([1, 1], [100, 50], 400);
   assert.strictEqual(clamped.quota.reduce((a, b) => a + b, 0), 150);
   assert.strictEqual(clamped.capped, true, '超出总容量应标记 capped');
+  // a flat-sized task whose country quota exceeds capacity also routes
+  // through the streaming planner instead of wrapping its index into repeats
+  const sdk = require('../lib/sdk');
+  const prevCapacity = sdk.capacity;
+  sdk.capacity = () => 10;
+  try {
+    const { Run } = require('../lib/runner');
+    const run = new Run({
+      def: { name: 'over-cap', count: 100, geoList: ['US'], geoWeights: [1], days: 0, concurrency: 1, timeout: 1000, recordMode: 'none' },
+      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'over-cap.jsonl')), onEvent: () => {},
+    });
+    run.prepare();
+    assert.ok(run._stream, '超出地址容量的任务应改走流式钳制');
+    assert.strictEqual(run._count, 10, '钳制后总量应为容量上限');
+  } finally {
+    sdk.capacity = prevCapacity;
+  }
 });
 
 check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复', async () => {
@@ -689,6 +715,35 @@ check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复'
     assert.ok(run._active.size === 0, `收尾后不应有在飞槽位，实得 ${run._active.size}`);
   } finally {
     CONFIG.streamChunk = prevChunk;
+  }
+});
+
+check('平铺运行：池干涸时按国家枚举唯一 IP，ISP 与国家不跑偏', async () => {
+  const { Run } = require('../lib/runner');
+  const t = template.normalize({
+    name: 'flat-enum', url: 'http://127.0.0.1:1/ok',
+    query: [['cc', '{{geo}}'], ['ip', '{{ip}}']],
+    successStatus: 200, expect: EMPTY,
+  });
+  const l = new Ledger(path.join(tmp, 'flat-enum.jsonl'));
+  const run = new Run({
+    def: { name: 'flat-enum', count: 60, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 0, days: 0, concurrency: 1, timeout: 1000, recordMode: 'all', taskRows: 5000 },
+    template: t, identities: new IdentityStore(), ledger: l,
+    pool: { reserve: () => null, release: () => {} },
+    onEvent: () => {},
+  });
+  run.prepare();
+  assert.ok(!run._stream, '应走平铺模式');
+  for (let i = 0; i < run._count; i++) await run._fire(i);
+  assert.ok(run._uidx && run._uidx.length === 60, '首次池干涸后才按需建立每国序号');
+  const rows = l.ringRows(run.id);
+  assert.strictEqual(rows.length, 60);
+  assert.strictEqual(new Set(rows.map((r) => r.ip)).size, 60, '同一任务内 IP 应全部唯一');
+  assert.strictEqual(new Set(rows.map((r) => r.identity)).size, 60, '跨国家设备号也应唯一');
+  for (const r of rows) {
+    assert.strictEqual(r.ipSource, 'enum', `池干涸应落回唯一枚举，实得 ${r.ipSource}`);
+    const pack = geo.pack(r.geo);
+    assert.ok(pack.isp.some(([pre]) => r.ip.startsWith(`${pre}.`)), `${r.geo} 段外 IP ${r.ip}`);
   }
 });
 
@@ -1249,7 +1304,7 @@ check('高并发：500 并发配置生效、全局预算允许跑到 500、无�
 
 /* --- 10z-e2. claim pool entry cap: long-running services must stay bounded
  * in heap/file even across days; newest claims win, oldest rotate out. --- */
-check('领取池条目上限：旧条目轮换、内存与文件有界', () => {
+check('领取池条目上限：不轮换冷却中的条目、内存与文件有界', () => {
   const { ClaimPool } = require('../lib/claimpool');
   const { CONFIG } = require('../lib/config');
   const prevCap = CONFIG.claimMaxEntries;
@@ -1280,8 +1335,16 @@ check('领取池条目上限：旧条目轮换、内存与文件有界', () => {
     let savedCount = 0;
     for (const cc in saved) for (const ip in saved[cc]) savedCount++;
     assert.strictEqual(savedCount, 50, '裁剪后的账本应立即落盘，避免下次启动再解析大文件');
-    // continuing to reserve rotates old entries instead of growing without bound
-    for (let i = 0; i < 60; i++) assert.ok(pool.reserve('US'), `reserve ${i} 应成功`);
+    // every retained entry is still inside the cooldown: refuse new claims
+    // instead of rotating a burnt address back into circulation
+    assert.strictEqual(pool.reserve('US'), null, '满额且条目仍在冷却时不应轮换');
+    assert.ok(count() <= 50, `运行期条目数不得超过上限：${count()}`);
+    assert.ok(pool.state.US['10.0.0.120'], '冷却中的最新条目应保留');
+    // once one entry cools down, prune frees its slot and claims resume
+    pool.state.US['10.0.0.120'].at -= pool.cooldownMs + 1000;
+    pool.prune();
+    assert.strictEqual(count(), 49, `冷却到期条目应被清理：${count()}`);
+    assert.ok(pool.reserve('US'), '清理后应可继续领取');
     assert.ok(count() <= 50, `运行期条目数不得超过上限：${count()}`);
   } finally {
     CONFIG.claimMaxEntries = prevCap;

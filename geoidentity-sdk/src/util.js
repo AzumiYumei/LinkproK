@@ -128,6 +128,37 @@ const TZ_ALIAS_APPLE = {
   'Europe/London': 'Europe/London', 'Europe/Berlin': 'Europe/Berlin', 'Asia/Kolkata': 'Asia/Kolkata',
 };
 
+/** 时区在某一时刻的真实 UTC 偏移（分钟，与本机 getTimezoneOffset 同号，西为正；含夏令时）。
+ * 失败（未知时区/无 Intl）返回 null，由调用方回退固定表。按小时缓存，发送热路径只付一次 Intl 成本。 */
+const _offsetFmt = new Map();
+const _offsetCache = new Map();
+function offsetMinutes(tz, ms = Date.now()) {
+  if (!tz) return null;
+  const hour = Math.floor(ms / 3600000);
+  const key = `${tz}|${hour}`;
+  if (_offsetCache.has(key)) return _offsetCache.get(key);
+  let v = null;
+  try {
+    let f = _offsetFmt.get(tz);
+    if (!f) {
+      f = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+      });
+      _offsetFmt.set(tz, f);
+    }
+    const p = {};
+    for (const part of f.formatToParts(ms)) if (part.type !== 'literal') p[part.type] = part.value;
+    const asUTC = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+    v = Math.round((Math.floor(ms / 1000) * 1000 - asUTC) / 60000);
+  } catch {
+    v = null;
+  }
+  if (_offsetCache.size > 4096) _offsetCache.clear();
+  _offsetCache.set(key, v);
+  return v;
+}
+
 /** GMT+N 拼写（JS 客户端会把 offset 反过来写成 GMT+8 之类）。 */
 function gmt(offsetMinutes) {
   if (offsetMinutes === 0) return 'GMT';
@@ -337,7 +368,7 @@ function uidFromSeed(seed, key = 0) {
 
 module.exports = {
   rng, pick, int, hex, digit, uuid, weighted, fromPattern, addressIn,
-  isIPv4, isCC, isIanaTz, TZ_OFFSET_MIN, TZ_ALIAS_APPLE, gmt, SHADER_HINTS,
+  isIPv4, isCC, isIanaTz, TZ_OFFSET_MIN, TZ_ALIAS_APPLE, offsetMinutes, gmt, SHADER_HINTS,
   hash32, feistel16, unfeistel16, feistel254x254, unfeistel254x254, feistel32, unfeistel32, uidFromSeed,
   addressSpace, enumerateAddress, HOSTS_PER_PREFIX, coprimeStride,
 };

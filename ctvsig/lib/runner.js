@@ -131,6 +131,7 @@ class Run {
     // slot table: parallel typed arrays, built by prepare()
     this._at = null;
     this._geoIdx = null;
+    this._uidx = null;
     this._state = null;
     this._countryList = [];
     this._count = 0;
@@ -246,13 +247,24 @@ class Run {
     const hasCtv = this.armTpls.some((t) => (t.kind || 'ctv') !== 'mobile');
     const shellTpl = this.armTpls.find((t) => (t.kind || 'ctv') !== 'mobile') || this.tpl;
 
+    // The flat planner keeps no capacity clamp of its own: if any country's
+    // planned share exceeds its enumerable address space, route the task
+    // through the streaming planner (which clamps and redistributes) even
+    // when n is below streamFrom, so no task can wrap an index into repeats.
+    const totalW = weights.reduce((a, w) => a + Math.max(0, Number(w) || 0), 0);
+    const shares = totalW > 0
+      ? weights.map((w) => Math.max(0, Number(w) || 0) / totalW)
+      : weights.map(() => 1 / Math.max(1, list.length));
+    const flatQuota = schedule.maxRemainder(shares.map((s) => s * n), n);
+    const overCapacity = list.some((cc, i) => flatQuota[i] > schedule.capacityOf(cc));
+
     // streaming mode: a task too large for a flat table is planned block by
     // block, so prepare() itself is O(1) in `n` (only the span skeleton and
     // per-country quotas are built, all tiny). Covers 尽快发 (days = 0) too:
     // a huge burst task stays memory-flat instead of materializing a
     // ~12 B/slot table in one shot. `def.stream === true` forces the streaming
     // path for any size (tests and ops debugging).
-    if (n > streamFrom || this.def.stream === true) {
+    if (n > streamFrom || this.def.stream === true || overCapacity) {
       const curve = this.def.curve || {};
       const nodes = Array.isArray(curve.nodes) && curve.nodes.length >= 2 ? curve.nodes : null;
       const mode = nodes && (curve.mode === 'custom' || curve.mode === 'preset') ? curve.mode : 'local';
@@ -278,6 +290,7 @@ class Run {
       this._count = plan.n;
       this._at = null;
       this._geoIdx = null;
+      this._uidx = null;
       this._state = null;
       this._shell = null;
       this.planBins = plan.bins;
@@ -356,6 +369,7 @@ class Run {
     this._markers = new Map();
     this._at = at;
     this._geoIdx = geoIdx;
+    this._uidx = null; // built lazily on the first pool miss for enum fallback
     this._state = state;
     this._count = n;
     this.stats.total = n;
@@ -794,6 +808,20 @@ class Run {
     };
   }
 
+  /** Per-slot, per-country sequential ordinal (flat mode, built on demand).
+   * Lazy so tasks whose pool claims succeed keep the old flat footprint; once
+   * the pool is dry (or absent) enumeration falls back to the same unique
+   * in-country sequence the streaming planner uses. */
+  _ensureUidx() {
+    if (this._uidx) return this._uidx;
+    const n = this._count || 0;
+    const u = new Uint32Array(n);
+    const perCountry = new Array(this._countryList.length).fill(0);
+    for (let k = 0; k < n; k++) u[k] = perCountry[this._geoIdx[k]]++;
+    this._uidx = u;
+    return u;
+  }
+
   /** Ensure the block containing absolute slot `i` is materialized. */
   _ensureWindow(i) {
     // planned slots only: a negative/out-of-range index is a pseudo-slot (or a
@@ -818,12 +846,14 @@ class Run {
 
   async _fire(i, data) {
     const desc = data || this._slotData(i);
-    const { geo, shell, idx } = desc;
+    const { geo, shell } = desc;
+    let idx = desc.idx;
+    // enumerated slots (streaming, or flat after a pool miss) use the global
+    // slot index as the device seed, so per-country IP ordinals never collide
+    // across countries and a streaming block reload keeps the same household
+    let deviceSeed = idx != null ? desc.seed : undefined;
     const armIdx = this._armOf(i);
     const tpl = this.armTpls[armIdx] || this.tpl;
-    // streaming slots carry their own seed so a block reload keeps the same
-    // household; flat slots keep the synthetic (random) behaviour
-    const deviceSeed = this._stream ? desc.seed : undefined;
     // `key` feeds the marker/drama hash; the planned slot index is the key
     const key = i;
     // the device, and its one-shot markers, are made once per slot. The entry
@@ -839,13 +869,19 @@ class Run {
       if (!slot) {
         const ip = this.pool ? this.pool.reserve(geo) : undefined;
         reserved = ip;
+        if (!ip && idx == null && !this._stream && this._geoIdx) {
+          idx = this._ensureUidx()[i];
+          deviceSeed = desc.seed != null ? desc.seed : i;
+        }
         identity = this.identities.mint({
           geo,
           kind: tpl.kind || 'ctv',
           // a mobile slot never carries a TV shell, even in a mixed task
           os: (tpl.kind || 'ctv') === 'mobile' ? undefined : shell,
           ip,
-          ipSource: !this.pool ? undefined : ip ? 'pool' : 'synthetic-dup',
+          // pool claims are 'pool'; when the pool is dry/absent the SDK's
+          // deterministic per-country enumeration labels the address 'enum'
+          ipSource: ip ? 'pool' : undefined,
           index: idx,
           deviceSeed,
           key: this._key,
@@ -1157,6 +1193,7 @@ class Run {
   _releaseSlots() {
     this._at = null;
     this._geoIdx = null;
+    this._uidx = null;
     this._state = null;
     this._countryList = [];
     this._shell = null;

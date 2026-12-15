@@ -6,7 +6,10 @@
  * as soon as a task gets large enough (the same `a.b` and a 1/254 chance on
  * the last two octets). This pool remembers what a country has already spent
  * and retries inside the prefix before giving up, so `ipSource` can stay
- * `'pool'` instead of falling back to `'synthetic-dup'`.
+ * `'pool'`; when the pool is dry (daily cap or a full bounded ledger) the
+ * runner falls back to the SDK's deterministic per-country enumeration, which
+ * still hands out a unique address inside the country's prefixes and keeps the
+ * ISP operator aligned with that address.
  *
  * The on-disk document is `{ CC: { "a.b.c.d": {at, uses} } }`; an entry is
  * unusable for `cooldownHours` and after `maxUsesPerIp` uses. Writes are
@@ -205,9 +208,11 @@ class ClaimPool {
     if (!prefixes.length) return null;
 
     if (this.maxEntries > 0 && this._count >= this.maxEntries) {
-      // trim down to 90% in one batch so the cost is amortised over many
-      // claims instead of searching for the oldest on every reserve
-      this._count = this._trimToCap(Math.max(1, Math.floor(this.maxEntries * 0.9)));
+      // Never rotate entries that are still inside their cooldown: that would
+      // hand a burnt address out again and shadow the next attribution. The
+      // hourly prune frees cooled entries; until then the caller falls back to
+      // the SDK's deterministic per-country enumeration.
+      return null;
     }
 
     for (let tries = 0; tries < RETRIES; tries++) {

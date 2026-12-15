@@ -121,7 +121,7 @@ US GB CA AU DE FR ES IT NL BR MX AR IN ID PH VN TH TR PL JP KR SA AE EG ZA NG
 
 不在此列的国家可以用 `geoId.data.MARKETS` 自行扩展：往 `src/data.js` 里加一个国家包（语言、城市+时区+邮编样式+区号、机型清单、ISP 段、作息曲线、`CITY_REGION` 映射），所有生成逻辑自动生效。
 
-`ip` 落点由各包的 ISP 段决定；`geoId.prefixes(cc)` 返回该国的段表 `[前缀, 运营商]`，供外部地址池挑段。段表随包内置，运行时不联网核对（`scripts/gen-prefixes.js` 是一次性重生成工具）。
+`ip` 落点由各包的 ISP 段决定；`geoId.prefixes(cc)` 返回该国的段表 `[前缀, 运营商]`，供外部地址池挑段。指定 `ip`（如池地址或真实出口）时，`isp`/`org` 按该 IP 在段表里的最长匹配前缀给出对应运营商。段表随包内置，运行时不联网核对（`scripts/gen-prefixes.js` 是一次性重生成工具）。
 
 ## 字段一览
 
@@ -133,7 +133,7 @@ US GB CA AU DE FR ES IT NL BR MX AR IN ID PH VN TH TR PL JP KR SA AE EG ZA NG
 | 应用/标记 | `app_version` `sdk_version` `sub1` `clickid` `household_id` |
 | 元数据 | `id`（recipeId）`label` `created_at` |
 
-`ip_source`：`synthetic`（段内合成）/ `real`（传入的真实出口）；外部池取址时可传 `ipSource: 'pool'` 覆盖。`category` 是 AF 的 `af_source_device_category`：电视默认 `tv`，手机恒 `mobile_phone`（可覆盖电视值）。
+`ip_source`：`synthetic`（段内合成）/ `real`（传入的真实出口）/ `enum`（枚举模式）/ `pool`（外部池取址时用 `ipSource: 'pool'` 覆盖）。传入 `ip` 时，`isp`/`org` 取该 IP 所在前缀（最长匹配）对应的运营商，不再随机抽一个 ISP。`category` 是 AF 的 `af_source_device_category`：电视默认 `tv`，手机恒 `mobile_phone`（可覆盖电视值）。
 
 ## 自测
 
@@ -141,7 +141,7 @@ US GB CA AU DE FR ES IT NL BR MX AR IN ID PH VN TH TR PL JP KR SA AE EG ZA NG
 npm test        # 或 node test/test.js
 ```
 
-17 项断言，覆盖全部国家包的自洽性（语言/时区/城市/州/ISP/型号-外壳配对）、IP 段约束、邮编样式、UA 与版本字段一致性、电视/手机语义字段（平台映射、`category`、gaid/idfv、display/dpr）、`ipSource` 覆盖与段表导出、种子复现、绑定解析与输入校验。
+18 项断言，覆盖全部国家包的自洽性（语言/时区/城市/州/ISP/型号-外壳配对）、IP 段约束与指定 IP 的 ISP 对齐、夏令时偏移、邮编样式、UA 与版本字段一致性、电视/手机语义字段（平台映射、`category`、gaid/idfv、display/dpr）、`ipSource` 覆盖与段表导出、种子复现、绑定解析与输入校验。
 
 ## 设计约定
 

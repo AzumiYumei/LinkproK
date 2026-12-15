@@ -937,7 +937,7 @@ async function route(req, res, url) {
     try {
       identity = identities.mint({
         geo, kind: t.kind, os: pick ? pick.shell : undefined, ip,
-        ipSource: geo ? (ip ? 'pool' : 'synthetic-dup') : undefined,
+        ipSource: ip ? 'pool' : undefined,
       });
       if (poisoned) {
         out.problems = [`${geo} 没有可用外壳`];
