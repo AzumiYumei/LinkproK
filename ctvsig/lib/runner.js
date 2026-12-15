@@ -79,6 +79,13 @@ const EDGE_QUEUE_SPAN_MS = 4 * EDGE_COOLDOWN_MS;
  * concurrency factor; the factor never drops below 100/base (≈ one probe). */
 const EDGE_GATE_RUN = 8;
 
+/** The make-up (补发) queue is capped: under a failure storm every settled
+ * slot queues a replacement, and if replacements drain slower than failures
+ * arrive the queue grows without bound (~300 B per entry — a 500k-failure
+ * backlog is the OOM). Past the cap the failure stays a plain shortfall
+ * (already counted in delivery.shortfall), just without a make-up ride. */
+const TOPUP_QUEUE_MAX = 2000;
+
 /** A task record restored from disk cannot resume; a state that was live when
  * the service stopped comes back as `interrupted` so its rows stay viewable. */
 const LIVE_STATES = new Set(['pending', 'running', 'stopping']);
@@ -734,19 +741,13 @@ class Run {
     }
     // streaming slots between `done` and the cursor were in flight or parked
     // for a retry at the crash; their retry state cannot be rebuilt and the
-    // plan only seeks forward, so they can never settle. Count them as
-    // skipped — after the counter restore above, which would otherwise
-    // overwrite it — so `_pending` can still reach zero and a revived
-    // streaming task can reach its own end instead of running forever.
+    // plan only seeks forward, so they can never settle. They are ALL the
+    // unsettled-dispatched slots in [0, cursor) — including the ones earlier
+    // restarts already counted — so the count is ABSOLUTE (not an increment):
+    // an increment would re-add every earlier restart's skips and break the
+    // done+skipped+pending == total invariant across repeated crashes.
     if (this._stream) {
-      // streaming slots between `done` and the cursor were in flight or parked
-      // for a retry at the crash; their retry state cannot be rebuilt and the
-      // plan only seeks forward, so they can never settle. Count them as
-      // skipped (after the counter restore above, which would otherwise
-      // overwrite it) and hang pending off the cursor — otherwise `_pending`
-      // keeps those slots forever and a revived streaming task can never
-      // reach its own end, staying "running" with nothing left to send.
-      this.stats.skipped += Math.max(0, cursor - this.stats.done);
+      this.stats.skipped = Math.max(0, cursor - this.stats.done);
       this._pending = Math.max(0, this._count - cursor);
     }
     if (Array.isArray(snap.actualBins)) this.actualBins = snap.actualBins.slice(0, 24).map(Number);
@@ -1099,6 +1100,7 @@ class Run {
     if (!(this._topupCap > 0)) return;
     if (round > this._topupCap) return;
     if (this._topupMade >= this._count * this._topupCap) return;
+    if (this._topupQueue.length >= TOPUP_QUEUE_MAX) return;
     const idx = this._topupSeq++;
     this._topupMade++;
     // arm comes from the failed slot's own template; the drama too, so a
@@ -1292,6 +1294,10 @@ class Run {
         }
         // a due CDN edge re-announce rides ahead of the table (serialised)
         this._drainEdge((id, data) => launch(id, false, data), active, limit);
+        // make-ups ride AHEAD of the timeline: under a failure storm the
+        // backlog always fills every worker and the queue would starve and
+        // grow without bound (the OOM of 12-15)
+        this._drainTopups((id, data) => launch(id, false, data), active, limit);
         // then the ordered table; the first future slot ends the pass
         while (cursor < n && active.size < limit && at[cursor] <= now) {
           if (st[cursor] === PENDING) {
@@ -1308,11 +1314,6 @@ class Run {
         }
         retryList.length = w;
         this._cursor = cursor; // saved for a possible resume
-        // make-up sends: replacements for planned slots that failed for good.
-        // They fire as soon as a worker frees (there is no plan instant to wait
-        // for). `!this._pending` keeps the tail honest: the loop only exits once
-        // every planned slot settled AND the make-up queue is empty/done.
-        this._drainTopups((id, data) => launch(id, false, data), active, limit);
         if (!this._pending && active.size === 0 && !this._topupActive && !this._topupQueue.length && !this._edge.size) return;
         let next = cursor < n ? at[cursor] : Infinity;
         for (const i of retryList) if (at[i] < next) next = at[i];
@@ -1446,10 +1447,11 @@ class Run {
           launch(cursor - 1, data);
         }
         this._cursor = cursor;
-        // make-up sends ride the same ceiling: they only fire when a worker is
-        // free, and the loop stays alive until their queue has drained
+        // make-ups ride AHEAD of the timeline: under a failure storm the
+        // backlog always fills every worker and the queue would starve and
+        // grow without bound (the OOM of 12-15)
         this._drainTopups((id, data) => launch(id, data), active, limit);
-        // a due CDN edge re-announce rides ahead of the timeline (serialised)
+        // a due CDN edge re-announce rides ahead of the timeline
         this._drainEdge((id, data) => launch(id, data), active, limit);
         if (!this._pending && active.size === 0 && parked.size === 0 && !this._topupActive && !this._topupQueue.length && !this._edge.size) return;
         // next wake: earliest of the next due slot, a parked retry or an edge
@@ -1599,4 +1601,4 @@ function binShells(shells) {
   return bins;
 }
 
-module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL };
+module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL, TOPUP_QUEUE_MAX };

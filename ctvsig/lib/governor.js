@@ -26,6 +26,8 @@ const { CONFIG } = require('./config');
 const STALE_MS = 45000;
 /** Heap/RSS probe cadence. */
 const MEM_PROBE_MS = 2000;
+/** Recovery needs the pressure gone for this long before stepping back down. */
+const RECOVER_STABLE_MS = 8000;
 /** A fresh task starts here (clamped to its own base), not at full base. */
 const RAMP_START = 8;
 /** Ramp doubling cadence. */
@@ -45,6 +47,7 @@ class Governor {
     this._runs = new Map(); // id -> { base, active, ramp, rampAt, at }
     this._probeAt = 0;
     this._levelIdx = 0;
+    this._recoverAt = 0;
     this._lastDetail = '';
   }
 
@@ -101,7 +104,6 @@ class Governor {
   /** Heap + RSS probe, throttled; sheds a level at once, recovers gradually. */
   _probe(now) {
     if (now - this._probeAt < MEM_PROBE_MS) return;
-    const first = this._probeAt === 0;
     this._probeAt = now;
     let heapRatio = 0;
     let rssRatio = 0;
@@ -121,13 +123,20 @@ class Governor {
     ); // 0 = full speed
     if (target > this._levelIdx) {
       this._levelIdx = target;
+      this._recoverAt = 0;
       this._log(now, ratio, heapRatio, rssRatio, 'shedding');
     } else if (target < this._levelIdx) {
-      // one level back per probe window, so a burst does not oscillate
-      this._levelIdx--;
-      this._log(now, ratio, heapRatio, rssRatio, 'recovering');
-    } else if (first) {
-      this._log(now, ratio, heapRatio, rssRatio, 'watching');
+      // recovery needs the pressure to stay gone for a few probes: a churny
+      // steady state would otherwise oscillate the level (and the journal)
+      // every couple of seconds
+      if (!this._recoverAt) this._recoverAt = now;
+      if (now - this._recoverAt >= RECOVER_STABLE_MS) {
+        this._recoverAt = now;
+        this._levelIdx--;
+        this._log(now, ratio, heapRatio, rssRatio, 'recovering');
+      }
+    } else {
+      this._recoverAt = 0;
     }
   }
 
@@ -140,7 +149,7 @@ class Governor {
   _log(now, ratio, heapRatio, rssRatio, what) {
     const pct = (r) => `${Math.round(r * 100)}%`;
     const detail = `heap ${pct(heapRatio)}${CONFIG.rssBudgetBytes > 0 ? ` rss ${pct(rssRatio)}` : ''} -> level ${LEVELS[this._levelIdx]}`;
-    if (detail !== this._lastDetail || what !== 'watching') {
+    if (what !== 'watching' || detail !== this._lastDetail) {
       this._lastDetail = detail;
       console.warn(`[governor] ${new Date(now).toISOString()} ${what}: ${detail}`);
     }

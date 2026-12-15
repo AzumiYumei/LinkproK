@@ -1093,6 +1093,83 @@ check('流式尽快发：大 burst 任务按块发完、每槽恰好一次', asy
   }
 });
 
+/* --- the make-up queue is capped: a failure storm queues one replacement
+ * per settled slot, and if replacements drain slower than failures arrive
+ * the queue would grow without bound (~300 B/entry = the 12-15 OOM). --- */
+check('补发队列封顶：风暴下队列有界、超限只记缺口', async () => {
+  const http = require('http');
+  const { Run } = require('../lib/runner');
+  const runner = require('../lib/runner');
+  let srv;
+  try {
+    srv = http.createServer((req, res) => {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('no');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const tpl = template.normalize({
+      name: 'topucap', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      query: [['cc', '{{geo}}']], successStatus: 200,
+      successJson: { status: 'OK' }, expect: EMPTY,
+    });
+    const run = new Run({
+      def: { retries: 0, days: 0, concurrency: 4, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 100000, topup: 1 },
+      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'topucap.jsonl')), onEvent: () => {},
+    });
+    run.prepare();
+    // saturate the make-up queue past its cap
+    for (let k = 0; k < runner.TOPUP_QUEUE_MAX + 50; k++) run._queueTopup(tpl, { promo: null }, 'US', 'tizen', null, 0, 1);
+    assert.strictEqual(run._topupQueue.length, runner.TOPUP_QUEUE_MAX, `补发队列应有硬上限：${run._topupQueue.length}`);
+    assert.strictEqual(run._topupData.size, runner.TOPUP_QUEUE_MAX, '队列与数据应一一对应');
+    // an actual failure with a full queue still settles (shortfall, no re-queue)
+    const verdict = await run._fire(0);
+    assert.strictEqual(verdict, 'done', `队列满时失败应正常结算：${verdict}`);
+    assert.strictEqual(run._topupQueue.length, runner.TOPUP_QUEUE_MAX, '满队列不吸收新补发');
+    assert.strictEqual(run._topupData.size, runner.TOPUP_QUEUE_MAX, '队列与数据一一对应不被破坏');
+    assert.strictEqual(run._failedSlots, 1, '缺口照常计数');
+    assert.strictEqual(run.stats.failed, 1);
+    assert.strictEqual(run._markers.size, 0, '结算应释放设备');
+  } finally {
+    if (srv) srv.close();
+  }
+});
+
+/* --- repeated restarts: each revival must count the unsettled gap ABSOLUTELY
+ * (cursor - done), not incrementally — the increment re-added every earlier
+ * restart's skips and broke done+skipped+pending == total after 13 crashes. --- */
+check('多次重启：skipped 绝对计数，守恒不漂移', () => {
+  const { Run } = require('../lib/runner');
+  const { CONFIG } = require('../lib/config');
+  const prevChunk = CONFIG.streamChunk;
+  CONFIG.streamChunk = 40;
+  try {
+    const tpl = template.normalize({ name: 'multi-revive', url: 'http://127.0.0.1:1/ok', query: [['cc', '{{geo}}']], successStatus: 200, expect: EMPTY });
+    const mk = () => new Run({
+      def: { name: 'multi-revive', count: 1000, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 1, concurrency: 4, timeout: 5000, recordMode: 'none', stream: true },
+      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'multi-revive.jsonl')), onEvent: () => {},
+    });
+    let run = mk();
+    run.prepare();
+    // 13 crash-revives with a growing cursor, like the incident
+    for (let k = 0; k < 13; k++) {
+      run._cursor = Math.min(run._count, 40 * (k + 1));
+      run.stats.done = Math.max(0, run._cursor - 7);
+      run.stats.sent = run.stats.done;
+      run._pending = run._count - run.stats.done;
+      const snap = run.snapshot();
+      const revived = mk();
+      revived.prepare();
+      revived.resumeFrom(snap);
+      const st = revived.stats;
+      const pend = revived._pending;
+      assert.strictEqual(st.done + st.skipped + pend, run._count, `第 ${k + 1} 次复活后守恒破坏：${st.done}+${st.skipped}+${pend} != ${run._count}`);
+      run = revived;
+    }
+  } finally {
+    CONFIG.streamChunk = prevChunk;
+  }
+});
+
 /* --- boot adoption: a task rebuilt after a restart serves its pre-crash
  * counters, rows and persist cap from disk — the detail view must not open
  * as a zeroed task just because the session ledger started empty. --- */
