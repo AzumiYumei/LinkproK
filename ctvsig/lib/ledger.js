@@ -59,6 +59,10 @@ class Ledger {
     this._trimming = false;
     // line count of the live file, so trimming never has to read it back
     this._lines = store.countLines(file);
+    // byte size of the live file, for the 5 MiB hard cap
+    this._bytes = (() => {
+      try { return fs.statSync(file).size; } catch { return 0; }
+    })();
     // newest-first session rows, one bucket per task ('all' and ephemeral
     // alike); Map order = least recently active task first, for global trim
     this._rings = new Map();
@@ -207,9 +211,30 @@ class Ledger {
       upstreamHeaders: pickUpstream(row.upstreamHeaders),
     };
     if (onDisk) {
-      store.appendLine(this.file, rec);
-      this.count++;
-      this._lines++;
+      // hard byte cap: when the append would cross maxLedgerBytes, drop the
+      // oldest rows first so the newest failures fit inside the cap
+      // hard byte cap: trim BEFORE appending so file size + this row stays
+      // within maxLedgerBytes (keep 10% headroom so trims are amortised)
+      const cap = CONFIG.maxLedgerBytes;
+      if (cap > 0 && !this._trimming) {
+        const lineBytes = Buffer.byteLength(JSON.stringify(rec)) + 1;
+        if (this._bytes + lineBytes > cap) {
+          this.trimToBytes(Math.max(0, cap - lineBytes - Math.floor(cap * 0.1)));
+        }
+        if (this._bytes + lineBytes > cap) {
+          onDisk = false;
+          note = note || '账本已达 5MB 上限，本条未落盘';
+        }
+      }
+      if (onDisk) {
+        const written = store.appendLine(this.file, rec);
+        this._bytes += written || 0;
+        this.count++;
+        this._lines++;
+      } else {
+        rec.persisted = false;
+        rec.note = note || '未落盘（仅本会话内存）';
+      }
     } else {
       rec.persisted = false;
       rec.note = note || '未落盘（仅本会话内存）';
@@ -259,6 +284,28 @@ class Ledger {
    * path: the tail is copied to a temp file and swapped in, so a burst of
    * appends is never blocked on reading hundreds of megabytes back.
    */
+  /** Rewrite the ledger down to the newest rows fitting in `maxBytes`
+   * (defaults to 90% of the cap, so the next burst has headroom before the
+   * next trim). The tail is copied to a temp file and swapped in. */
+  trimToBytes(maxBytes = Math.floor(CONFIG.maxLedgerBytes * 0.9)) {
+    if (!(CONFIG.maxLedgerBytes > 0)) return;
+    this._trimming = true;
+    try {
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      const kept = store.copyTailBytes(this.file, tmp, Math.max(0, maxBytes));
+      // the append descriptor pins the old inode; drop it before the swap
+      store.releaseAppender(this.file);
+      fs.renameSync(tmp, this.file);
+      this._bytes = kept;
+      this._lines = store.countLines(this.file);
+      this._runCache.clear();
+    } catch {
+      /* a failed trim just means the file grows until the next attempt */
+    } finally {
+      this._trimming = false;
+    }
+  }
+
   trim() {
     this._trimming = true;
     const keep = CONFIG.maxLedgerRows;
@@ -269,6 +316,7 @@ class Ledger {
       store.releaseAppender(this.file);
       fs.renameSync(tmp, this.file);
       this._lines = keep;
+      try { this._bytes = fs.statSync(this.file).size; } catch { this._bytes = 0; }
       this._runCache.clear();
     } catch {
       /* a failed trim just means the file grows until the next attempt */
@@ -494,6 +542,7 @@ class Ledger {
         store.releaseAppender(file);
         fs.renameSync(tmp, file);
         this._lines = kept;
+        try { this._bytes = fs.statSync(file).size; } catch { this._bytes = 0; }
       } else {
         // no rows of this task on disk: drop the copy instead of swapping
         try {

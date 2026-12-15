@@ -73,7 +73,6 @@
         <div class="row">
           <label>并发<input id="run-conc" type="number" min="1" max="400" value="24"></label>
           <label>失败重试<input id="run-retry" type="number" min="0" max="5" value="1"></label>
-          <label>失败补发<input id="run-topup" type="number" min="0" max="3" value="1" title="重试耗尽仍失败的槽，换新设备补发几次（每个失败槽最多补发这么多次），让实发量追平计划；0 = 不补发"></label>
         </div>
         <div class="row">
           <label>铺开天数<input id="run-days" type="number" min="0" max="30" step="1" value="1" title="按地区当地民用日铺开：从创建时刻起算的整整 N 天，N=0 表示尽快发（不铺开）"></label>
@@ -84,9 +83,8 @@
           <label>明细上限（行）<input id="run-rows" type="number" min="0" max="200000" step="1000" value="5000" title="本任务最多写入多少条明细到磁盘；0 = 不写盘。到上限后继续计数，仅保留会话明细"></label>
         </div>
         <div class="row">
-          <label>记录明细<select id="run-record">
-            <option value="all">记录全部信号</option>
-            <option value="fail">仅记录失败信号</option>
+          <label>记录明细<select id="run-record" title="只允许记录失败信号，账本总大小上限 5MB；不记录时只统计数量">
+            <option value="fail" selected>仅记录失败信号</option>
             <option value="none">不记录（只统计）</option>
           </select></label>
         </div>

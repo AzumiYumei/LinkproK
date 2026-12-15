@@ -93,7 +93,9 @@ function appendLine(file, obj) {
     fd = fs.openSync(file, 'a');
     openAppenders.set(file, fd);
   }
-  fs.writeSync(fd, `${JSON.stringify(obj)}\n`);
+  const line = `${JSON.stringify(obj)}\n`;
+  fs.writeSync(fd, line);
+  return Buffer.byteLength(line);
 }
 
 /** Drop a cached descriptor — needed before replacing the file under it. */
@@ -191,7 +193,54 @@ function copyTail(src, dest, keep) {
   }
 }
 
+/**
+ * Copy the newest part of `src` to `dest` bounded by BYTES: keep the trailing
+ * whole lines that fit in `maxBytes` (a hard size cap for the ledger). The
+ * cut always lands on a line start.
+ */
+function copyTailBytes(src, dest, maxBytes) {
+  if (!fs.existsSync(src)) {
+    fs.writeFileSync(dest, '');
+    return 0;
+  }
+  const fd = fs.openSync(src, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size <= maxBytes) {
+      fs.writeFileSync(dest, size ? fs.readFileSync(src) : '');
+      return size;
+    }
+    // start somewhere in the last maxBytes, then advance to the next line start
+    let start = size - Math.max(0, maxBytes);
+    const probe = Buffer.allocUnsafe(Math.min(1 << 16, size - start));
+    fs.readSync(fd, probe, 0, probe.length, start);
+    const nl = probe.indexOf(0x0a);
+    if (nl < 0) {
+      // a single line longer than the budget: drop it entirely
+      start = size;
+    } else {
+      start += nl + 1;
+    }
+    const out = fs.openSync(dest, 'w');
+    try {
+      const b = Buffer.allocUnsafe(1 << 20);
+      let at = start;
+      while (at < size) {
+        const n = fs.readSync(fd, b, 0, Math.min(b.length, size - at), at);
+        if (!n) break;
+        fs.writeSync(out, b, 0, n);
+        at += n;
+      }
+    } finally {
+      fs.closeSync(out);
+    }
+    return size - start;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 module.exports = {
   ensureDir, readJson, writeJson, appendLine, releaseAppender, trimLog, readLines, nowIso,
-  countLines, copyTail, streamLines,
+  countLines, copyTail, copyTailBytes, streamLines,
 };

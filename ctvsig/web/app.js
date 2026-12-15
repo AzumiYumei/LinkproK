@@ -2213,9 +2213,9 @@ function updateLiveCard(card, entry) {
   let hint = '';
   if (isLive(run.state)) {
     if (timing.backlog > 0) {
-      hint = `补发中：还有 ${timing.backlog} 条已到点、正在按并发逐条补发${timing.late ? `（已延迟发出 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`;
+      hint = `追赶中：还有 ${timing.backlog} 条已到点、正在按并发逐条发出${timing.late ? `（已延迟发出 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`;
     } else if (timing.late > 0) {
-      hint = `已补发 ${timing.late} 条到点信号（最长延迟 ${lateSec} 秒），发送量不减少`;
+      hint = `已延迟发出 ${timing.late} 条到点信号（最长延迟 ${lateSec} 秒），发送量不减少`;
     }
   }
   // failures that exhausted retries leave a real gap in delivered volume — say
@@ -2224,9 +2224,7 @@ function updateLiveCard(card, entry) {
   const dl = run.delivery || {};
   const shortfall = Number(dl.shortfall) || 0;
   if (shortfall > 0) {
-    const made = Number(dl.topupMade) || 0;
-    const landed = Number(dl.topupOk) || 0;
-    const gap = `缺口 ${shortfall} 条${made ? `（已换设备补发 ${made} 次，成功 ${landed}）` : '（重试耗尽仍失败）'}`;
+    const gap = `失败 ${shortfall} 条（重试耗尽，不补发）`;
     hint = hint ? `${hint}；${gap}` : gap;
   }
   if (ui.nextHint) {
@@ -2418,7 +2416,6 @@ $('#run-start').addEventListener('click', async () => {
       count: Number($('#run-count').value),
       concurrency: Number($('#run-conc').value),
       retries: Number($('#run-retry').value),
-      topup: Number($('#run-topup').value),
       recordMode: $('#run-record').value,
       taskRows: Number($('#run-rows').value) || 0,
       days: Number($('#run-days').value) || 0,
@@ -2657,17 +2654,13 @@ async function refreshDetail(reset, more = false) {
   // is planned volume minus delivered volume, with landed make-ups subtracted.
   const dl = run.delivery || {};
   const shortfall = Number(dl.shortfall) || 0;
-  const made = Number(dl.topupMade) || 0;
-  const landed = Number(dl.topupOk) || 0;
   const gapNote = shortfall > 0
-    ? `缺口 ${shortfall} 条（重试耗尽仍失败${made ? `；已换设备补发 ${made} 次，成功 ${landed}` : ''}）`
-    : made > 0
-      ? `失败已补发：换设备补发 ${made} 次，成功 ${landed}${shortfall ? `，仍缺 ${shortfall}` : '，投递量已追平计划'}`
-      : '';
+    ? `失败 ${shortfall} 条（重试耗尽，不补发）`
+    : '';
   const catchUp = timing.backlog > 0
-    ? `补发中：${timing.backlog} 条已到点待发${timing.late ? `（已延迟 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`
+    ? `追赶中：${timing.backlog} 条已到点待发${timing.late ? `（已延迟 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`
     : timing.late > 0
-      ? `到点信号全部补发（${timing.late} 条延迟发出，最长 ${lateSec} 秒，未跳过）`
+      ? `到点信号全部发出（${timing.late} 条延迟发出，最长 ${lateSec} 秒，未跳过）`
       : '';
   $('#dt-plan-meta').textContent = [
     rangeNote,

@@ -692,12 +692,10 @@ check('流式运行：大任务按块发完、每槽恰好一次、IP 不重复'
   }
 });
 
-/* --- 10z-b. streaming make-up: a failed planned slot queues a replacement on a
- * pseudo-slot id (-1). That id has no plan row, so the dispatcher must hand the
- * make-up its own data — asking the planner for row -1 used to call
- * block(-chunk, chunk), drain a real block and drag the plan cursor past slots
- * that then never fired (task stuck 'running', every later signal delayed). --- */
-check('流式补发：伪槽位不向规划器要行、任务不卡死且计划槽全部结算', async () => {
+/* --- 10z-b. streaming failure: no make-up sends. A slot that fails settles
+ * as a shortfall, every planned slot settles exactly once, the task still
+ * finishes, and no send is ever re-issued for a failed slot. --- */
+check('流式失败不补发：失败槽记缺口并正常结算，不重发', async () => {
   const http = require('http');
   const { Run } = require('../lib/runner');
   const { CONFIG } = require('../lib/config');
@@ -712,23 +710,25 @@ check('流式补发：伪槽位不向规划器要行、任务不卡死且计划�
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));
     let hits = 0;
     const tpl = template.normalize({
-      name: 'stream-topup', url: `http://127.0.0.1:${srv.address().port}/ok`,
+      name: 'stream-fail', url: `http://127.0.0.1:${srv.address().port}/ok`,
       query: [['cc', '{{geo}}']], successStatus: 200,
       successJson: { status: 'OK' }, expect: EMPTY,
     });
-    const l = new Ledger(path.join(tmp, 'stream-topup.jsonl'));
-    CONFIG.streamChunk = 8;
+    const l = new Ledger(path.join(tmp, 'stream-fail.jsonl'));
     const run = new Run({
-      def: { name: 'stream-topup', count: 40, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, topup: 1, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none', stream: true },
+      def: { name: 'stream-fail', count: 40, geoList: ['US', 'DE'], geoWeights: [1, 1], retries: 0, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none', stream: true },
       template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
-    });    run.prepare();
+    });
+    run.prepare();
     assert.ok(run._stream, '应进入流式模式');
     assert.strictEqual(run._count, 40);
-    // fail exactly the first attempt, then answer OK so the make-up can land
+    // fail exactly the first attempt, then answer OK
+    let failedOnce = false;
     srv.removeAllListeners('request');
     srv.on('request', (req, res) => {
       hits++;
-      if (hits === 1) {
+      if (!failedOnce) {
+        failedOnce = true;
         res.writeHead(500, { 'content-type': 'text/plain' });
         res.end('no');
         return;
@@ -739,24 +739,21 @@ check('流式补发：伪槽位不向规划器要行、任务不卡死且计划�
     // compress the plan into the past so the whole task is due at once
     const plan = run._stream;
     const orig = plan.block;
-    let negativeBlock = null;
     plan.block = (start, len) => {
-      if (start < 0) negativeBlock = { start, len };
       const b = orig(start, len);
       for (let i = 0; i < b.at.length; i++) b.at[i] -= 2 * 86400000;
       return b;
     };
     await run.run();
-    assert.strictEqual(negativeBlock, null, `补发不得向规划器要负索引块：${JSON.stringify(negativeBlock)}`);
     assert.strictEqual(run.state, 'finished', `任务应正常结束，实得 ${run.state}`);
     assert.strictEqual(run.stats.done, 40, `计划槽必须全部结算，实得 ${run.stats.done}`);
     assert.strictEqual(run._pending, 0, `不得留下未结算槽位：${run._pending}`);
-    assert.strictEqual(run._topupMade, 1, `失败一次应补发一次：${run._topupMade}`);
-    assert.strictEqual(run._topupOk, 1, `补发应送达：${run._topupOk}`);
-    assert.strictEqual(run.stats.sent, 40, `补发后已发应追平计划：${run.stats.sent}`);
+    assert.strictEqual(hits, 40, `每槽只发一次，失败不补发：实发 ${hits}`);
+    assert.strictEqual(run.stats.sent, 39, `成功 39 条：实得 ${run.stats.sent}`);
     assert.strictEqual(run.stats.failed, 1, `只有首个计划槽失败：${run.stats.failed}`);
+    assert.strictEqual(run.snapshot().delivery.shortfall, 1, `缺口应计 1 条：${run.snapshot().delivery.shortfall}`);
     assert.ok(plan.cursor >= 40 && plan.cursor <= 40, `规划游标应走到计划末尾：${plan.cursor}`);
-    // retry/top-up bookkeeping must not leak per slot
+    // streaming retry bookkeeping must not leak per slot
     assert.strictEqual(run._retryCount.size, 0, `重试计数应收尾清空：${run._retryCount.size}`);
     assert.strictEqual(run._parked.size, 0, `驻留重试表应收尾清空：${run._parked.size}`);
   } finally {
@@ -1093,47 +1090,6 @@ check('流式尽快发：大 burst 任务按块发完、每槽恰好一次', asy
   }
 });
 
-/* --- the make-up queue is capped: a failure storm queues one replacement
- * per settled slot, and if replacements drain slower than failures arrive
- * the queue would grow without bound (~300 B/entry = the 12-15 OOM). --- */
-check('补发队列封顶：风暴下队列有界、超限只记缺口', async () => {
-  const http = require('http');
-  const { Run } = require('../lib/runner');
-  const runner = require('../lib/runner');
-  let srv;
-  try {
-    srv = http.createServer((req, res) => {
-      res.writeHead(500, { 'content-type': 'text/plain' });
-      res.end('no');
-    });
-    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-    const tpl = template.normalize({
-      name: 'topucap', url: `http://127.0.0.1:${srv.address().port}/ok`,
-      query: [['cc', '{{geo}}']], successStatus: 200,
-      successJson: { status: 'OK' }, expect: EMPTY,
-    });
-    const run = new Run({
-      def: { retries: 0, days: 0, concurrency: 4, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 100000, topup: 1 },
-      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'topucap.jsonl')), onEvent: () => {},
-    });
-    run.prepare();
-    // saturate the make-up queue past its cap
-    for (let k = 0; k < runner.TOPUP_QUEUE_MAX + 50; k++) run._queueTopup(tpl, { promo: null }, 'US', 'tizen', null, 0, 1);
-    assert.strictEqual(run._topupQueue.length, runner.TOPUP_QUEUE_MAX, `补发队列应有硬上限：${run._topupQueue.length}`);
-    assert.strictEqual(run._topupData.size, runner.TOPUP_QUEUE_MAX, '队列与数据应一一对应');
-    // an actual failure with a full queue still settles (shortfall, no re-queue)
-    const verdict = await run._fire(0);
-    assert.strictEqual(verdict, 'done', `队列满时失败应正常结算：${verdict}`);
-    assert.strictEqual(run._topupQueue.length, runner.TOPUP_QUEUE_MAX, '满队列不吸收新补发');
-    assert.strictEqual(run._topupData.size, runner.TOPUP_QUEUE_MAX, '队列与数据一一对应不被破坏');
-    assert.strictEqual(run._failedSlots, 1, '缺口照常计数');
-    assert.strictEqual(run.stats.failed, 1);
-    assert.strictEqual(run._markers.size, 0, '结算应释放设备');
-  } finally {
-    if (srv) srv.close();
-  }
-});
-
 /* --- repeated restarts: each revival must count the unsettled gap ABSOLUTELY
  * (cursor - done), not incrementally — the increment re-added every earlier
  * restart's skips and broke done+skipped+pending == total after 13 crashes. --- */
@@ -1167,6 +1123,34 @@ check('多次重启：skipped 绝对计数，守恒不漂移', () => {
     }
   } finally {
     CONFIG.streamChunk = prevChunk;
+  }
+});
+
+/* --- ledger byte cap: only failed signals are recorded and the file never
+ * grows past CONFIG.maxLedgerBytes — the oldest rows are dropped so the
+ * newest failures fit inside the cap. --- */
+check('账本 5MB 上限：超限裁掉最旧行，最新失败记录保留', () => {
+  const file = path.join(tmp, 'cap-bytes.jsonl');
+  const { CONFIG } = require('../lib/config');
+  const prevCap = CONFIG.maxLedgerBytes;
+  try {
+    CONFIG.maxLedgerBytes = 4000;
+    const l = new Ledger(file);
+    for (let i = 0; i < 80; i++) {
+      l.add({ run: 'r-cap', status: 'failed', ok: false, geo: 'US', ms: i, problems: ['boom ' + i], body: 'x'.repeat(120) }, { persist: true });
+    }
+    const size = fs.statSync(file).size;
+    assert.ok(size <= 4000, `账本不得超过字节上限：${size}`);
+    const tail = fs.readFileSync(file, 'utf8').trim().split('\n').map((x) => JSON.parse(x));
+    assert.ok(tail.length > 0, '最新行应保留');
+    assert.strictEqual(tail[tail.length - 1].ms, 79, `最后一行应是最新失败：${tail[tail.length - 1].ms}`);
+    assert.ok(tail.every((r) => r.status === 'failed'), '落盘的只有失败信号');
+    // a fresh ledger over the capped file reads it back without crashing
+    const l2 = new Ledger(file);
+    l2.add({ run: 'r-cap', status: 'error', ok: false, geo: 'US', problems: ['latest'], body: '' }, { persist: true });
+    assert.ok(fs.statSync(file).size <= 4000, '再追加后仍不超过上限');
+  } finally {
+    CONFIG.maxLedgerBytes = prevCap;
   }
 });
 
@@ -1802,133 +1786,41 @@ check('应用模板：剧集“已发”按槽位结算，重试不重复计数'
   assert.deepStrictEqual(snap.promotions.map((p) => p.planned), [3, 3]);
 });
 
-/* --- 14b. delivery top-up: a slot that fails for good is replaced once on a
- * fresh device, so delivered volume still reaches the plan; a permanently
- * failing endpoint cannot loop (bounded by count × topup) --- */
-check('失败补发：新设备补一次、有界、投递量追平计划', async () => {
+/* --- 14b. no make-up sends: a failed slot stays a failed slot. A permanently
+ * failing endpoint gets exactly one attempt per planned slot (no re-issue),
+ * every slot settles, and the shortfall matches the failed count. --- */
+check('失败不补发：每槽只发一次，失败只记缺口', async () => {
   const { Run } = require('../lib/runner');
-  // The fixture is not listening while queued checks run, so this check brings
-  // up its own endpoint: it judges by a header the sender sets per attempt, so
-  // a make-up sees a different answer than the original slot.
   const http = require('http');
-  const hits = [];
-  const srv = http.createServer((req, res) => {
-    const ip = req.headers['x-forwarded-for'] || '';
-    hits.push(ip);
-    res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'Miss from cloudfront' });
-    res.end(JSON.stringify({ status: 'OK' }));
-  });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const port = srv.address().port;
-  const base = `http://127.0.0.1:${port}/ok`;
-  const tpl = template.normalize({
-    name: 'topup',
-    url: base,
-    query: [['cc', '{{geo}}']],
-    successStatus: 200,
-    successJson: { status: 'OK' },
-    expect: EMPTY,
-  });
-  // make the first attempt of every slot fail: `firstIp` marks the identities
-  // minted for planned slots, so the endpoint answers 400 to exactly those
-  const firstIps = new Set();
-  const failing = (ip) => firstIps.has(ip);
-  srv.removeAllListeners('request');
-  srv.on('request', (req, res) => {
-    const ip = req.headers['x-forwarded-for'] || '';
-    hits.push(ip);
-    if (failing(ip)) {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'planned device rejected' }));
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'Miss from cloudfront' });
-    res.end(JSON.stringify({ status: 'OK' }));
-  });
-
-  // 1) every attempt fails: the make-up must still be attempted exactly once per
-  // planned slot (5 → 10 requests on the wire), never looping, and must not
-  // inflate `done`. A 500 answer is judged failed by the template itself (the
-  // sender calls the module's judge, so overriding a template field would not
-  // change the verdict).
   const failSrv = http.createServer((req, res) => {
     res.writeHead(500, { 'content-type': 'text/plain' });
     res.end('no');
   });
   await new Promise((r) => failSrv.listen(0, '127.0.0.1', r));
+  let failHits = 0;
+  failSrv.on('request', () => failHits++);
   const failTpl = template.normalize({
-    name: 'topup-fail',
+    name: 'no-topup-fail',
     url: `http://127.0.0.1:${failSrv.address().port}/ok`,
     query: [['cc', '{{geo}}']],
     successStatus: 200,
     expect: EMPTY,
   });
-  let failHits = 0;
-  failSrv.on('request', () => failHits++);
-  const off = new Ledger(path.join(tmp, 'topup-all-fail.jsonl'));
-  const run1 = new Run({
-    def: { name: 'topup-all-fail', count: 5, geoList: ['US'], geoWeights: [1], retries: 0, topup: 1, days: 0, concurrency: 3, timeout: 5000, recordMode: 'none' },
+  const off = new Ledger(path.join(tmp, 'no-topup-fail.jsonl'));
+  const run = new Run({
+    def: { name: 'no-topup-fail', count: 5, geoList: ['US'], geoWeights: [1], retries: 0, days: 0, concurrency: 3, timeout: 5000, recordMode: 'none' },
     template: failTpl,
     identities: new IdentityStore(),
     ledger: off,
     onEvent: () => {},
   });
-  run1.prepare();
-  await run1.run();
-  assert.strictEqual(run1.state, 'finished', `应正常结束：${run1.state}`);
-  assert.strictEqual(run1.stats.done, 5, `计划槽结算数必须还是 5：${run1.stats.done}`);
-  assert.strictEqual(run1.stats.failed + run1.stats.error, 10, `5 个计划槽 + 5 次补发都失败：${run1.stats.failed}+${run1.stats.error}`);
-  assert.strictEqual(failHits, 10, `线上应恰好 10 次请求：${failHits}`);
-
-  // 2) topup 0 keeps the old behaviour: 5 attempts only
-  failHits = 0;
-  const off2 = new Ledger(path.join(tmp, 'topup-off.jsonl'));
-  const run2 = new Run({
-    def: { name: 'topup-off', count: 5, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 0, concurrency: 3, timeout: 5000, recordMode: 'none' },
-    template: failTpl,
-    identities: new IdentityStore(),
-    ledger: off2,
-    onEvent: () => {},
-  });
-  run2.prepare();
-  await run2.run();
-  assert.strictEqual(run2.stats.failed + run2.stats.error, 5, `关闭补发后恰好 5 次尝试：${run2.stats.failed + run2.stats.error}`);
-  assert.strictEqual(failHits, 5, `关闭补发后线上应只有 5 次请求：${failHits}`);
-
-  // 3) the planned device is rejected, the make-up lands: delivered volume still
-  // reaches the plan, and the make-up used a *different* identity
-  const seenDevices = [];
-  let mintSeq = 0;
-  const flakyIdentities = {
-    mint: (opts) => {
-      mintSeq++;
-      // a make-up passes a numeric `deviceSeed` ≥ 0x40000000; a planned slot
-      // mints without one (flat mode)
-      const isTopup = typeof opts.deviceSeed === 'number' && opts.deviceSeed >= 0x40000000;
-      const rec = identity.makeIdentity({ cc: 'US', seed: `flaky-${mintSeq}` });
-      // the planned household was blacklisted by the endpoint before the run
-      if (!isTopup) firstIps.add(rec.ip);
-      seenDevices.push({ ip: rec.ip, topup: isTopup });
-      return rec;
-    },
-  };
-  const l3 = new Ledger(path.join(tmp, 'topup-flaky.jsonl'));
-  const run3 = new Run({
-    def: { name: 'topup-flaky', count: 4, geoList: ['US'], geoWeights: [1], retries: 0, topup: 1, days: 0, concurrency: 1, timeout: 5000, recordMode: 'none' },
-    template: tpl,
-    identities: flakyIdentities,
-    ledger: l3,
-    onEvent: () => {},
-  });
-  run3.prepare();
-  await run3.run();
-  assert.strictEqual(run3.state, 'finished', `应正常结束：${run3.state}`);
-  assert.strictEqual(run3.stats.sent, 4, `补发后已发应追平计划：sent=${run3.stats.sent}`);
-  assert.strictEqual(run3.stats.done, 4, `计划槽数不变：done=${run3.stats.done}`);
-  const makeups = seenDevices.filter((d) => d.topup);
-  assert.strictEqual(makeups.length, 4, `应有 4 次换设备补发：${makeups.length}`);
-  assert.ok(makeups.every((d) => !firstIps.has(d.ip)), '补发不得复用被判失败的设备/IP');
-  srv.close();
+  run.prepare();
+  await run.run();
+  assert.strictEqual(run.state, 'finished', `应正常结束：${run.state}`);
+  assert.strictEqual(run.stats.done, 5, `计划槽结算数必须还是 5：${run.stats.done}`);
+  assert.strictEqual(run.stats.failed + run.stats.error, 5, `5 个计划槽各一次：${run.stats.failed}+${run.stats.error}`);
+  assert.strictEqual(failHits, 5, `线上应恰好 5 次请求（不补发）：${failHits}`);
+  assert.strictEqual(run.snapshot().delivery.shortfall, 5, `缺口应为 5：${run.snapshot().delivery.shortfall}`);
   failSrv.close();
 });
 

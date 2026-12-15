@@ -30,6 +30,10 @@ const CONFIG = {
    * file exceeds `maxLedgerRows * TRIM_SLACK`, so the file never holds much
    * more than the cap; each rewrite is amortised over that slack. */
   maxLedgerRows: num('CTVSIG_MAX_LEDGER_ROWS', 200000),
+  /** Hard size cap for the ledger file: only failed signals are recorded and
+   * the file is kept within this many bytes (5 MiB). When an append would
+   * cross the cap the oldest rows are dropped so the newest failures fit. */
+  maxLedgerBytes: num('CTVSIG_MAX_LEDGER_BYTES', 5 * 1024 * 1024),
   /** Below this much free space on the data volume, rows stop hitting disk
    * (tasks keep their in-session counters and detail ring). */
   minFreeBytes: num('CTVSIG_MIN_FREE_BYTES', 512 * 1024 * 1024),

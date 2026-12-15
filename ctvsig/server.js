@@ -583,7 +583,9 @@ function startRun(rawDef, { resume = false } = {}) {
 
   const days = Math.max(0, Math.min(CONFIG.maxDays, Math.floor(Number(def.days) || 0)));
   const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
-  const recordMode = ['all', 'fail', 'none'].includes(def.recordMode) ? def.recordMode : 'all';
+  // only failed signals are recorded to disk ('all' is no longer supported;
+  // 'none' disables disk recording for the task)
+  const recordMode = def.recordMode === 'none' ? 'none' : 'fail';
   const tRaw = def.taskRows == null || def.taskRows === '' ? CONFIG.defaultTaskRows : Number(def.taskRows);
   const taskRows = Number.isFinite(tRaw) ? Math.max(0, Math.min(CONFIG.maxTaskRows, Math.floor(tRaw))) : CONFIG.defaultTaskRows;
   const run = new Run({
@@ -604,9 +606,6 @@ function startRun(rawDef, { resume = false } = {}) {
       days,
       recordMode,
       taskRows,
-      // make-up sends after retries are exhausted (default 1 pass). Clamped here
-      // so a rerun or API call cannot ask for an unbounded loop.
-      topup: Math.max(0, Math.min(3, Math.floor(Number(def.topup ?? 1)) || 0)),
       concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
       timeout: CONFIG.timeout,
     },

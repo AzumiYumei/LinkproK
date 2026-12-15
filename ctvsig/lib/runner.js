@@ -79,13 +79,6 @@ const EDGE_QUEUE_SPAN_MS = 4 * EDGE_COOLDOWN_MS;
  * concurrency factor; the factor never drops below 100/base (≈ one probe). */
 const EDGE_GATE_RUN = 8;
 
-/** The make-up (补发) queue is capped: under a failure storm every settled
- * slot queues a replacement, and if replacements drain slower than failures
- * arrive the queue grows without bound (~300 B per entry — a 500k-failure
- * backlog is the OOM). Past the cap the failure stays a plain shortfall
- * (already counted in delivery.shortfall), just without a make-up ride. */
-const TOPUP_QUEUE_MAX = 2000;
-
 /** A task record restored from disk cannot resume; a state that was live when
  * the service stopped comes back as `interrupted` so its rows stay viewable. */
 const LIVE_STATES = new Set(['pending', 'running', 'stopping']);
@@ -194,19 +187,6 @@ class Run {
     this._stream = null;
     this._base = 0;
     this._win = null;
-    // make-up sends: a planned slot that failed even after its retries is
-    // settled (it can never fire twice), but delivered volume is short. Each
-    // such failure may be replaced by the same arm + drama on a fresh device
-    // placed at the same point of the clock, so the plan's volume is still
-    // reached. `def.topup` is how many replacement rounds a failure may have
-    // (default 1 = every failed slot gets one make-up; 0 turns it off). Total
-    // replacements never exceed `count × topup`.
-    this._topupQueue = [];
-    this._topupData = new Map();
-    this._topupCap = Math.max(0, Math.min(3, Math.floor(Number(this.def.topup ?? 1)) || 0));
-    this._topupMade = 0;
-    this._topupActive = 0;
-    this._topupSeq = 0;
     // streaming retries: attempt counts and parked slots live on the instance
     // (not inside the dispatcher loop) so a stop/resume keeps them — a parked
     // retry that was lost on resume would leave `pending` stuck forever
@@ -227,11 +207,11 @@ class Run {
     this._cleanStreak = 0;
     this._factor = 100;
     // delivery accounting: a *planned slot* that exhausted its retries is a
-    // real shortfall; a make-up that lands erases it again. `stats.failed` is
-    // attempt-level (a retry that eventually succeeds still counted one
-    // failure), so it cannot answer "did the plan's volume arrive".
+    // real shortfall. `stats.failed` is attempt-level (a retry that
+    // eventually succeeds still counted one failure), so it cannot answer
+    // "did the plan's volume arrive" — `delivery.shortfall` can. There are no
+    // make-up sends: a failed slot stays a failed slot.
     this._failedSlots = 0;
-    this._topupOk = 0;
     // in-flight slot indices live on the instance so a loop generation
     // resumed after a stop still counts pre-stop signals against the
     // concurrency limit; the cursor survives the seam too, so a resumed loop
@@ -263,7 +243,9 @@ class Run {
     this._tz = null;
     this._perDay = [];
     this.nextAt = null;
-    this.recordMode = ['all', 'fail', 'none'].includes(this.def.recordMode) ? this.def.recordMode : 'all';
+    // only failed signals may be recorded to disk; 'none' disables disk
+    // recording entirely (successful sends stay in the in-memory feed)
+    this.recordMode = this.def.recordMode === 'none' ? 'none' : 'fail';
     this.taskRows = Math.max(0, Math.floor(Number(this.def.taskRows) || 0));
     // event throttling state
     this._lastProgress = 0;
@@ -554,15 +536,11 @@ class Run {
       // concurrency — both are 0 when the task keeps up
       timing,
       // delivery accounting for the volume question: `failedSlots` are planned
-      // slots that exhausted their retries, `topupMade`/`topupOk` what was
-      // re-sent and delivered on a fresh device, `shortfall` the remaining gap
-      // to the plan (planned volume minus delivered volume)
+      // slots that exhausted their retries — the shortfall to the plan's
+      // volume. No make-up sends exist; a failed slot is a failed slot.
       delivery: {
         failedSlots: this._failedSlots,
-        topupMade: this._topupMade,
-        topupOk: this._topupOk,
-        topupCap: this._topupCap,
-        shortfall: Math.max(0, this._failedSlots - this._topupOk),
+        shortfall: this._failedSlots,
       },
       // where the dispatcher got to, so a restart can continue past it instead
       // of re-sending every slot (see resumeFrom)
@@ -878,32 +856,15 @@ class Run {
   }
 
   async _fire(i, data) {
-    // a make-up (negative pseudo-slot id) must always carry its own slot data;
-    // asking the planner for row -1 would mint a make-up with a *planned*
-    // slot's geo/shell/seed — or, in streaming mode, drain a block and drag the
-    // plan cursor forward. Fail the send instead of corrupting the plan.
-    if (i < 0 && !data) {
-      // settle as an error so the top-up counter still releases the loop
-      this.stats.error++;
-      this._pushSlot({ slot: i, at: Date.now(), status: 'error', httpStatus: 0, ms: 0, geo: null, label: null, problems: ['补发缺少槽位数据，已跳过'], localHour: 0, arm: null, pid: null, promotion: null });
-      return 'done';
-    }
     const desc = data || this._slotData(i);
     const { geo, shell, idx } = desc;
-    // A make-up send is not a planned slot: it carries its own template/drama
-    // and a distinct seed, and must not move the per-drama settlement counts.
-    // The flag is explicit because a make-up's id is a negative number, which
-    // `Number.isFinite` cannot distinguish from a planned index.
-    const isTopup = desc.topup === true;
-    const armIdx = isTopup ? Math.max(0, this.armTpls.indexOf(desc.tpl)) : this._armOf(i);
-    const tpl = desc.tpl || this.armTpls[armIdx] || this.tpl;
-    // make-up sends use a distinct seed, so the SDK mints a different household
-    // (a replacement on the dead device would reproduce the failure). Planned
-    // slots keep the streaming seed / synthetic flat-mode behaviour. The seed
-    // must be a number: the SDK's enumerator expects a 32-bit integer.
-    const deviceSeed = isTopup ? desc.seed : this._stream ? desc.seed : undefined;
-    // `key` feeds the marker/drama hash; make-ups use a value outside the plan
-    const key = isTopup ? -(1000001 + Number(desc.topupIdx || 0)) : i;
+    const armIdx = this._armOf(i);
+    const tpl = this.armTpls[armIdx] || this.tpl;
+    // streaming slots carry their own seed so the household is stable across
+    // retries; flat slots keep the synthetic (random) behaviour
+    const deviceSeed = this._stream ? desc.seed : undefined;
+    // `key` feeds the marker/drama hash; the planned slot index is the key
+    const key = i;
     // the device, and its one-shot markers, are made once per slot and reused
     // by every retry of it: a retry is the same household knocking again. The
     // entry lives in `_markers` only from here until the slot is done (or
@@ -957,8 +918,7 @@ class Run {
     const anchorHour = identity && this._tz ? schedule.hourAt(this._tz, Date.now()) : localHour;
     this.actualBins[anchorHour]++;
     if (!out.ok) this.failBins[anchorHour]++;
-    // a make-up has no planned instant to be late against
-    const plannedAt = isTopup ? NaN : this._at ? this._at[i] : NaN;
+    const plannedAt = this._at ? this._at[i] : NaN;
     if (Number.isFinite(plannedAt) && plannedAt < Date.now()) {
       const late = Date.now() - plannedAt;
       if (late > 500) {
@@ -970,15 +930,11 @@ class Run {
     else if (out.status === 'failed') this._armFailed[armIdx]++;
     else this._armError[armIdx]++;
 
-    // recording policy:
-    //   'all'  → every row to disk (up to the task's own cap);
-    //   'fail' → only failures/errors to disk;
-    //   'none' → nothing to disk.
-    // In every mode the row is tallied in memory, so the session's stats,
-    // recent list and live feed stay complete; rows below the mode's bar are
-    // marked `persisted:false` and vanish on restart. `taskRows` caps how many
-    // rows this one task may persist, so a runaway batch cannot fill the disk.
-    const toDisk = this.recordMode === 'all' || (this.recordMode === 'fail' && !out.ok);
+    // recording policy: only failed/errored signals may hit disk (the ledger
+    // file is capped at CONFIG.maxLedgerBytes); successful sends are counted
+    // in memory and in the live feed only. `recordMode: 'none'` turns disk
+    // recording off entirely. `taskRows` caps how many rows one task persists.
+    const toDisk = this.recordMode !== 'none' && !out.ok;
     const promo = slot && slot.promo ? slot.promo : null;
     const rec = this.ledger.add({
       run: this.id,
@@ -1034,20 +990,20 @@ class Run {
     // already re-announced EDGE_MAX times — or an edge queue at its cap —
     // settles through the ordinary failure path below instead of parking, so
     // neither the queue nor its per-slot counter can grow without bound.
-    if (!out.ok && !isTopup && out.edge) {
+    if (!out.ok && out.edge) {
       const n = (this._edgeCount.get(i) || 0) + 1;
       this._edgeCount.set(i, n);
       if (n <= EDGE_MAX && this._edge.size < EDGE_QUEUE_MAX) return 'edge';
       this._edgeCount.delete(i);
     }
-    if (!out.ok && !isTopup && !this._stream && this._retries[i] < this._maxRetries) {
+    if (!out.ok && !this._stream && this._retries[i] < this._maxRetries) {
       // parked: the retry re-announces the same device and markers later
       this._retries[i]++;
       this._at[i] = Date.now() + 400;
       return 'retry';
     }
     // streaming retry: count the attempt and re-park (the loop owns the timing)
-    if (!out.ok && !isTopup && this._stream) {
+    if (!out.ok && this._stream) {
       const n = this._retryCount.get(i) || 0;
       if (n < this._maxRetries) {
         this._retryCount.set(i, n + 1);
@@ -1059,92 +1015,17 @@ class Run {
     // the drama count is a settlement count, not an attempt count: a slot that
     // is retried announced the same drama repeatedly, and counting each attempt
     // would make 已发 exceed the planned quota
-    if (!isTopup) {
-      const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
-      if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
-      const pidIdx = this._pidLayout ? this._pidLayout.at(i) : -1;
-      if (pidIdx >= 0 && this._pidActual[pidIdx] != null) this._pidActual[pidIdx]++;
-      if (!out.ok) this._failedSlots++;
-    } else if (out.ok) {
-      this._topupOk++;
-    }
+    const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
+    if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
+    const pidIdx = this._pidLayout ? this._pidLayout.at(i) : -1;
+    if (pidIdx >= 0 && this._pidActual[pidIdx] != null) this._pidActual[pidIdx]++;
+    if (!out.ok) this._failedSlots++;
     this._markers.delete(i);
     if (this._stream) this._retryCount.delete(i); // settled: no per-slot leak
     this._edgeCount.delete(i); // an edge slot that finally settles: no leak
-    // a failed send gets a make-up chance: same arm and drama, fresh device,
-    // placed at the failure's own anchor hour so the make-up keeps the planned
-    // time-shape instead of bunching up at the end of the task. A make-up that
-    // fails again may itself be replaced while the round budget lasts, so
-    // `topup: 2` really means "two more tries", not a silent single pass.
-    if (!out.ok) {
-      const round = (Number(desc.topupRound) || 0) + 1;
-      if (round <= this._topupCap) this._queueTopup(tpl, slot, geo, shell, identity, anchorHour, round);
-    }
+    // no make-up sends: a failed slot is a failed slot (counted in the
+    // shortfall above) — the task moves on to the next planned slot
     return 'done';
-  }
-
-  /**
-   * Schedule one make-up send for a send that failed even after its retries.
-   *
-   * The failed planned slot itself is settled — it can never fire again, so
-   * `done`, `total` and the progress bar keep meaning "planned slots settled".
-   * A replacement rides beside the table on a *fresh* device (re-announcing the
-   * dead household would just reproduce the failure), with the same arm and
-   * drama so the task's mix does not shift, and counts only towards `sent` —
-   * which is what "delivered volume still reached the plan" means.
-   *
-   * Bounded by `count × topup` total replacements and by `topup` rounds per
-   * chain, so a permanently broken endpoint cannot loop forever.
-   */
-  _queueTopup(tpl, slot, geo, shell, identity, hour, round = 1) {
-    if (!(this._topupCap > 0)) return;
-    if (round > this._topupCap) return;
-    if (this._topupMade >= this._count * this._topupCap) return;
-    if (this._topupQueue.length >= TOPUP_QUEUE_MAX) return;
-    const idx = this._topupSeq++;
-    this._topupMade++;
-    // arm comes from the failed slot's own template; the drama too, so a
-    // make-up cannot shift the task's per-drama mix
-    const data = {
-      geo: identity ? identity.geo : geo,
-      shell: (tpl.kind || 'ctv') === 'mobile' ? null : shell,
-      idx: null,
-      topup: true,
-      topupIdx: idx,
-      // A distinct *numeric* seed is what makes the replacement a different
-      // household; reusing the slot index would reproduce the same IP/device,
-      // and the SDK requires a number here (a string is rejected outright).
-      // The offset keeps make-up seeds out of the plan's [0, count) range.
-      seed: (0x40000000 + (idx >>> 0)) | 0,
-      hour,
-      tpl,
-      promo: slot && slot.promo ? slot.promo : null,
-      // which make-up round this is (1..topup), so a failure can be replaced
-      // again while the budget lasts, and the count is visible in the snapshot
-      topupRound: round,
-    };
-    this._topupData.set(idx, data);
-    this._topupQueue.push(idx);
-  }
-
-  /** Launch queued make-up sends while concurrency is free. Each one is its own
-   * pseudo-slot id (`-1 - n`) so the marker map, the retry state and the stream
-   * row can all address it without touching the planned table.
-   *
-   * `dispatch(id, data)` must be the *dispatcher's own* launcher: a make-up
-   * carries its slot data explicitly, so it never asks the planner for a row
-   * (index -1 does not exist — minting it would drain a whole stream block and
-   * corrupt the plan cursor). */
-  _drainTopups(dispatch, active, limit) {
-    while (this._topupQueue.length && active.size < limit) {
-      const idx = this._topupQueue.shift();
-      const data = this._topupData.get(idx);
-      this._topupData.delete(idx);
-      if (!data) continue;
-      const id = -1 - idx;
-      this._topupActive++;
-      dispatch(id, data);
-    }
   }
 
   /** Park a slot that hit the CDN edge. It keeps its device/markers (the retry
@@ -1227,16 +1108,9 @@ class Run {
     let cursor = this._cursor;
 
     const launch = (i, fromRetry, data) => {
-      // a make-up send (negative id) has no row in the planned table: it is
-      // settled by decrementing its own counter, never `stats.done`
-      const topup = i < 0;
       active.add(i);
       this._fire(i, data)
         .then((outcome) => {
-          if (topup) {
-            this._topupActive--;
-            return;
-          }
           this._gate(outcome === 'edge', base);
           if (outcome === 'edge') {
             // CDN edge: park on the shared cooldown, not the 400ms retry list.
@@ -1258,12 +1132,6 @@ class Run {
           }
         })
         .catch(() => {
-          if (topup) {
-            this._topupActive--;
-            this.stats.error++;
-            this._markers.delete(i);
-            return;
-          }
           st[i] = DONE;
           this.stats.done++;
           this.stats.error++;
@@ -1294,10 +1162,6 @@ class Run {
         }
         // a due CDN edge re-announce rides ahead of the table (serialised)
         this._drainEdge((id, data) => launch(id, false, data), active, limit);
-        // make-ups ride AHEAD of the timeline: under a failure storm the
-        // backlog always fills every worker and the queue would starve and
-        // grow without bound (the OOM of 12-15)
-        this._drainTopups((id, data) => launch(id, false, data), active, limit);
         // then the ordered table; the first future slot ends the pass
         while (cursor < n && active.size < limit && at[cursor] <= now) {
           if (st[cursor] === PENDING) {
@@ -1314,7 +1178,7 @@ class Run {
         }
         retryList.length = w;
         this._cursor = cursor; // saved for a possible resume
-        if (!this._pending && active.size === 0 && !this._topupActive && !this._topupQueue.length && !this._edge.size) return;
+        if (!this._pending && active.size === 0 && !this._edge.size) return;
         let next = cursor < n ? at[cursor] : Infinity;
         for (const i of retryList) if (at[i] < next) next = at[i];
         for (const rec of this._edge.values()) if (rec.atMs < next) next = rec.atMs;
@@ -1383,14 +1247,9 @@ class Run {
     const nudge = () => { if (wake) { const w = wake; wake = null; w(); } };
 
     const launch = (i, data) => {
-      const topup = i < 0;
       active.add(i);
       this._fire(i, data)
         .then((outcome) => {
-          if (topup) {
-            this._topupActive--;
-            return;
-          }
           this._gate(outcome === 'edge', base);
           if (outcome === 'edge') {
             this._parkEdge(i, data);
@@ -1404,12 +1263,6 @@ class Run {
           }
         })
         .catch(() => {
-          if (topup) {
-            this._topupActive--;
-            this.stats.error++;
-            this._markers.delete(i);
-            return;
-          }
           this.stats.done++;
           this.stats.error++;
           this._pending--;
@@ -1447,13 +1300,9 @@ class Run {
           launch(cursor - 1, data);
         }
         this._cursor = cursor;
-        // make-ups ride AHEAD of the timeline: under a failure storm the
-        // backlog always fills every worker and the queue would starve and
-        // grow without bound (the OOM of 12-15)
-        this._drainTopups((id, data) => launch(id, data), active, limit);
         // a due CDN edge re-announce rides ahead of the timeline
         this._drainEdge((id, data) => launch(id, data), active, limit);
-        if (!this._pending && active.size === 0 && parked.size === 0 && !this._topupActive && !this._topupQueue.length && !this._edge.size) return;
+        if (!this._pending && active.size === 0 && parked.size === 0 && !this._edge.size) return;
         // next wake: earliest of the next due slot, a parked retry or an edge
         let next = Infinity;
         if (cursor < n) {
@@ -1601,4 +1450,4 @@ function binShells(shells) {
   return bins;
 }
 
-module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL, TOPUP_QUEUE_MAX };
+module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL };
