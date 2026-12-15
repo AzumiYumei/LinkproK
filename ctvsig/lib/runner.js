@@ -730,6 +730,10 @@ class Run {
     }
     if (Array.isArray(snap.actualBins)) this.actualBins = snap.actualBins.slice(0, 24).map(Number);
     if (Array.isArray(snap.failBins)) this.failBins = snap.failBins.slice(0, 24).map(Number);
+    // the settlement shortfall survives a restart too (delivery.shortfall)
+    if (snap.delivery && Number.isFinite(Number(snap.delivery.failedSlots))) {
+      this._failedSlots = Math.max(0, Math.floor(Number(snap.delivery.failedSlots)));
+    }
     this.state = 'running';
     this.abort = new AbortController();
     this.endedAt = null;
