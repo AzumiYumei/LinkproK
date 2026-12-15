@@ -59,11 +59,6 @@ const PENDING = 0;
 const RUNNING = 1;
 const DONE = 3;
 
-/** Consecutive edge (or clean) outcomes before the cf-share gate steps the
- * concurrency factor; the factor never drops below 100/base (≈ one probe).
- * A slot is never re-sent: every slot fires exactly once. */
-const EDGE_GATE_RUN = 8;
-
 /** Fixed per-task detail-row cap: 1000 rows, hard-coded, not configurable. */
 const TASK_ROWS = 1000;
 
@@ -172,14 +167,6 @@ class Run {
     this._stream = null;
     this._base = 0;
     this._win = null;
-    // cf-share gate: consecutive edge outcomes vs clean ones, and the current
-    // concurrency factor (100 = full). An edge-dominant run steps the factor
-    // down so the CDN is not flooded; clean outcomes step it back up, so a
-    // recovered edge returns to full speed on its own. A slot is never
-    // re-sent: every slot fires exactly once, failure or not.
-    this._edgeStreak = 0;
-    this._cleanStreak = 0;
-    this._factor = 100;
     // delivery accounting: every slot fires exactly once, so a failed slot
     // is a permanent shortfall against the plan's volume. No retries and no
     // make-up sends: a failed slot stays a failed slot (`delivery.shortfall`
@@ -245,10 +232,14 @@ class Run {
    *     neighbours — the plan is still the plan, just not identical to the
    *     next task's.
    */
-  prepare() {
+  /** Build the slot plan. `baseMs` pins the plan's clock: a task rebuilt after
+   * a restart passes its original `rangeStart`, so the re-planned table/stream
+   * keeps the same timeline instead of shifting every remaining slot to the
+   * restart moment (which made a revived task pause for minutes). */
+  prepare({ baseMs } = {}) {
     const { list, weights } = geoPlan(this.def);
     const n = Math.max(0, Math.floor(Number(this.def.count) || 0));
-    const base = Date.now() + 1500;
+    const base = Number.isFinite(Number(baseMs)) && Number(baseMs) > 0 ? Number(baseMs) : Date.now() + 1500;
     this._countryList = list;
     const defDays = Math.max(0, Math.floor(Number(this.def.days) || 0));
     const streamFrom = Math.max(1, Number(CONFIG.streamFrom) || Infinity);
@@ -337,6 +328,10 @@ class Run {
         baseMs: base,
         curve: mode === 'local' ? { mode: 'local' } : { mode, tz, nodes },
         noise: Math.max(0, Math.min(1, Number(this.def.noise) || 0)),
+        // deterministic in (base, count): a restarted flat task re-plans from
+        // its original rangeStart and recovers the same slot timeline instead
+        // of a fresh random placement; different creation times still differ
+        random: schedule.sdk.util.rng([Math.floor(base), n, list.length, 0x51a7]),
       });
     }
     const at = plan.at;
@@ -958,30 +953,13 @@ class Run {
     if (pidIdx >= 0 && this._pidActual[pidIdx] != null) this._pidActual[pidIdx]++;
     if (!out.ok) this._failedSlots++;
     this._markers.delete(i);
-    // 'edge' is only a hint for the cf-share gate; the slot is still settled
-    return out.ok ? 'done' : out.edge ? 'edge' : 'done';
+    return 'done';
   }
 
-  /** Feed one settled outcome into the cf-share gate and return the current
-   * concurrency factor (100 = full). Edge-dominant traffic halves the factor
-   * (floor 100/base ≈ 1 probe at a time); clean traffic grows it back by a
-   * tenth per step. */
-  _gate(edge, base) {
-    const floor = 100 / base; // one probe at most
-    if (edge) {
-      this._cleanStreak = 0;
-      if (++this._edgeStreak >= EDGE_GATE_RUN) {
-        this._edgeStreak = 0;
-        this._factor = Math.max(floor, this._factor / 2);
-      }
-    } else {
-      this._edgeStreak = 0;
-      if (++this._cleanStreak >= EDGE_GATE_RUN) {
-        this._cleanStreak = 0;
-        this._factor = Math.min(100, this._factor + 10);
-      }
-    }
-    return Math.max(floor, this._factor);
+  /** This task's concurrency setting, clamped to the service-wide ceiling. */
+  _baseConcurrency() {
+    const cap = Math.max(1, Number(CONFIG.maxConcurrency) || 400);
+    return Math.max(1, Math.min(this.def.concurrency || 16, cap));
   }
 
   /** Main loop: one dispatcher, waiting on a timer until the next slot matures.
@@ -998,7 +976,7 @@ class Run {
       await this._runStream(controller);
       return this._finish(controller);
     }
-    const base = Math.max(1, Math.min(this.def.concurrency || 16, 400));
+    const base = this._baseConcurrency();
     const active = this._active; // instance-level: survives the stop/resume seam
     const at = this._at;
     const st = this._state;
@@ -1012,8 +990,7 @@ class Run {
     const launch = (i, data) => {
       active.add(i);
       this._fire(i, data)
-        .then((outcome) => {
-          this._gate(outcome === 'edge', base);
+        .then(() => {
           // every slot fires exactly once: settle here and move on — no retry,
           // no re-announce, no top-up
           st[i] = DONE;
@@ -1037,10 +1014,10 @@ class Run {
       for (;;) {
         if (controller.signal.aborted) return;
         const now = Date.now();
-        // the ceiling is the tighter of the cf-share gate (edge storms) and
-        // the global governor (process-wide budget, ramp, memory shedding)
-        const gateLimit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
-        const limit = Math.min(gateLimit, this.governor.limitFor(this.id, base, active.size, now));
+        // the global governor supplies the process-wide budget, ramp and
+        // memory shedding; each settled slot is final, so there is no
+        // per-outcome concurrency shrink here
+        const limit = this.governor.limitFor(this.id, base, active.size, now);
         // the ordered table; the first future slot ends the pass
         while (cursor < n && active.size < limit && at[cursor] <= now) {
           if (st[cursor] === PENDING) {
@@ -1100,7 +1077,7 @@ class Run {
    * ascending cursor over the (globally sorted) merged timeline.
    */
   async _runStream(controller) {
-    const base = Math.max(1, Math.min(this.def.concurrency || 16, 400));
+    const base = this._baseConcurrency();
     const active = this._active;
     const n = this._count;
     let cursor = this._cursor;
@@ -1113,8 +1090,7 @@ class Run {
     const launch = (i, data) => {
       active.add(i);
       this._fire(i, data)
-        .then((outcome) => {
-          this._gate(outcome === 'edge', base);
+        .then(() => {
           // every slot fires exactly once: settle here and move on — no
           // retry, no re-announce, no top-up
           this.stats.done++;
@@ -1138,10 +1114,10 @@ class Run {
       for (;;) {
         if (controller.signal.aborted) return;
         const now = Date.now();
-        // the ceiling is the tighter of the cf-share gate (edge storms) and
-        // the global governor (process-wide budget, ramp, memory shedding)
-        const gateLimit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
-        const limit = Math.min(gateLimit, this.governor.limitFor(this.id, base, active.size, now));
+        // the global governor supplies the process-wide budget, ramp and
+        // memory shedding; each settled slot is final, so edge failures do
+        // not throttle the remaining slots
+        const limit = this.governor.limitFor(this.id, base, active.size, now);
         // the sorted timeline
         while (cursor < n && active.size < limit) {
           this._ensureWindow(cursor);

@@ -404,6 +404,10 @@ const api = (base, p, method = 'GET', body) =>
   // multi-hundred-MB slot table is built
   const metaRes = await api(base, '/api/meta');
   ok('meta 暴露数量上限', metaRes.code === 200 && Number(metaRes.data.limits?.maxCount) > 0 && Number(metaRes.data.limits?.maxLiveSlots) > 0, JSON.stringify(metaRes.data.limits));
+  ok('meta 并发上限与全局预算允许 500 并发', Number(metaRes.data.limits?.maxConcurrency) >= 500 && Number(metaRes.data.limits?.maxGlobalInflight) >= 500, JSON.stringify(metaRes.data.limits));
+  const highRun = await api(base, '/api/runs', 'POST', { name: '高并发配置', appTemplateId: tid, geoMode: 'US', count: 1, concurrency: 500, days: 0 });
+  ok('并发 500 不被截断', highRun.code === 200 && highRun.data.run?.def?.concurrency === 500, JSON.stringify(highRun.data.run?.def || highRun.data).slice(0, 240));
+  await waitState(highRun.data.run?.id, ['finished', 'stopped']);
   // 10h2. system monitor endpoint: concurrency, loadavg, CPU, memory and disk
   const sysRes = await api(base, '/api/system');
   const sys = sysRes.data || {};

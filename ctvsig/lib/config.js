@@ -25,7 +25,10 @@ const CONFIG = {
   runsFile: path.join(DATA, 'runs.json'),
   timeout: Number(process.env.CTVSIG_TIMEOUT) || 25000,
   defaultConcurrency: 24,
-  maxConcurrency: 400,
+  /** Per-task concurrency ceiling (the panel input and the runner both clamp
+   * to it). Set high enough for 500+ concurrent sends; the load governor still
+   * shares one process-wide in-flight budget across live tasks. */
+  maxConcurrency: num('CTVSIG_MAX_CONCURRENCY', 2000),
   /** Global ledger cap (rows kept on disk after a trim). Trim runs once the
    * file exceeds `maxLedgerRows * TRIM_SLACK`, so the file never holds much
    * more than the cap; each rewrite is amortised over that slack. */
@@ -41,7 +44,7 @@ const CONFIG = {
    * concurrency is its ceiling, the governor divides the budget across the
    * live tasks (fair floor + borrow of idle capacity) and ramps fresh tasks
    * up instead of injecting their full concurrency at once. */
-  maxGlobalInflight: num('CTVSIG_MAX_GLOBAL_INFLIGHT', 192),
+  maxGlobalInflight: num('CTVSIG_MAX_GLOBAL_INFLIGHT', 1000),
   /** RSS bytes the load governor treats as the red line (0 = off): past the
    * shed thresholds the governor scales every task's ceiling down (60% ->
    * 30% -> 10%) and recovers one level per probe, so the process sheds load
@@ -86,6 +89,11 @@ const CONFIG = {
   claimCooldownHours: num('CTVSIG_CLAIM_COOLDOWN_H', 96),
   claimMaxUsesPerIp: num('CTVSIG_CLAIM_MAX_USES', 1),
   claimMaxPerDay: num('CTVSIG_CLAIM_PER_DAY', 200000),
+  /** In-memory/file claim entries cap (0 = no cap). Entries are kept newest
+   * first and the oldest are rotated out past this cap: 600k+ entries used to
+   * exhaust the 192 MB service heap during boot/flush on long-running tasks.
+   * 250k entries ≈ 11 MB JSON + ~35 MB JS heap. */
+  claimMaxEntries: num('CTVSIG_CLAIM_MAX_ENTRIES', 250000),
   /** Debounce for flushing the claim pool to disk (the whole state is
    * re-serialised per flush; see claimpool.js). */
   claimFlushMs: num('CTVSIG_CLAIM_FLUSH_MS', 10000),

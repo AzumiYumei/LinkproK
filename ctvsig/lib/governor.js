@@ -33,11 +33,16 @@ const RAMP_START = 8;
 /** Ramp doubling cadence. */
 const RAMP_STEP_MS = 2000;
 /** Shed thresholds for the V8 heap: heapUsed past these fractions of the
- * configured heap limit drops one level each (live-data growth → shed). */
-const SHED_HEAP = [0.92, 0.85, 0.75];
+ * configured heap limit drops one level each (live-data growth -> shed).
+ * Kept near the heap limit: V8 normally lets old space sit around 75-80%
+ * between major GCs, and shedding on that sawtooth throttled healthy runs
+ * (60% -> 100% -> 60% every few seconds) instead of protecting against a real
+ * OOM. RSS against the cgroup budget is the primary safety line below. */
+const SHED_HEAP = [0.97, 0.93, 0.88];
 /** Shed thresholds for RSS against `CTVSIG_RSS_BUDGET` (the cgroup cap):
- * committed heap churn is expected to fill most of the box, so RSS sheds
- * only near the kill line (the heap thresholds fire first for real leaks). */
+ * normal committed heap churn fills part of the box, so RSS sheds only near
+ * the cgroup kill line; the heap thresholds catch live-data growth near the
+ * V8 heap limit. */
 const SHED_RSS = [0.97, 0.94, 0.9];
 /** Levels: full speed, then 60%, 30%, 10% of the computed allowance. */
 const LEVELS = [1, 0.6, 0.3, 0.1];
@@ -54,7 +59,8 @@ class Governor {
   /**
    * The dispatch ceiling for one run right now. `base` is the task's own
    * concurrency setting, `active` its current in-flight count, both reported
-   * by the dispatcher on every tick.
+   * by the dispatcher on every tick. One process-wide budget is shared across
+   * live runs (default 1000) so a single task can run at 500+ concurrency.
    */
   limitFor(id, base, active, now = Date.now()) {
     this._probe(now);

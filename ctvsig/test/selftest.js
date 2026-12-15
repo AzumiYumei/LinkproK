@@ -1109,12 +1109,14 @@ check('全局负载治理：斜坡上升、公平份额不饿死、预算收敛�
     const g3 = new Governor();
     g3.limitFor('old', 24, 24, t0);
     assert.strictEqual(g3.limitFor('new', 24, 0, t0 + 60000), 8, '僵尸条目过期后新任务照常斜坡');
-    // memory shedding: pure level function of the heap/RSS ratio
+    // memory shedding: pure level function of the heap/RSS ratio; normal
+    // 75-85% V8 heap occupancy stays at full speed, near-limit pressure sheds
     const shed = (r) => LEVELS[g._levelFor(r, SHED_HEAP)];
     assert.strictEqual(shed(0.5), 1);
-    assert.strictEqual(shed(0.80), 0.6);
-    assert.strictEqual(shed(0.88), 0.3);
-    assert.strictEqual(shed(0.95), 0.1);
+    assert.strictEqual(shed(0.80), 1, '正常 GC 锯齿不应触发减载');
+    assert.strictEqual(shed(0.90), 0.6);
+    assert.strictEqual(shed(0.95), 0.3);
+    assert.strictEqual(shed(0.98), 0.1);
   } finally {
     CONFIG.maxGlobalInflight = prevBudget;
   }
@@ -1205,26 +1207,128 @@ check('重启采纳：adoptRun 迁移磁盘计数与明细，落盘上限延续'
   assert.strictEqual(l2.ringRows('r1')[0].persisted, false, '到顶后仅保留会话明细');
 });
 
-/* --- 10z-e. the cf-share gate: an edge-dominant run shrinks concurrency
- * toward a single probe, clean traffic grows it back, and the floor keeps at
- * least one slot even for a large base. --- */
-check('CDN 占比门控：边缘连发降并发、干净连发恢复', async () => {
+/* --- 10z-e. high concurrency: 500 is an accepted per-task setting, the
+ * runner no longer clamps it to 400, and the 1000 global budget lets one task
+ * actually ramp to 500 (the old 192 budget capped every task under 200).
+ * Edge failures are one-shot failures and no longer throttle the rest. --- */
+check('高并发：500 并发配置生效、全局预算允许跑到 500、无边缘门控降速', () => {
   const { Run } = require('../lib/runner');
-  const run = new Run({
-    def: { retries: 0, days: 0, concurrency: 400, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1 },
-    template: template.normalize({ name: 'gate', url: 'http://127.0.0.1/ok' }),
-    identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'gate.jsonl')), onEvent: () => {},
+  const { Governor } = require('../lib/governor');
+  const { CONFIG } = require('../lib/config');
+  const prev = {
+    maxConc: CONFIG.maxConcurrency,
+    budget: CONFIG.maxGlobalInflight,
+  };
+  CONFIG.maxConcurrency = 2000;
+  CONFIG.maxGlobalInflight = 1000;
+  try {
+    const run = new Run({
+      def: { retries: 0, days: 0, concurrency: 500, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1 },
+      template: template.normalize({ name: 'conc', url: 'http://127.0.0.1/ok' }),
+      identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'conc.jsonl')), onEvent: () => {},
+    });
+    assert.strictEqual(run._baseConcurrency(), 500, `500 并发不应再被截到 400：${run._baseConcurrency()}`);
+    const high = new Run({
+      def: { retries: 0, days: 0, concurrency: 5000, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1 },
+      template: template.normalize({ name: 'conc2', url: 'http://127.0.0.1/ok' }),
+      identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'conc2.jsonl')), onEvent: () => {},
+    });
+    assert.strictEqual(high._baseConcurrency(), 2000, '任务并发上限跟随 CONFIG.maxConcurrency');
+    const g = new Governor();
+    const t0 = 1_000_000_000_000;
+    // ramp 8 -> 16 -> 32 -> 64 -> 128 -> 256 -> 500 over 12s, then stays 500
+    g.limitFor('x', 500, 0, t0);
+    for (let step = 1; step <= 6; step++) g.limitFor('x', 500, 0, t0 + step * 2000);
+    assert.strictEqual(g.limitFor('x', 500, 0, t0 + 12000), 500, '全局预算 1000 下单任务应能爬到 500');
+    assert.ok(!('_gate' in run), '不应再有把并发压到 1 的边缘门控');
+  } finally {
+    CONFIG.maxConcurrency = prev.maxConc;
+    CONFIG.maxGlobalInflight = prev.budget;
+  }
+});
+
+/* --- 10z-e2. claim pool entry cap: long-running services must stay bounded
+ * in heap/file even across days; newest claims win, oldest rotate out. --- */
+check('领取池条目上限：旧条目轮换、内存与文件有界', () => {
+  const { ClaimPool } = require('../lib/claimpool');
+  const { CONFIG } = require('../lib/config');
+  const prevCap = CONFIG.claimMaxEntries;
+  const prevDay = CONFIG.claimMaxPerDay;
+  const file = path.join(tmp, 'claim-cap.json');
+  // legacy oversized file: 120 entries with increasing timestamps
+  const legacy = { US: {} };
+  const baseAt = Date.now() - 120 * 3600000;
+  for (let i = 0; i < 120; i++) {
+    // one hour apart, so the newest 50 are unambiguous even across the
+    // pool's coarse time buckets
+    legacy.US[`10.0.${Math.floor(i / 250)}.${(i % 250) + 1}`] = { at: baseAt + i * 3600000, uses: 1 };
+  }
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  CONFIG.claimMaxEntries = 50;
+  CONFIG.claimMaxPerDay = 100000;
+  try {
+    const pool = new ClaimPool(file);
+    const count = () => {
+      let n = 0;
+      for (const cc in pool.state) for (const ip in pool.state[cc]) n++;
+      return n;
+    };
+    assert.strictEqual(count(), 50, `启动时应把 120 条旧账裁到 50 条：${count()}`);
+    assert.ok(pool.state.US['10.0.0.120'], '应保留最新条目');
+    assert.ok(!pool.state.US['10.0.0.1'], '应删除最旧条目');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    let savedCount = 0;
+    for (const cc in saved) for (const ip in saved[cc]) savedCount++;
+    assert.strictEqual(savedCount, 50, '裁剪后的账本应立即落盘，避免下次启动再解析大文件');
+    // continuing to reserve rotates old entries instead of growing without bound
+    for (let i = 0; i < 60; i++) assert.ok(pool.reserve('US'), `reserve ${i} 应成功`);
+    assert.ok(count() <= 50, `运行期条目数不得超过上限：${count()}`);
+  } finally {
+    CONFIG.claimMaxEntries = prevCap;
+    CONFIG.claimMaxPerDay = prevDay;
+  }
+});
+
+/* --- 10z-e3. restart resume keeps the original plan clock: rebuilding at a
+ * later wall time must not shift the remaining slots to the restart moment
+ * (that pause looked like a stopped task after every deploy/OOM restart). --- */
+check('重启续跑保留原计划时钟：平铺与流式均不漂移', () => {
+  const { Run } = require('../lib/runner');
+  const baseMs = Date.parse('2026-12-16T00:00:00Z');
+  const curve = { mode: 'custom', tz: 'UTC', name: 'flat', nodes: [[0, 1, 0.5], [24, 1, 0.5]] };
+  const tpl = template.normalize({ name: 'clock', url: 'http://127.0.0.1:1/ok', successStatus: 200, expect: EMPTY });
+  const mk = (extra) => new Run({
+    def: { name: 'clock', count: 400, geoList: ['US'], geoWeights: [1], retries: 0, topup: 0, days: 1, concurrency: 4, timeout: 2000, recordMode: 'none', curve, ...extra },
+    template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'clock.jsonl')), onEvent: () => {},
   });
-  run.prepare();
-  const base = 400;
-  const limitOf = (edge) => Math.max(1, Math.round(base * run._gate(edge, base) / 100));
-  for (let i = 0; i < 80; i++) limitOf(true);
-  assert.strictEqual(limitOf(true), 1, `边缘连发应压到单探针：factor=${run._factor}`);
-  for (let i = 0; i < 80; i++) limitOf(false);
-  assert.strictEqual(limitOf(false), base, `干净连发应回到全速：factor=${run._factor}`);
-  // a small base keeps at least one slot even at the floor
-  for (let i = 0; i < 64; i++) limitOf(true);
-  assert.strictEqual(Math.max(1, Math.round(4 * run._gate(true, 4) / 100)), 1, '小并发也不得降到 0');
+  // flat: re-prepare from snapshot's rangeStart reproduces the same timestamps
+  const flatA = mk({});
+  flatA.prepare({ baseMs });
+  flatA._cursor = 50;
+  flatA.stats.done = 50;
+  flatA._pending = flatA._count - 50;
+  const flatSnap = flatA.snapshot();
+  const flatB = mk({});
+  flatB.prepare({ baseMs: Date.parse(flatSnap.rangeStart) });
+  flatB.resumeFrom(flatSnap);
+  assert.ok(Math.abs(flatB._at[399] - flatA._at[399]) < 1e-6, '平铺重启后剩余槽位时刻应与原计划一致');
+  assert.strictEqual(flatB._rangeStart, flatA._rangeStart, '平铺重启应保留原开始时刻');
+  // streaming: seek to cursor in the rebuilt plan lands on the same instants
+  const stA = mk({ stream: true, count: 3000 });
+  stA.prepare({ baseMs });
+  stA._cursor = 100;
+  stA.stats.done = 100;
+  stA._pending = stA._count - 100;
+  const stSnap = stA.snapshot();
+  const streamB = mk({ stream: true, count: 3000 });
+  streamB.prepare({ baseMs: Date.parse(stSnap.rangeStart) });
+  streamB.resumeFrom(stSnap);
+  assert.strictEqual(streamB._stream.startMs, stA._stream.startMs, '流式重启应保留原计划基点');
+  assert.strictEqual(streamB._stream.endMs, stA._stream.endMs, '流式重启应保留原计划终点');
+  stA._ensureWindow(100);
+  streamB._ensureWindow(100);
+  assert.strictEqual(streamB._win.at[100], stA._win.at[100], '流式重启后槽位时刻不应漂移');
+  assert.strictEqual(streamB._rangeStart, stSnap.rangeStart ? Date.parse(stSnap.rangeStart) : streamB._rangeStart, '流式重启保留原区间开始');
 });
 
 check('buildGroups 权重是一国一权重（不再二次除国家数）', () => {

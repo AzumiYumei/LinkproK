@@ -21,6 +21,11 @@ const { CONFIG } = require('./config');
 const DEFAULT_COOLDOWN_HOURS = 96;
 const DEFAULT_MAX_USES = 1;
 const DEFAULT_MAX_PER_DAY = 500;
+const DEFAULT_MAX_ENTRIES = 250000;
+/** Legacy pool files above this size are not parsed into the 192MB service
+ * heap (a 28MB / 600k-entry JSON used to spike heap/RSS and OOM at boot):
+ * they are renamed aside and a fresh bounded pool starts. */
+const MAX_LOAD_BYTES = 16 * 1024 * 1024;
 const RETRIES = 8;
 /** Debounce for flushing claims to disk. The whole state is re-serialised on
  * every flush (tens of MB once the pool is full) — a crash loses at most the
@@ -33,16 +38,36 @@ const flushMs = () => Math.max(10, Number(CONFIG.claimFlushMs) || COLD_MS);
  * the file stop growing at the day cap between restarts. */
 const PRUNE_MS = 60 * 60 * 1000;
 
+function hasKeys(obj) {
+  for (const _ in obj) return true;
+  return false;
+}
+
 class ClaimPool {
   constructor(file = CONFIG.claimIpsFile) {
     this.file = file;
     this.cooldownMs = (CONFIG.claimCooldownHours || DEFAULT_COOLDOWN_HOURS) * 3600 * 1000;
     this.maxUses = CONFIG.claimMaxUsesPerIp || DEFAULT_MAX_USES;
     this.maxPerDay = CONFIG.claimMaxPerDay || DEFAULT_MAX_PER_DAY;
+    // 0 disables the cap; otherwise the newest entries win and the oldest are
+    // rotated out so long-running services do not grow to 600k+ objects
+    this.maxEntries = CONFIG.claimMaxEntries == null
+      ? DEFAULT_MAX_ENTRIES
+      : Math.max(0, Number(CONFIG.claimMaxEntries) || 0);
     this.state = this._load();
+    let count = this._countEntries();
+    let trimmed = false;
+    if (this.maxEntries > 0 && count > this.maxEntries) {
+      count = this._trimToCap(this.maxEntries);
+      trimmed = true;
+    }
+    this._count = count;
     this._today = this._dayKey();
     this._todayCount = this._countToday();
     this._timer = null;
+    // shrink a legacy oversized file once, immediately, instead of waiting
+    // for the debounced flush timer to allocate another large JSON string
+    if (trimmed) this._flush();
     if (typeof setInterval === 'function') {
       const sweeper = setInterval(() => this.prune(), PRUNE_MS);
       if (sweeper.unref) sweeper.unref();
@@ -51,12 +76,89 @@ class ClaimPool {
 
   _load() {
     try {
+      const size = fs.statSync(this.file).size;
+      if (size > MAX_LOAD_BYTES) {
+        const aside = `${this.file}.legacy`;
+        try {
+          fs.renameSync(this.file, aside);
+          console.warn(`[claimpool] oversized ledger (${(size / 1048576).toFixed(1)}MB) moved to ${aside}; starting a bounded pool`);
+        } catch {
+          /* leave it; first flush will overwrite when the pool has claims */
+        }
+        return {};
+      }
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (raw && typeof raw === 'object') return raw;
     } catch {
       /* missing or unreadable: start empty rather than refuse to send */
     }
     return {};
+  }
+
+  _countEntries() {
+    let n = 0;
+    for (const cc in this.state) {
+      const per = this.state[cc];
+      for (const ip in per) {
+        if (per[ip]) n++;
+      }
+    }
+    return n;
+  }
+
+  /** Keep the newest `max` entries by `at`, deleting older ones in place.
+   * One counting pass builds a coarse time-bucket histogram (~1 minute
+   * buckets), then deletes everything older than the cutoff bucket; no array
+   * of all keys and no multi-pass timestamp binary search (the legacy 600k
+   * file used to make both startup and heap pressure worse). Returns the kept
+   * count. */
+  _trimToCap(max) {
+    if (!(max > 0)) return this._countEntries();
+    const BUCKET_MS = 60 * 1000;
+    const buckets = new Map();
+    let total = 0;
+    for (const cc in this.state) {
+      const per = this.state[cc];
+      for (const ip in per) {
+        const cell = per[ip];
+        if (!cell) continue;
+        total++;
+        const b = Math.floor((Number(cell.at) || 0) / BUCKET_MS);
+        buckets.set(b, (buckets.get(b) || 0) + 1);
+      }
+    }
+    if (total <= max) return total;
+    const keys = [...buckets.keys()].sort((a, b) => b - a);
+    let keptNewer = 0;
+    let cutoff = keys[keys.length - 1];
+    let cutoffQuota = max;
+    for (const b of keys) {
+      const n = buckets.get(b) || 0;
+      if (keptNewer + n <= max) {
+        keptNewer += n;
+        continue;
+      }
+      cutoff = b;
+      cutoffQuota = max - keptNewer;
+      break;
+    }
+    let cutoffKept = 0;
+    for (const cc in this.state) {
+      const per = this.state[cc];
+      for (const ip in per) {
+        const cell = per[ip];
+        if (!cell) continue;
+        const b = Math.floor((Number(cell.at) || 0) / BUCKET_MS);
+        if (b > cutoff) continue;
+        if (b === cutoff && cutoffKept < cutoffQuota) {
+          cutoffKept++;
+          continue;
+        }
+        delete per[ip];
+      }
+      if (!hasKeys(per)) delete this.state[cc];
+    }
+    return keptNewer + cutoffKept;
   }
 
   _dayKey(at = Date.now()) {
@@ -102,12 +204,19 @@ class ClaimPool {
     const prefixes = prefixesOf(cc);
     if (!prefixes.length) return null;
 
+    if (this.maxEntries > 0 && this._count >= this.maxEntries) {
+      // trim down to 90% in one batch so the cost is amortised over many
+      // claims instead of searching for the oldest on every reserve
+      this._count = this._trimToCap(Math.max(1, Math.floor(this.maxEntries * 0.9)));
+    }
+
     for (let tries = 0; tries < RETRIES; tries++) {
       const [prefix] = prefixes[Math.floor(Math.random() * prefixes.length)];
       const ip = synth(prefix);
       if (!this._free(cc, ip)) continue;
       const per = (this.state[cc] = this.state[cc] || {});
       per[ip] = { at: Date.now(), uses: (per[ip] ? per[ip].uses : 0) + 1 };
+      this._count++;
       this._todayCount++;
       this._schedule();
       return ip;
@@ -119,10 +228,12 @@ class ClaimPool {
   release(cc, ip) {
     if (!cc || !ip || !this.state[cc]) return;
     const cell = this.state[cc][ip];
+    if (!cell) return;
     delete this.state[cc][ip];
-    if (!Object.keys(this.state[cc]).length) delete this.state[cc];
+    this._count = Math.max(0, this._count - 1);
+    if (!hasKeys(this.state[cc])) delete this.state[cc];
     // the day count followed the reserve, so hand that back too
-    if (cell && this._dayKey(cell.at) === this._today && this._todayCount > 0) this._todayCount--;
+    if (this._dayKey(cell.at) === this._today && this._todayCount > 0) this._todayCount--;
     this._schedule();
   }
 
@@ -152,13 +263,21 @@ class ClaimPool {
    * exhausted the 192 MB service heap at startup. */
   prune() {
     const now = Date.now();
+    let removed = 0;
     for (const cc in this.state) {
       const per = this.state[cc];
       for (const ip in per) {
         const cell = per[ip];
-        if (cell && now - cell.at > this.cooldownMs && cell.uses >= this.maxUses) delete per[ip];
+        if (cell && now - cell.at > this.cooldownMs && cell.uses >= this.maxUses) {
+          delete per[ip];
+          removed++;
+        }
       }
-      if (!Object.keys(per).length) delete this.state[cc];
+      if (!hasKeys(per)) delete this.state[cc];
+    }
+    this._count = Math.max(0, this._count - removed);
+    if (this.maxEntries > 0 && this._count > this.maxEntries) {
+      this._count = this._trimToCap(this.maxEntries);
     }
     this._flush();
   }

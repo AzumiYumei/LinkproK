@@ -308,7 +308,10 @@ function rebuildRun(snap) {
   try {
     const prev = runs.get(snap.id);
     runs.delete(snap.id);
-    const out = startRun({ ...snap.def, count: snap.def && snap.def.count }, { resume: true });
+    // pin the rebuilt plan to the task's original start so remaining slots keep
+    // their planned instants instead of shifting to the restart moment
+    const planBaseMs = snap.rangeStart ? Date.parse(snap.rangeStart) : null;
+    const out = startRun({ ...snap.def, count: snap.def && snap.def.count }, { resume: true, planBaseMs });
     if (out.error) {
       if (prev) runs.set(snap.id, prev);
       return null;
@@ -453,7 +456,7 @@ function parseGeos(raw, rawWeights) {
   return { list, weights: ws };
 }
 
-function startRun(rawDef, { resume = false } = {}) {
+function startRun(rawDef, { resume = false, planBaseMs = null } = {}) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
   const appId = def.appTemplateId ? String(def.appTemplateId) : '';
   // the single-arm template library is gone: a task must name an app template.
@@ -669,7 +672,7 @@ function startRun(rawDef, { resume = false } = {}) {
     onEvent: broadcast,
   });
   try {
-    run.prepare();
+    run.prepare({ baseMs: planBaseMs });
   } catch (err) {
     return { error: err.message, code: 400 };
   }
@@ -715,7 +718,7 @@ async function route(req, res, url) {
         tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
         brands: Object.keys(geos[cc].model),
       })),
-      limits: { maxConcurrency: CONFIG.maxConcurrency, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
+      limits: { maxConcurrency: CONFIG.maxConcurrency, maxGlobalInflight: CONFIG.maxGlobalInflight, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
     });
   }
 

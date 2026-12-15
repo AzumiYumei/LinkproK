@@ -25,7 +25,7 @@ const THRESHOLDS = {
   cpu: { warn: 75, crit: 90 },
   loadPerCore: { warn: 1, crit: 2 },
   hostMem: { warn: 85, crit: 95 },
-  heap: { warn: 75, crit: 92 },
+  heap: { warn: 88, crit: 97 },
   rss: { warn: 90, crit: 97 },
   cgroup: { warn: 85, crit: 95 },
   disk: { warn: 90, crit: 95 },
