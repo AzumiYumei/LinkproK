@@ -126,11 +126,8 @@ function applyLimits() {
   set('#run-count', 'maxCount');
   set('#run-conc', 'maxConcurrency');
   set('#run-days', 'maxDays');
-  set('#run-rows', 'maxTaskRows');
   const c = $('#run-count');
   if (c && lim.maxCount) c.title = `单条任务上限 ${lim.maxCount} 条（服务端限制）`;
-  const r = $('#run-rows');
-  if (r && lim.maxTaskRows) r.title = `单条任务落盘明细上限 ${lim.maxTaskRows} 条（0 = 不落盘）`;
 }
 
 /** Fill the country datalist behind the geo field and the picker next to it. */
@@ -2224,7 +2221,7 @@ function updateLiveCard(card, entry) {
   const dl = run.delivery || {};
   const shortfall = Number(dl.shortfall) || 0;
   if (shortfall > 0) {
-    const gap = `失败 ${shortfall} 条（重试耗尽，不补发）`;
+    const gap = `失败 ${shortfall} 条（不重试、不补发）`;
     hint = hint ? `${hint}；${gap}` : gap;
   }
   if (ui.nextHint) {
@@ -2415,9 +2412,6 @@ $('#run-start').addEventListener('click', async () => {
       geoWeights: readGeos().map((g) => g.weight),
       count: Number($('#run-count').value),
       concurrency: Number($('#run-conc').value),
-      retries: Number($('#run-retry').value),
-      recordMode: $('#run-record').value,
-      taskRows: Number($('#run-rows').value) || 0,
       days: Number($('#run-days').value) || 0,
       noise: Math.min(1, Math.max(0, (Number($('#run-noise').value) || 0) / 100)),
       curve,
@@ -2655,7 +2649,7 @@ async function refreshDetail(reset, more = false) {
   const dl = run.delivery || {};
   const shortfall = Number(dl.shortfall) || 0;
   const gapNote = shortfall > 0
-    ? `失败 ${shortfall} 条（重试耗尽，不补发）`
+    ? `失败 ${shortfall} 条（不重试、不补发）`
     : '';
   const catchUp = timing.backlog > 0
     ? `追赶中：${timing.backlog} 条已到点待发${timing.late ? `（已延迟 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`

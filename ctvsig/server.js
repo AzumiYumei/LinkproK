@@ -29,7 +29,7 @@ const seedApps = require('./lib/seed-apps');
 const sdk = require('./lib/sdk');
 const schedule = require('./lib/schedule');
 const { shared: loadGovernor } = require('./lib/governor');
-const { Run, LIVE_STATES, reviveState } = require('./lib/runner');
+const { Run, LIVE_STATES, reviveState, TASK_ROWS } = require('./lib/runner');
 
 const WEB = path.resolve(__dirname, 'web');
 const MAX_BODY = 8 * 1024 * 1024;
@@ -340,7 +340,7 @@ function taskDetail(run, query) {
     // rows this task actually sent to disk this session, and its configured
     // cap — the panel says so instead of leaving the user guessing
     persisted: ledger.persistedFor(run.id),
-    taskRows: Number(run.def?.taskRows) || 0,
+    taskRows: TASK_ROWS,
     diskOk: ledger.volumeOk(),
     // process-wide load facts: the global in-flight budget, its current use,
     // and the memory-shedding level the governor is applying
@@ -583,11 +583,10 @@ function startRun(rawDef, { resume = false } = {}) {
 
   const days = Math.max(0, Math.min(CONFIG.maxDays, Math.floor(Number(def.days) || 0)));
   const noise = Math.max(0, Math.min(1, Number(def.noise) || 0));
-  // only failed signals are recorded to disk ('all' is no longer supported;
-  // 'none' disables disk recording for the task)
-  const recordMode = def.recordMode === 'none' ? 'none' : 'fail';
-  const tRaw = def.taskRows == null || def.taskRows === '' ? CONFIG.defaultTaskRows : Number(def.taskRows);
-  const taskRows = Number.isFinite(tRaw) ? Math.max(0, Math.min(CONFIG.maxTaskRows, Math.floor(tRaw))) : CONFIG.defaultTaskRows;
+  // fixed policy, not configurable: no retries, no top-up, only failed
+  // signals recorded, exactly 1000 persisted rows per task
+  const recordMode = 'fail';
+  const taskRows = TASK_ROWS;
   const run = new Run({
     def: {
       ...def,
@@ -606,6 +605,8 @@ function startRun(rawDef, { resume = false } = {}) {
       days,
       recordMode,
       taskRows,
+      retries: 0,
+      topup: undefined,
       concurrency: Math.min(def.concurrency || CONFIG.defaultConcurrency, CONFIG.maxConcurrency),
       timeout: CONFIG.timeout,
     },
@@ -660,7 +661,7 @@ async function route(req, res, url) {
         tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
         brands: Object.keys(geos[cc].model),
       })),
-      limits: { maxConcurrency: CONFIG.maxConcurrency, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, defaultTaskRows: CONFIG.defaultTaskRows, maxTaskRows: CONFIG.maxTaskRows },
+      limits: { maxConcurrency: CONFIG.maxConcurrency, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
     });
   }
 
@@ -946,7 +947,7 @@ async function route(req, res, url) {
     }
 
     // re-issue an ended task: a new task with the same definition (frozen
-    // curve, record mode, caps) planned from now. Works for finished, stopped,
+    // curve) planned from now. Works for finished, stopped,
     // interrupted and archived records alike.
     if (sub === 'rerun' && method === 'POST') {
       if (LIVE_STATES.has(run.state)) return bad(res, 400, '任务还在进行，先停止再重来');

@@ -753,20 +753,16 @@ check('流式失败不补发：失败槽记缺口并正常结算，不重发', a
     assert.strictEqual(run.stats.failed, 1, `只有首个计划槽失败：${run.stats.failed}`);
     assert.strictEqual(run.snapshot().delivery.shortfall, 1, `缺口应计 1 条：${run.snapshot().delivery.shortfall}`);
     assert.ok(plan.cursor >= 40 && plan.cursor <= 40, `规划游标应走到计划末尾：${plan.cursor}`);
-    // streaming retry bookkeeping must not leak per slot
-    assert.strictEqual(run._retryCount.size, 0, `重试计数应收尾清空：${run._retryCount.size}`);
-    assert.strictEqual(run._parked.size, 0, `驻留重试表应收尾清空：${run._parked.size}`);
   } finally {
     if (srv) srv.close();
     CONFIG.streamChunk = prevChunk;
   }
 });
 
-/* --- 10z-c. streaming stop/resume: a slot parked for retry must survive the
- * seam. The parked map used to live in the dispatcher loop, so stop() threw it
- * away; the slot was then neither pending nor in flight, `_pending` never
- * reached 0, and the resumed task polled forever — all later signals lost. --- */
-check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', async () => {
+/* --- 10z-c. streaming stop/resume: stopping keeps the cursor and the
+ * remaining slots; resuming fires only the slots that never went out (a slot
+ * fires exactly once — nothing is re-sent). --- */
+check('流式续跑：停止保留游标、续跑只发剩余槽位', async () => {
   const http = require('http');
   const { Run } = require('../lib/runner');
   const { CONFIG } = require('../lib/config');
@@ -777,10 +773,11 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
     let hits = 0;
     srv = http.createServer((req, res) => {
       hits++;
-      // slot 0 fails once and parks; every later attempt lands
-      if (hits === 1) { res.writeHead(500); res.end('no'); return; }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 'OK' }));
+      // a short delay so stop() lands while some slots are in flight
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'OK' }));
+      }, 60);
     });
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));
     const tpl = template.normalize({
@@ -791,13 +788,13 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
     const l = new Ledger(path.join(tmp, 'stream-resume.jsonl'));
     const n = 12;
     const run = new Run({
-      def: { name: 'stream-resume', count: n, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 1, concurrency: 1, timeout: 2000, recordMode: 'none', stream: true },
+      def: { name: 'stream-resume', count: n, geoList: ['US'], geoWeights: [1], days: 1, concurrency: 2, timeout: 2000, recordMode: 'none', stream: true },
       template: tpl, identities: new IdentityStore(), ledger: l, onEvent: () => {},
     });
     CONFIG.streamChunk = 4;
     run.prepare();
     assert.ok(run._stream, '应进入流式模式');
-    // all slots due at once, so slot 1 onward pile up behind the failing slot 0
+    // all slots due at once
     const plan = run._stream;
     const orig = plan.block;
     plan.block = (start, len) => {
@@ -807,83 +804,23 @@ check('流式续跑：驻留重试不丢、续跑能把剩余槽位发完', asyn
     };
     const first = run.run();
     const firstDone = first.then(() => null, () => null);
-    // stop inside slot 0's 400 ms retry window
-    const t0 = Date.now();
-    while (!run._parked.size && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 10));
-    const parkedAtStop = run._parked.size;
+    await new Promise((r) => setTimeout(r, 20));
     run.stop();
     await firstDone;
     assert.strictEqual(run.state, 'stopped', `应先停在 stopped：${run.state}`);
-    assert.ok(parkedAtStop >= 1, `停止时应有一个驻留重试：${parkedAtStop}`);
-    assert.strictEqual(run._parked.size, parkedAtStop, `驻留重试不得在停止时丢失：${run._parked.size}`);
-    assert.strictEqual(run.canResume(), true, '有驻留重试与剩余槽位时应可续跑');
+    assert.strictEqual(run.canResume(), true, '有剩余槽位时应可续跑');
+    const afterStop = run.stats.done;
     run.resume();
     await run.run();
     assert.strictEqual(run.state, 'finished', `续跑应正常结束：${run.state}`);
     assert.strictEqual(run.stats.done, n, `续跑后计划槽必须全部结算：${run.stats.done}`);
     assert.strictEqual(run.stats.sent, n, `续跑后已发应追平计划：${run.stats.sent}`);
     assert.strictEqual(run._pending, 0, `不得留下未结算槽位：${run._pending}`);
-    assert.strictEqual(run._parked.size, 0, `收尾后驻留表应清空：${run._parked.size}`);
-    assert.strictEqual(run._retryCount.size, 0, `收尾后重试计数应清空：${run._retryCount.size}`);
+    assert.strictEqual(hits, n, `每槽只发一次：实发 ${hits}`);
+    assert.ok(afterStop <= n, '停止时已结算数不超过总数');
   } finally {
     if (srv) srv.close();
     CONFIG.streamChunk = prevChunk;
-  }
-});
-
-/* --- 10z-d. a CloudFront edge hit (no traceparent) is parked on the CDN
- * cooldown, not the 400ms retry: the replay must land as a send, and one edge
- * hit must not consume the slot's ordinary retry budget. --- */
-check('CDN 边缘命中：进冷却重放，重放送达且不耗普通重试', async () => {
-  const http = require('http');
-  const runner = require('../lib/runner');
-  let srv;
-  try {
-    let hits = 0;
-    srv = http.createServer((req, res) => {
-      hits++;
-      if (hits === 1) {
-        res.writeHead(200, { 'content-type': 'text/plain', 'x-cache': 'Error from cloudfront', server: 'CloudFront' });
-        res.end('OK');
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json', 'x-cache': 'Hit from cloudfront', server: 'CloudFront' });
-      res.end(JSON.stringify({ status: 'OK' }));
-    });
-    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-    const tpl = template.normalize({
-      name: 'edge', url: `http://127.0.0.1:${srv.address().port}/ok`,
-      query: [['cc', '{{geo}}']], successStatus: 200,
-      successJson: { status: 'OK' }, expect: EMPTY,
-    });
-    const run = new runner.Run({
-      def: { retries: 0, days: 0, concurrency: 1, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1 },
-      template: tpl, identities: new IdentityStore(),
-      ledger: new Ledger(path.join(tmp, 'edge.jsonl')), onEvent: () => {},
-    });
-    run.prepare();
-    const verdict = await run._fire(0);
-    assert.strictEqual(verdict, 'edge', `边缘命中应返回 edge：${verdict}`);
-    assert.strictEqual(run.stats.failed, 1);
-    // park it, then let the (shortened) cooldown elapse and replay once
-    assert.strictEqual(run._parkEdge(0, null), true);
-    assert.strictEqual(run._edge.size, 1);
-    assert.strictEqual(run._retryCount.get(0) || 0, 0, '边缘命中不得耗普通重试');
-    run._edge.get(0).atMs = Date.now() - 1;
-    let dispatched = null;
-    run._drainEdge((id, data) => { dispatched = { id, data }; }, new Set(), 4);
-    assert.deepStrictEqual(dispatched, { id: 0, data: null }, '冷却到点应派发重放');
-    // the replayed slot left the queue; nothing else is due, so a second
-    // drain has nothing to hand out
-    assert.strictEqual(run._edge.size, 0, '重放应离队');
-    assert.strictEqual(run._drainEdge(() => {}, new Set(), 4) === undefined && run._edge.size, 0, '队列为空时不再派发');
-    const replay = await run._fire(0);
-    assert.strictEqual(replay, 'done', `重放送达应结算：${replay}`);
-    assert.strictEqual(run.stats.sent, 1);
-    assert.strictEqual(run._retryCount.get(0) || 0, 0);
-    assert.strictEqual(run._edgeCount.has(0), false, '结算后应清掉边缘计数');
-  } finally {
-    if (srv) srv.close();
   }
 });
 
@@ -1005,42 +942,6 @@ check('流式崩溃续跑：在飞槽位记为 skipped，pending 可归零不再
   } finally {
     if (srv) srv.close();
     CONFIG.streamChunk = prevChunk;
-  }
-});
-
-/* --- the edge park queue is capped: once full, further edge outcomes settle
- * through the ordinary failure path instead of growing the queue without
- * bound (an edge storm used to park every slot of a large task, drain at one
- * re-announce per cooldown, and leak one counter entry per parked slot). --- */
-check('边缘队列封顶：队列满后改走普通失败路径', async () => {
-  const http = require('http');
-  const { Run } = require('../lib/runner');
-  let srv;
-  try {
-    srv = http.createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'text/plain', 'x-cache': 'Error from cloudfront', server: 'CloudFront' });
-      res.end('OK');
-    });
-    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-    const tpl = template.normalize({
-      name: 'edgecap', url: `http://127.0.0.1:${srv.address().port}/ok`,
-      query: [['cc', '{{geo}}']], successStatus: 200,
-      successJson: { status: 'OK' }, expect: EMPTY,
-    });
-    const run = new Run({
-      def: { retries: 0, days: 0, concurrency: 4, timeout: 2000, recordMode: 'none', geoList: ['US'], count: 1, topup: 0 },
-      template: tpl, identities: new IdentityStore(), ledger: new Ledger(path.join(tmp, 'edgecap.jsonl')), onEvent: () => {},
-    });
-    run.prepare();
-    for (let k = 0; k < 200; k++) run._edge.set(1000 + k, { data: null, atMs: Date.now() + 60000 });
-    const verdict = await run._fire(0);
-    assert.strictEqual(verdict, 'done', `队列满应结算而非再入队：${verdict}`);
-    assert.strictEqual(run._edge.size, 200, '满队列不再吸收新槽位');
-    assert.strictEqual(run.stats.failed, 1);
-    assert.strictEqual(run._edgeCount.has(0), false, '改道结算应清掉边缘计数');
-    assert.strictEqual(run._markers.size, 0, '结算应释放设备');
-  } finally {
-    if (srv) srv.close();
   }
 });
 
@@ -1768,7 +1669,7 @@ check('应用模板：剧集“已发”按槽位结算，重试不重复计数'
     { id: 'r2', weight: 1 },
   ]);
   const run = new Run({
-    def: { name: 'retry', appTemplateId: 'retryapp', count: 6, geoList: ['US'], geoWeights: [1], retries: 1, topup: 0, days: 0, concurrency: 6, timeout: 1000, recordMode: 'none' },
+    def: { name: 'retry', appTemplateId: 'retryapp', count: 6, geoList: ['US'], geoWeights: [1], days: 0, concurrency: 6, timeout: 1000, recordMode: 'none' },
     template: appTemplate.armRunnerTemplate(app, 'ctv', pool),
     arms: [appTemplate.armRunnerTemplate(app, 'ctv', pool)],
     armWeights: { ctv: 1 },
@@ -1780,9 +1681,9 @@ check('应用模板：剧集“已发”按槽位结算，重试不重复计数'
   await run.run();
   const snap = run.snapshot();
   const attempts = snap.stats.sent + snap.stats.failed + snap.stats.error;
-  assert.ok(attempts > 6, `应发生重试：attempts=${attempts}`);
+  assert.strictEqual(attempts, 6, `每槽只发一次，不重试：attempts=${attempts}`);
   const actual = snap.promotions.reduce((a, p) => a + p.actual, 0);
-  assert.strictEqual(actual, 6, `已发按槽位结算，重试不翻倍：actual=${actual}`);
+  assert.strictEqual(actual, 6, `已发按槽位结算：actual=${actual}`);
   assert.deepStrictEqual(snap.promotions.map((p) => p.planned), [3, 3]);
 });
 

@@ -167,12 +167,12 @@ const api = (base, p, method = 'GET', body) =>
   // 4 two tasks at once: a fast volumetric one and a spread one, both running
   // concurrently; the fast one must finish while the spread one is still alive
   const fast = await api(base, '/api/runs', 'POST', {
-    name: '快速任务', appTemplateId: tid, geoMode: 'all', count: 20, concurrency: 8, retries: 1, days: 0,
+    name: '快速任务', appTemplateId: tid, geoMode: 'all', count: 20, concurrency: 8, days: 0,
   });
   ok('启动任务 A（不铺开）', fast.code === 200 && fast.data.run?.stats.total === 20, JSON.stringify(fast.data));
   const fastId = fast.data.run?.id;
   const slow = await api(base, '/api/runs', 'POST', {
-    name: '铺开任务', appTemplateId: tid, geoMode: 'DE', count: 40, concurrency: 6, retries: 0, days: 2,
+    name: '铺开任务', appTemplateId: tid, geoMode: 'DE', count: 40, concurrency: 6, days: 2,
     curve: {
       mode: 'custom', name: 'e2e 晚间', tz: 'Europe/Berlin',
       nodes: [[0, 0.05, 0.5], [6, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
@@ -251,7 +251,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 6 recordMode 'none': counters complete, rows stay session-only
   const quiet = await api(base, '/api/runs', 'POST', {
-    name: '静默', appTemplateId: tid, geoMode: 'DE', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'none',
+    name: '静默', appTemplateId: tid, geoMode: 'DE', count: 6, concurrency: 3, days: 0,
   });
   const qid = quiet.data.run?.id;
   await waitState(qid, ['finished', 'stopped']);
@@ -265,7 +265,7 @@ const api = (base, p, method = 'GET', body) =>
   const badTpl = await makeApp('e2e-bad', { query: [['cc', 'US'], ['lang', 'xx']] });
   const btid = 'e2e-bad';
   const badRun = await api(base, '/api/runs', 'POST', {
-    name: '判失败', appTemplateId: btid, geoMode: 'DE', count: 3, concurrency: 2, retries: 0, topup: 0, days: 0, recordMode: 'fail',
+    name: '判失败', appTemplateId: btid, geoMode: 'DE', count: 3, concurrency: 2, days: 0, recordMode: 'fail',
   });
   ok('判失败应用存盘', badTpl.code === 200 && badRun.code === 200, JSON.stringify(badRun.data).slice(0, 200));
   const brid = badRun.data.run?.id;
@@ -284,19 +284,19 @@ const api = (base, p, method = 'GET', body) =>
   });
   const ctid = 'e2e-xcache';
   const cacheRun = await api(base, '/api/runs', 'POST', {
-    name: '缓存错误页', appTemplateId: ctid, geoMode: 'US', count: 6, concurrency: 3, retries: 0, topup: 0, days: 0, recordMode: 'all',
+    name: '缓存错误页', appTemplateId: ctid, geoMode: 'US', count: 6, concurrency: 3, days: 0,
   });
   ok('缓存错误页应用存盘', cacheTpl.code === 200 && cacheRun.code === 200, JSON.stringify(cacheRun.data).slice(0, 200));
   const crid = cacheRun.data.run?.id;
   await waitState(crid, ['finished', 'stopped']);
   const cDetail = await api(base, `/api/runs/${crid}?limit=50`);
-  // every slot fails once, then the CDN cooldown re-announces it: still 6 failed
-  // slots, no success, and every row (first try + replay) is a cache error
-  ok('x-cache error：200+OK 仍全判失败', cDetail.data.summary.ok === 0 && cDetail.data.summary.fail === 12, JSON.stringify(cDetail.data.summary));
+  // every slot fails once and is never re-sent: 6 failed slots, no success,
+  // and every row is a cache error
+  ok('x-cache error：200+OK 仍全判失败', cDetail.data.summary.ok === 0 && cDetail.data.summary.fail === 6, JSON.stringify(cDetail.data.summary));
   ok('x-cache error：明细标缓存错误', cDetail.data.ledger.rows.every((r) => r.cacheState === 'error' && r.status === 'failed'), JSON.stringify(cDetail.data.ledger.rows.map((r) => [r.status, r.cacheState])).slice(0, 200));
-  ok('x-cache error：冷却后重放（6 槽各两次尝试）', cDetail.data.ledger.rows.length === 12, `rows=${cDetail.data.ledger.rows.length}`);
+  ok('x-cache error：失败不补发（6 槽各一次尝试）', cDetail.data.ledger.rows.length === 6, `rows=${cDetail.data.ledger.rows.length}`);
   const cRun = cDetail.data.run;
-  ok('x-cache error：失败直方图与该任务一致', (cRun.failBins || []).reduce((a, b) => a + b, 0) === 12 && (cRun.actualBins || []).reduce((a, b) => a + b, 0) === 12, JSON.stringify({ fail: cRun.failBins, act: cRun.actualBins }));
+  ok('x-cache error：失败直方图与该任务一致', (cRun.failBins || []).reduce((a, b) => a + b, 0) === 6 && (cRun.actualBins || []).reduce((a, b) => a + b, 0) === 6, JSON.stringify({ fail: cRun.failBins, act: cRun.actualBins }));
 
   // 7 clear one task's ledger: rows go, other tasks and the task record stay
   const cleared = await api(base, `/api/runs/${fastId}/ledger`, 'DELETE');
@@ -314,7 +314,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 9 deleting a live task is rejected
   const slowAgain = await api(base, '/api/runs', 'POST', {
-    name: '再铺开', appTemplateId: tid, geoMode: 'DE', count: 30, concurrency: 4, retries: 0, days: 1, curve: { mode: 'local' },
+    name: '再铺开', appTemplateId: tid, geoMode: 'DE', count: 30, concurrency: 4, days: 1, curve: { mode: 'local' },
   });
   const s2 = slowAgain.data.run?.id;
   const delLive = await api(base, `/api/runs/${s2}`, 'DELETE');
@@ -331,7 +331,7 @@ const api = (base, p, method = 'GET', body) =>
   const wSched = await api(base, '/api/schedule?geos=US:3,DE:1&count=400&days=1');
   ok('加权预览按权重分配', wSched.code === 200 && wSched.data.geos === 'US:3,DE:1' && wSched.data.perDay.reduce((a, d) => a + d.count, 0) === 400, JSON.stringify(wSched.data).slice(0, 200));
   const wRun = await api(base, '/api/runs', 'POST', {
-    name: '加权任务', appTemplateId: tid, geoList: ['US', 'DE'], geoWeights: [3, 1], count: 40, concurrency: 4, retries: 0, days: 1,
+    name: '加权任务', appTemplateId: tid, geoList: ['US', 'DE'], geoWeights: [3, 1], count: 40, concurrency: 4, days: 1,
   });
   const wr = wRun.data.run;
   ok('加权任务冻结国家与权重', wRun.code === 200 && JSON.stringify(wr && wr.def && wr.def.geoList) === '["US","DE"]' && JSON.stringify(wr && wr.def && wr.def.geoWeights) === '[3,1]', JSON.stringify(wr && wr.def).slice(0, 200));
@@ -359,7 +359,7 @@ const api = (base, p, method = 'GET', body) =>
 
   // 10c. a task created on a preset freezes the resolved nodes into its snapshot
   const presetRun = await api(base, '/api/runs', 'POST', {
-    name: '内置曲线任务', appTemplateId: tid, geoMode: 'US', count: 24, concurrency: 24, retries: 0, days: 1,
+    name: '内置曲线任务', appTemplateId: tid, geoMode: 'US', count: 24, concurrency: 24, days: 1,
     curve: { mode: 'preset', id: 'us-tv-v1' }, noise: 0.3,
   });
   const pr = presetRun.data.run;
@@ -377,13 +377,13 @@ const api = (base, p, method = 'GET', body) =>
   // 10e. noise on the same custom curve: the plan stays valid and conserved,
   // and the per-task persist cap keeps a runaway task off the disk
   const noisyA = await api(base, '/api/runs', 'POST', {
-    name: '噪声任务', appTemplateId: tid, geoMode: 'US', count: 30, concurrency: 30, retries: 0, days: 0,
+    name: '噪声任务', appTemplateId: tid, geoMode: 'US', count: 30, concurrency: 30, days: 0,
     curve: { mode: 'custom', name: '噪声曲线', nodes: [[0, 0.2, 0.5], [8, 1, 0.5], [20, 1, 0.5], [24, 0.2, 0.5]] }, noise: 1,
   });
   ok('噪声任务可创建', noisyA.code === 200 && noisyA.data.run?.def?.noise === 1, JSON.stringify(noisyA.data).slice(0, 160));
   await waitState(noisyA.data.run.id, ['finished', 'stopped']);
   const noisyDetail = await api(base, `/api/runs/${noisyA.data.run.id}`);
-  ok('噪声任务记录落盘上限', noisyDetail.data.taskRows === 5000, JSON.stringify({ taskRows: noisyDetail.data.taskRows }));
+  ok('噪声任务记录落盘上限', noisyDetail.data.taskRows === 1000, JSON.stringify({ taskRows: noisyDetail.data.taskRows }));
 
   // 10f. custom curve with zero density over the whole span is rejected
   const zeroRun = await api(base, '/api/runs', 'POST', {
@@ -420,7 +420,7 @@ const api = (base, p, method = 'GET', body) =>
   const slowTpl = await makeApp('e2e-slow', { query: [['cc', '{{geo}}'], ['lang', '{{lang}}'], ['delay', '600']] });
   const stid = 'e2e-slow';
   const rslow = await api(base, '/api/runs', 'POST', {
-    name: '断续任务', appTemplateId: stid, geoMode: 'DE', count: 8, concurrency: 2, retries: 0, topup: 0, days: 0,
+    name: '断续任务', appTemplateId: stid, geoMode: 'DE', count: 8, concurrency: 2, days: 0,
   });
   const rslowId = rslow.data.run?.id;
   ok('启动慢任务', slowTpl.code === 200 && rslow.code === 200 && rslow.data.run?.stats.total === 8, JSON.stringify(rslow.data).slice(0, 160));
@@ -438,11 +438,35 @@ const api = (base, p, method = 'GET', body) =>
   const stopAgain = await api(base, `/api/runs/${rslowId}/stop`, 'POST', {});
   ok('重复停止保持已停', stopAgain.code === 200 && stopAgain.data.run?.state === 'finished', JSON.stringify({ state: stopAgain.data.run?.state }));
 
+  // 11a2. retry / top-up / row-cap / record-mode are not settings: client-supplied
+  // values are ignored, a task always runs fail-only with fixed 1000 detail rows
+  const forced = await api(base, '/api/runs', 'POST', {
+    name: '强制参数', appTemplateId: tid, geoMode: 'US', count: 4, concurrency: 2, days: 0,
+    retries: 5, topup: 1, taskRows: 99999, recordMode: 'all',
+  });
+  const fdef = forced.data.run?.def || {};
+  ok('强制参数被服务端写死', forced.code === 200 && fdef.retries === 0 && fdef.topup === undefined && fdef.recordMode === 'fail' && fdef.taskRows === 1000, JSON.stringify(fdef).slice(0, 300));
+  ok('meta 明细上限固定 1000 且无设置项', metaRes.data.limits?.taskRows === 1000 && !('maxTaskRows' in metaRes.data.limits) && !('defaultTaskRows' in metaRes.data.limits), JSON.stringify(metaRes.data.limits));
+  await waitState(forced.data.run.id, ['finished', 'stopped']);
+
+  // 11a3. detail rows are hard-capped at 1000 per task: a task with 1100 failed
+  // slots keeps every counter, persists exactly 1000 rows, and never re-sends
+  const capRun = await api(base, '/api/runs', 'POST', {
+    name: '明细上限', appTemplateId: ctid, geoMode: 'US', count: 1100, concurrency: 60, days: 0, taskRows: 50000,
+  });
+  ok('明细上限任务可创建', capRun.code === 200 && capRun.data.run?.def?.taskRows === 1000, JSON.stringify(capRun.data.run?.def || capRun.data).slice(0, 240));
+  const capFinal = await waitState(capRun.data.run.id, ['finished', 'stopped'], 160);
+  ok('明细上限任务全部结算且只发一次', capFinal && capFinal.state === 'finished' && capFinal.stats.done === 1100 && capFinal.stats.failed === 1100 && capFinal.stats.sent === 0, JSON.stringify(capFinal?.stats));
+  const capId = capRun.data.run.id;
+  const capDetail = await api(base, `/api/runs/${capId}?limit=20000`);
+  const capDisk = fs.readFileSync(cfg.CONFIG.ledgerFile, 'utf8').trim().split('\n').filter((line) => line.includes(capId)).length;
+  ok('任务明细落盘固定最多 1000 条', capDisk === 1000 && capDetail.data.ledger.total === 1100, JSON.stringify({ disk: capDisk, total: capDetail.data.ledger.total }));
+
   // 11b. rerun: a new task from the same definition (curve, record mode…)
   const rerunRes = await api(base, `/api/runs/${qid}/rerun`, 'POST', {});
   const r2 = rerunRes.data.run;
   ok('重来生成新任务', rerunRes.code === 200 && r2?.id && r2.id !== qid && rerunRes.data.from === qid, JSON.stringify(rerunRes.data).slice(0, 160));
-  ok('重来保持原参数', r2?.stats.total === 6 && r2?.def?.geoMode === 'DE' && r2?.def?.recordMode === 'none', JSON.stringify({ total: r2?.stats.total, geo: r2?.def?.geoMode, record: r2?.def?.recordMode }));
+  ok('重来保持原参数', r2?.stats.total === 6 && r2?.def?.geoMode === 'DE' && r2?.def?.recordMode === 'fail', JSON.stringify({ total: r2?.stats.total, geo: r2?.def?.geoMode, record: r2?.def?.recordMode }));
   await waitState(r2.id, ['finished', 'stopped']);
   // a running task refuses another rerun — the slow template keeps the window open
   const slowRerun = await api(base, `/api/runs/${rslowId}/rerun`, 'POST', {});
@@ -563,7 +587,7 @@ const api = (base, p, method = 'GET', body) =>
   await api(base, '/api/app-templates/e2e-empty', 'DELETE');
 
   const appRun = await api(base, '/api/runs', 'POST', {
-    name: '应用混合任务', appTemplateId: 'e2e-app', geoList: ['US'], geoWeights: [1], count: 40, concurrency: 10, retries: 0, days: 0,
+    name: '应用混合任务', appTemplateId: 'e2e-app', geoList: ['US'], geoWeights: [1], count: 40, concurrency: 10, days: 0,
     armWeights: { ctv: 75, vta: 25 }, promotionMix: { zshi_11: 75, zshi_13: 25 }, pidMix: { fb: 75, tk: 25 },
   });
   ok('应用任务可创建', appRun.code === 200 && appRun.data.run?.stats.total === 40, JSON.stringify(appRun.data).slice(0, 240));

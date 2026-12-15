@@ -4,21 +4,23 @@
  *
  * A task has a template, a slot count, a civil-day span and a curve policy:
  * which countries, which clock curve (a saved/preset node list or the
- * built-in local-hours shape), anchor timezone, noise, record mode, per-task
- * persist cap. Slots live in flat typed arrays — one timestamp, country
- * index (one byte), state byte, retry counter and shell byte per slot — so a
- * multi-million-slot task costs ~12 bytes per slot and stays inside the
+ * built-in local-hours shape), anchor timezone and noise. Every slot is sent
+ * once and settled once: no retry, no re-announce, no top-up. Failures are
+ * counted as shortfall and only failed signals are recorded (hard-capped at
+ * 1000 rows per task). Slots live in flat typed arrays — one timestamp,
+ * country index (one byte), state byte and shell byte per slot — so a
+ * multi-million-slot task costs ~10 bytes per slot and stays inside the
  * service memory cap. A per-slot device (identity + one-shot markers) exists
- * only while that slot is in flight or parked for a retry (`_markers`), and
- * the slot table itself is released when a task finishes, so memory is flat
- * through the whole life of a task.
+ * only while that slot is in flight (`_markers`), and the slot table itself
+ * is released when a task finishes, so memory is flat through the whole life
+ * of a task.
  *
  * An application template runs several signal arms on one task. `arms` is a
  * list of per-arm templates (CTV / VTA / CTA); `armWeights` is the app's
  * `{ ctv: 3, vta: 1 }` map. Every slot's arm and drama come from two exact
  * quota layouts (`lib/mix.js`) evaluated by slot index, so a 3:1 arm mix lands
- * that share within ±1 slot, the same slot keeps its arm and drama across
- * retries and a resume, and a streaming task never holds a table for either
+ * that share within ±1 slot, the same slot keeps its arm and drama across a
+ * resume, and a streaming task never holds a table for either
  * mix.
  *
  * The timestamp table comes from `schedule.planTask`: the count is spread
@@ -27,8 +29,7 @@
  * the dispatcher walks it with a single cursor and never rescans millions of
  * slots. Each signal mints its identity at send time and lets it go when the
  * exchange ends, so memory and disk stay flat no matter how many slots a task
- * holds — and with `recordMode: 'fail'`/`'none'` and the per-task persist cap
- * the disk cost drops further.
+ * holds — only failed signals are written, capped at 1000 rows per task.
  *
  * Event throttling: the panel stream is what "floods" on a big task, so
  * `progress` and per-signal events are batched — a task of two million slots
@@ -56,28 +57,15 @@ const NO_SHELL = 255;
 
 const PENDING = 0;
 const RUNNING = 1;
-const RETRY = 2;
 const DONE = 3;
 
-/** CDN edge hit (CloudFront answering for the origin) cooldown: the slot is
- * re-announced once, serialised, this long after it failed — not on the 400ms
- * ordinary retry, which just burns attempts against a down edge. */
-const EDGE_COOLDOWN_MS = 15000;
-/** A slot that keeps hitting the edge is re-announced at most this many times
- * before it settles as failed (so one dead edge cannot stall a task). */
-const EDGE_MAX = 30;
-/** The park queue is capped: once this many slots wait on the CDN cooldown,
- * further edge outcomes go through the ordinary retry/settle path instead of
- * growing the queue without bound (an edge storm would otherwise park every
- * slot of a large task and hold its data objects in the map). */
-const EDGE_QUEUE_MAX = 200;
-/** Park times chain one cooldown apart so a broken edge is probed, not
- * flooded — but the chain never extends past this horizon, so a deep backlog
- * still drains within minutes once the edge recovers. */
-const EDGE_QUEUE_SPAN_MS = 4 * EDGE_COOLDOWN_MS;
 /** Consecutive edge (or clean) outcomes before the cf-share gate steps the
- * concurrency factor; the factor never drops below 100/base (≈ one probe). */
+ * concurrency factor; the factor never drops below 100/base (≈ one probe).
+ * A slot is never re-sent: every slot fires exactly once. */
 const EDGE_GATE_RUN = 8;
+
+/** Fixed per-task detail-row cap: 1000 rows, hard-coded, not configurable. */
+const TASK_ROWS = 1000;
 
 /** A task record restored from disk cannot resume; a state that was live when
  * the service stopped comes back as `interrupted` so its rows stay viewable. */
@@ -119,8 +107,8 @@ class Run {
    * more: an app always has at least one arm.
    */
   constructor({ def, template: tpl, arms, armWeights, pids, identities, ledger, pool, onEvent, governor }) {
-    // the *task's* history starts here: re-announcing a slot across retries is
-    // the point, re-announcing it across a rerun is not. A random tail gives
+    // the *task's* history starts here: a rerun starts a fresh history. A
+    // random tail gives
     // the drama draw and the one-shot markers a fresh seed; the arm layout is
     // indexed by slot only, so it stays identical for the same weights.
     this.id = `run_${Date.now().toString(36)}_${(seq++).toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -133,7 +121,7 @@ class Run {
     // first-running arm names the task; an app run overrides both fields in
     // `snapshot` with the app id/name it was started from
     // a per-task key so a promotion pool mixes dramas differently in each task
-    // while staying slot-stable within one (a retry re-announces the same link)
+    // while staying slot-stable within one (a streaming reload keeps the same link)
     this._key = schedule.sdk.util.hash32(this.id, 0x5f3a) | 0;
     this.identities = identities;
     this.ledger = ledger;
@@ -149,17 +137,14 @@ class Run {
     this._at = null;
     this._geoIdx = null;
     this._state = null;
-    this._retries = null;
     this._countryList = [];
     this._count = 0;
     this._shell = null;
     this._shellBins = Array(SHELLS.length).fill(0);
     // per-slot devices (identity + one-shot markers), alive only while a slot
-    // is in flight or parked for a retry — a spent slot drops its entry, so a
-    // task of any length keeps this tiny
+    // is in flight — a spent slot drops its entry, so a task of any length
+    // keeps this tiny
     this._markers = new Map();
-    this._maxRetries = 1;
-    this._retryList = [];
     this.stats = { total: 0, done: 0, sent: 0, failed: 0, error: 0, skipped: 0, recorded: 0 };
     this.state = 'pending';
     this._sleeping = [];
@@ -183,34 +168,22 @@ class Run {
     // streaming mode (count > streamFrom): the slot table is materialized one
     // block at a time into a sliding window, so a 100M-slot task holds only
     // ~chunk rows. `_stream` is the plan; `_base` is the absolute index of
-    // window slot 0; `_win` flags a slot parked for retry from a loaded block.
+    // window slot 0; `_win` holds the currently loaded block.
     this._stream = null;
     this._base = 0;
     this._win = null;
-    // streaming retries: attempt counts and parked slots live on the instance
-    // (not inside the dispatcher loop) so a stop/resume keeps them — a parked
-    // retry that was lost on resume would leave `pending` stuck forever
-    this._retryCount = new Map();
-    this._parked = new Map();
-    // CDN edge queue: slots parked on the CDN cooldown. Drain respects the
-    // (gate-shrunk) concurrency ceiling, so a broken edge is probed roughly
-    // one at a time while a recovered edge empties the backlog quickly; the
-    // map is capped (`EDGE_QUEUE_MAX`), so it is bounded.
-    this._edge = new Map();
-    this._edgeNextAt = 0;
-    this._edgeCount = new Map();
     // cf-share gate: consecutive edge outcomes vs clean ones, and the current
     // concurrency factor (100 = full). An edge-dominant run steps the factor
-    // down so the CDN is probed instead of flooded; clean outcomes step it
-    // back up, so a recovered edge returns to full speed on its own.
+    // down so the CDN is not flooded; clean outcomes step it back up, so a
+    // recovered edge returns to full speed on its own. A slot is never
+    // re-sent: every slot fires exactly once, failure or not.
     this._edgeStreak = 0;
     this._cleanStreak = 0;
     this._factor = 100;
-    // delivery accounting: a *planned slot* that exhausted its retries is a
-    // real shortfall. `stats.failed` is attempt-level (a retry that
-    // eventually succeeds still counted one failure), so it cannot answer
-    // "did the plan's volume arrive" — `delivery.shortfall` can. There are no
-    // make-up sends: a failed slot stays a failed slot.
+    // delivery accounting: every slot fires exactly once, so a failed slot
+    // is a permanent shortfall against the plan's volume. No retries and no
+    // make-up sends: a failed slot stays a failed slot (`delivery.shortfall`
+    // equals `delivery.failedSlots`).
     this._failedSlots = 0;
     // in-flight slot indices live on the instance so a loop generation
     // resumed after a stop still counts pre-stop signals against the
@@ -243,10 +216,10 @@ class Run {
     this._tz = null;
     this._perDay = [];
     this.nextAt = null;
-    // only failed signals may be recorded to disk; 'none' disables disk
-    // recording entirely (successful sends stay in the in-memory feed)
-    this.recordMode = this.def.recordMode === 'none' ? 'none' : 'fail';
-    this.taskRows = Math.max(0, Math.floor(Number(this.def.taskRows) || 0));
+    // fixed policy, not configurable: only failed signals are recorded and
+    // each task persists at most TASK_ROWS (1000) rows
+    this.recordMode = 'fail';
+    this.taskRows = TASK_ROWS;
     // event throttling state
     this._lastProgress = 0;
     this._slotQueue = [];
@@ -273,13 +246,10 @@ class Run {
    *     next task's.
    */
   prepare() {
-    const { retries } = this.def;
     const { list, weights } = geoPlan(this.def);
     const n = Math.max(0, Math.floor(Number(this.def.count) || 0));
     const base = Date.now() + 1500;
     this._countryList = list;
-    this._maxRetries = Math.max(0, Math.min(255, Math.floor(retries ?? 1)));
-    this._retryList = [];
     const defDays = Math.max(0, Math.floor(Number(this.def.days) || 0));
     const streamFrom = Math.max(1, Number(CONFIG.streamFrom) || Infinity);
     const hasCtv = this.armTpls.some((t) => (t.kind || 'ctv') !== 'mobile');
@@ -318,7 +288,6 @@ class Run {
       this._at = null;
       this._geoIdx = null;
       this._state = null;
-      this._retries = null;
       this._shell = null;
       this.planBins = plan.bins;
       this.expectBins = plan.expect ? plan.expect.slice() : Array(24).fill(0);
@@ -341,7 +310,6 @@ class Run {
     }
     const geoIdx = quotaIndex(list.length, weights, n);
     const state = new Uint8Array(n);
-    const tries = new Uint8Array(n);
 
     let plan;
     if (defDays <= 0) {
@@ -394,7 +362,6 @@ class Run {
     this._at = at;
     this._geoIdx = geoIdx;
     this._state = state;
-    this._retries = tries;
     this._count = n;
     this.stats.total = n;
     this._pending = n;
@@ -536,8 +503,8 @@ class Run {
       // concurrency — both are 0 when the task keeps up
       timing,
       // delivery accounting for the volume question: `failedSlots` are planned
-      // slots that exhausted their retries — the shortfall to the plan's
-      // volume. No make-up sends exist; a failed slot is a failed slot.
+      // slots that failed — the shortfall to the plan's volume. No retries and
+      // no make-up sends exist; a failed slot is a failed slot.
       delivery: {
         failedSlots: this._failedSlots,
         shortfall: this._failedSlots,
@@ -651,15 +618,15 @@ class Run {
   }
 
   /** Can this task continue from where it stopped? A stopped task keeps its
-   * slot table (only a fully drained one releases it), so the remaining slots
-   * — parked retries and undispatched ones — can be re-dispatched as-is. */
+   * slot table (only a fully drained one releases it), so the remaining
+   * undispatched slots can be re-dispatched as-is. */
   canResume() {
     return this.state === 'stopped' && (Boolean(this._at) || Boolean(this._stream)) && this._pending > 0;
   }
 
   /** Continue a stopped task: re-arm the abort controller and let `run()`
-   * walk on. Done slots are skipped, parked retries and pending slots fire on
-   * their planned (or past-due) times. The caller must re-enter `run()`. */
+   * walk on. Settled slots are skipped; remaining slots fire on their planned
+   * (or past-due) times, exactly once. The caller must re-enter `run()`. */
   resume() {
     if (!this.canResume()) return false;
     this.abort = new AbortController();
@@ -691,43 +658,32 @@ class Run {
     this._rangeEnd = snap.rangeEnd ? Date.parse(snap.rangeEnd) : this._rangeEnd;
     const cursor = Math.max(0, Math.min(this._count, Math.floor(Number(snap.cursor) || 0)));
     const done = Math.max(0, Math.min(cursor, Math.floor(Number(snap.stats && snap.stats.done) || 0)));
+    // restore the counters first
+    const s = snap.stats || {};
+    for (const k of ['sent', 'failed', 'error', 'skipped', 'recorded']) {
+      this.stats[k] = Math.max(0, Math.floor(Number(s[k]) || 0));
+    }
     if (this._stream) {
       // the first block seeks the plan back to the cursor for us
       this._cursor = cursor;
       this.stats.done = done;
     } else {
       const st = this._state;
-      for (let i = 0; i < done; i++) st[i] = DONE;
-      // slots between `done` and `cursor` were sent but not settled at the
-      // crash. They are parked as due retries, not left as bare RETRY rows:
-      // the dispatch loop only re-fires RETRY slots that sit on the retry
-      // list, so a bare mark would count in `_pending` yet never fire.
-      const now = Date.now();
-      this._retryList.length = 0;
-      for (let i = done; i < cursor; i++) {
-        st[i] = RETRY;
-        this._at[i] = now;
-        this._retryList.push(i);
-      }
+      // every dispatched slot is behind the cursor now: settled ones are DONE,
+      // the in-flight gap below is counted skipped (a slot never re-fires)
+      for (let i = 0; i < cursor; i++) st[i] = DONE;
       this._cursor = cursor;
       this.stats.done = done;
-      this._pending = Math.max(0, this._count - done);
     }
-    const s = snap.stats || {};
-    for (const k of ['sent', 'failed', 'error', 'skipped', 'recorded']) {
-      this.stats[k] = Math.max(0, Math.floor(Number(s[k]) || 0));
-    }
-    // streaming slots between `done` and the cursor were in flight or parked
-    // for a retry at the crash; their retry state cannot be rebuilt and the
-    // plan only seeks forward, so they can never settle. They are ALL the
-    // unsettled-dispatched slots in [0, cursor) — including the ones earlier
-    // restarts already counted — so the count is ABSOLUTE (not an increment):
-    // an increment would re-add every earlier restart's skips and break the
-    // done+skipped+pending == total invariant across repeated crashes.
-    if (this._stream) {
-      this.stats.skipped = Math.max(0, cursor - this.stats.done);
-      this._pending = Math.max(0, this._count - cursor);
-    }
+    // slots between `done` and the cursor were in flight at the crash; their
+    // state cannot be rebuilt and a slot never fires twice, so they can never
+    // settle. They are ALL the unsettled-dispatched slots in [0, cursor) —
+    // including the ones earlier restarts already counted — so the count is
+    // ABSOLUTE (not an increment): an increment would re-add every earlier
+    // restart's skips and break the done+skipped+pending == total invariant
+    // across repeated crashes.
+    this.stats.skipped = Math.max(0, cursor - this.stats.done);
+    this._pending = Math.max(0, this._count - cursor);
     if (Array.isArray(snap.actualBins)) this.actualBins = snap.actualBins.slice(0, 24).map(Number);
     if (Array.isArray(snap.failBins)) this.failBins = snap.failBins.slice(0, 24).map(Number);
     // the settlement shortfall survives a restart too (delivery.shortfall)
@@ -864,16 +820,15 @@ class Run {
     const { geo, shell, idx } = desc;
     const armIdx = this._armOf(i);
     const tpl = this.armTpls[armIdx] || this.tpl;
-    // streaming slots carry their own seed so the household is stable across
-    // retries; flat slots keep the synthetic (random) behaviour
+    // streaming slots carry their own seed so a block reload keeps the same
+    // household; flat slots keep the synthetic (random) behaviour
     const deviceSeed = this._stream ? desc.seed : undefined;
     // `key` feeds the marker/drama hash; the planned slot index is the key
     const key = i;
-    // the device, and its one-shot markers, are made once per slot and reused
-    // by every retry of it: a retry is the same household knocking again. The
-    // entry lives in `_markers` only from here until the slot is done (or
-    // mint fails), so the map holds at most `concurrency` (+retry) devices,
-    // not one per slot of the task.
+    // the device, and its one-shot markers, are made once per slot. The entry
+    // lives in `_markers` only from here until the slot is done (or mint
+    // fails), so the map holds at most `concurrency` devices, not one per
+    // slot of the task.
     let slot = this._markers.get(i);
     let localHour = 0;
     let identity;
@@ -896,7 +851,7 @@ class Run {
         });
         reserved = undefined;
         // born here, goes when the slot settles (or when the loop folds it
-        // away on an unexpected exit) — a retry is the same household
+        // away on an unexpected exit)
         slot = { ...newMarkers(tpl, key, this._key, desc.promo !== undefined ? desc.promo : this._promoPick(i, tpl)), identity };
         this._markers.set(i, slot);
       }
@@ -910,7 +865,7 @@ class Run {
       });
     } catch (err) {
       // a mint that threw never made a household: the address goes back to
-      // the pool so it is not burned before the retry re-reserves it
+      // the pool so it is not burned
       if (reserved && this.pool) this.pool.release(geo, reserved);
       out = { ok: false, status: 'error', httpStatus: 0, ms: 0, body: '', problems: [err.message], request: null };
       if (identity) localHour = schedule.localHourOf(identity.tz);
@@ -934,10 +889,10 @@ class Run {
     else if (out.status === 'failed') this._armFailed[armIdx]++;
     else this._armError[armIdx]++;
 
-    // recording policy: only failed/errored signals may hit disk (the ledger
-    // file is capped at CONFIG.maxLedgerBytes); successful sends are counted
-    // in memory and in the live feed only. `recordMode: 'none'` turns disk
-    // recording off entirely. `taskRows` caps how many rows one task persists.
+    // recording policy (fixed, not configurable): only failed/errored signals
+    // hit disk (the ledger file is capped at CONFIG.maxLedgerBytes); successful
+    // sends are counted in memory and in the live feed only. `taskRows` is the
+    // hard-coded per-task cap of TASK_ROWS (1000) persisted rows.
     const toDisk = this.recordMode !== 'none' && !out.ok;
     const promo = slot && slot.promo ? slot.promo : null;
     const rec = this.ledger.add({
@@ -987,61 +942,18 @@ class Run {
       promotion: promo ? promo.id : null,
     });
 
-    // a CDN edge hit is not the household's fault and does not consume the
-    // ordinary retry budget: the edge is down for everyone, so re-knocking 400ms
-    // later just burns attempts against it. The slot keeps its device/markers
-    // and waits out the CDN cooldown before a single re-announce. A slot
-    // already re-announced EDGE_MAX times — or an edge queue at its cap —
-    // settles through the ordinary failure path below instead of parking, so
-    // neither the queue nor its per-slot counter can grow without bound.
-    if (!out.ok && out.edge) {
-      const n = (this._edgeCount.get(i) || 0) + 1;
-      this._edgeCount.set(i, n);
-      if (n <= EDGE_MAX && this._edge.size < EDGE_QUEUE_MAX) return 'edge';
-      this._edgeCount.delete(i);
-    }
-    if (!out.ok && !this._stream && this._retries[i] < this._maxRetries) {
-      // parked: the retry re-announces the same device and markers later
-      this._retries[i]++;
-      this._at[i] = Date.now() + 400;
-      return 'retry';
-    }
-    // streaming retry: count the attempt and re-park (the loop owns the timing)
-    if (!out.ok && this._stream) {
-      const n = this._retryCount.get(i) || 0;
-      if (n < this._maxRetries) {
-        this._retryCount.set(i, n + 1);
-        return 'retry';
-      }
-    }
-    // settled for good: let the device (and its markers) go, so the map never
-    // accumulates one entry per slot of a long task
-    // the drama count is a settlement count, not an attempt count: a slot that
-    // is retried announced the same drama repeatedly, and counting each attempt
-    // would make 已发 exceed the planned quota
+    // settled for good: every slot fires exactly once — no retry, no re-announce.
+    // Let the device (and its markers) go, so the map never accumulates one
+    // entry per slot of a long task; a failed slot is a failed slot (counted
+    // in the shortfall above) and the task moves on to the next planned slot.
     const promoIdx = this._promoLayout ? this._promoLayout.at(i) : -1;
     if (promoIdx >= 0 && this._promoActual[promoIdx] != null) this._promoActual[promoIdx]++;
     const pidIdx = this._pidLayout ? this._pidLayout.at(i) : -1;
     if (pidIdx >= 0 && this._pidActual[pidIdx] != null) this._pidActual[pidIdx]++;
     if (!out.ok) this._failedSlots++;
     this._markers.delete(i);
-    if (this._stream) this._retryCount.delete(i); // settled: no per-slot leak
-    this._edgeCount.delete(i); // an edge slot that finally settles: no leak
-    // no make-up sends: a failed slot is a failed slot (counted in the
-    // shortfall above) — the task moves on to the next planned slot
-    return 'done';
-  }
-
-  /** Park a slot that hit the CDN edge. It keeps its device/markers (the retry
-   * re-announces the same household) and waits out the shared cooldown; park
-   * times chain one cooldown apart, capped at `EDGE_QUEUE_SPAN_MS` ahead, so
-   * the next wave of probes is never scheduled further out than that. Always
-   * succeeds — the over-budget checks live in `_fire`. */
-  _parkEdge(i, data) {
-    const atMs = Math.max(Date.now() + EDGE_COOLDOWN_MS, Math.min(this._edgeNextAt, Date.now() + EDGE_QUEUE_SPAN_MS));
-    this._edgeNextAt = Math.max(this._edgeNextAt, atMs);
-    this._edge.set(i, { data, atMs });
-    return true;
+    // 'edge' is only a hint for the cf-share gate; the slot is still settled
+    return out.ok ? 'done' : out.edge ? 'edge' : 'done';
   }
 
   /** Feed one settled outcome into the cf-share gate and return the current
@@ -1066,25 +978,7 @@ class Run {
     return Math.max(floor, this._factor);
   }
 
-  /** Launch every due edge re-announce that fits the current concurrency
-   * ceiling (`dispatch(id, data)` is the dispatcher's own launcher so the
-   * re-announce rides its bookkeeping). The cf-share gate is what protects a
-   * dead edge: it steps the factor down to a single probe while edge outcomes
-   * dominate, and back up as soon as they run clean again — so the backlog
-   * drains at full width once the edge recovers instead of one slot per
-   * cooldown forever. */
-  _drainEdge(dispatch, active, limit) {
-    if (!this._edge.size) return;
-    const now = Date.now();
-    for (const [i, rec] of this._edge) {
-      if (active.size >= limit) return;
-      if (rec.atMs > now) continue;
-      this._edge.delete(i);
-      dispatch(i, rec.data);
-    }
-  }
-
-  /** Main loop: one dispatcher, parked on a timer until the next slot matures.
+  /** Main loop: one dispatcher, waiting on a timer until the next slot matures.
    * `run()` keeps its own abort controller, so a loop parked by `stop()` exits
    * even if `resume()` has already armed the next one. The in-flight set
    * (`_active`) lives on the instance: a resumed loop still counts pre-stop
@@ -1103,37 +997,22 @@ class Run {
     const at = this._at;
     const st = this._state;
     const n = this._count;
-    const retryList = this._retryList;
     // the table is non-decreasing, so one cursor drives dispatch: every slot
-    // at or before `cursor` is out of the main path (running, done or parked
-    // in the retry list), everything after it is still pending in order.
-    // The cursor lives on the instance, so a resumed loop does not rescan
-    // already-dispatched slots.
+    // at or before `cursor` is out of the main path (running or done),
+    // everything after it is still pending in order. The cursor lives on the
+    // instance, so a resumed loop does not rescan already-dispatched slots.
     let cursor = this._cursor;
 
-    const launch = (i, fromRetry, data) => {
+    const launch = (i, data) => {
       active.add(i);
       this._fire(i, data)
         .then((outcome) => {
           this._gate(outcome === 'edge', base);
-          if (outcome === 'edge') {
-            // CDN edge: park on the shared cooldown, not the 400ms retry list.
-            // A slot already queued keeps its single entry; it is not on
-            // `retryList`, so it is not dropped by the pass below.
-            st[i] = RETRY;
-            this._parkEdge(i, data);
-          } else if (outcome === 'retry') {
-            st[i] = RETRY;
-            // a retry parks back on the same list. A `fromRetry` slot keeps its
-            // existing entry (updating it here would make the pass below drop
-            // it, because the state is checked again after the pass), so a
-            // repeated failure would be stranded forever with no timer.
-            if (!fromRetry) retryList.push(i);
-          } else {
-            st[i] = DONE;
-            this.stats.done++;
-            this._pending--;
-          }
+          // every slot fires exactly once: settle here and move on — no retry,
+          // no re-announce, no top-up
+          st[i] = DONE;
+          this.stats.done++;
+          this._pending--;
         })
         .catch(() => {
           st[i] = DONE;
@@ -1156,36 +1035,17 @@ class Run {
         // the global governor (process-wide budget, ramp, memory shedding)
         const gateLimit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
         const limit = Math.min(gateLimit, this.governor.limitFor(this.id, base, active.size, now));
-        // parked slots first — they are few and their time has usually passed
-        for (let k = 0; k < retryList.length; k++) {
-          const i = retryList[k];
-          if (st[i] !== RETRY || at[i] > now) continue;
-          if (active.size >= limit) break;
-          st[i] = RUNNING;
-          launch(i, true);
-        }
-        // a due CDN edge re-announce rides ahead of the table (serialised)
-        this._drainEdge((id, data) => launch(id, false, data), active, limit);
-        // then the ordered table; the first future slot ends the pass
+        // the ordered table; the first future slot ends the pass
         while (cursor < n && active.size < limit && at[cursor] <= now) {
           if (st[cursor] === PENDING) {
             st[cursor] = RUNNING;
-            launch(cursor, false);
+            launch(cursor, undefined);
           }
           cursor++;
         }
-        // drop finished retries so the parked list stays small
-        let w = 0;
-        for (let k = 0; k < retryList.length; k++) {
-          const i = retryList[k];
-          if (st[i] !== DONE) retryList[w++] = i;
-        }
-        retryList.length = w;
         this._cursor = cursor; // saved for a possible resume
-        if (!this._pending && active.size === 0 && !this._edge.size) return;
-        let next = cursor < n ? at[cursor] : Infinity;
-        for (const i of retryList) if (at[i] < next) next = at[i];
-        for (const rec of this._edge.values()) if (rec.atMs < next) next = rec.atMs;
+        if (!this._pending && active.size === 0) return;
+        const next = cursor < n ? at[cursor] : Infinity;
         this.nextAt = next === Infinity ? null : next;
         const gap = next === Infinity ? 400 : next - Date.now();
         if (gap > 3000) {
@@ -1231,18 +1091,12 @@ class Run {
    * Streaming dispatcher. A sliding block of `streamChunk` slots is materialized
    * into `_win` as the cursor advances, so memory stays flat (< one block) no
    * matter how many slots the task holds. Dispatch order is still a single
-   * ascending cursor over the (globally sorted) merged timeline; a slot parked
-   * for retry remembers its own block data so a retry never reloads a block.
+   * ascending cursor over the (globally sorted) merged timeline.
    */
   async _runStream(controller) {
     const base = Math.max(1, Math.min(this.def.concurrency || 16, 400));
     const active = this._active;
     const n = this._count;
-    // parked retries carry their own resolved slot data (they are few — at most
-    // concurrency + 1 — and a retry re-announces the same device). The map is
-    // instance-level so a stop/resume seam does not strand a parked slot (the
-    // loop stays alive for it, so losing it would wait forever).
-    const parked = this._parked;
     let cursor = this._cursor;
     // a completion wake: when a slot settles the loop is nudged immediately
     // instead of waiting out the poll interval, so throughput tracks the
@@ -1255,16 +1109,11 @@ class Run {
       this._fire(i, data)
         .then((outcome) => {
           this._gate(outcome === 'edge', base);
-          if (outcome === 'edge') {
-            this._parkEdge(i, data);
-            nudge();
-          } else if (outcome === 'retry') {
-            parked.set(i, { data, atMs: Date.now() + 400 });
-          } else {
-            this.stats.done++;
-            this._pending--;
-            this._markers.delete(i);
-          }
+          // every slot fires exactly once: settle here and move on — no
+          // retry, no re-announce, no top-up
+          this.stats.done++;
+          this._pending--;
+          this._markers.delete(i);
         })
         .catch(() => {
           this.stats.done++;
@@ -1287,14 +1136,7 @@ class Run {
         // the global governor (process-wide budget, ramp, memory shedding)
         const gateLimit = Math.max(1, Math.round(base * this._gate(false, base) / 100));
         const limit = Math.min(gateLimit, this.governor.limitFor(this.id, base, active.size, now));
-        // due retries first — they are few and usually overdue
-        for (const [i, rec] of parked) {
-          if (active.size >= limit) break;
-          if (rec.atMs > now) continue;
-          parked.delete(i);
-          launch(i, rec.data);
-        }
-        // then the sorted timeline
+        // the sorted timeline
         while (cursor < n && active.size < limit) {
           this._ensureWindow(cursor);
           const t = this._win.at[cursor - this._win.start];
@@ -1304,17 +1146,13 @@ class Run {
           launch(cursor - 1, data);
         }
         this._cursor = cursor;
-        // a due CDN edge re-announce rides ahead of the timeline
-        this._drainEdge((id, data) => launch(id, data), active, limit);
-        if (!this._pending && active.size === 0 && parked.size === 0 && !this._edge.size) return;
-        // next wake: earliest of the next due slot, a parked retry or an edge
+        if (!this._pending && active.size === 0) return;
+        // next wake: the next due slot
         let next = Infinity;
         if (cursor < n) {
           this._ensureWindow(cursor);
           next = this._win.at[cursor - this._win.start];
         }
-        for (const rec of parked.values()) if (rec.atMs < next) next = rec.atMs;
-        for (const rec of this._edge.values()) if (rec.atMs < next) next = rec.atMs;
         this.nextAt = next === Infinity ? null : next;
         const gap = next === Infinity ? 400 : next - Date.now();
         if (active.size >= limit) {
@@ -1338,27 +1176,21 @@ class Run {
     this._at = null;
     this._geoIdx = null;
     this._state = null;
-    this._retries = null;
     this._countryList = [];
     this._shell = null;
     this._markers = new Map();
-    this._retryList = [];
     this._stream = null;
     this._win = null;
     this._count = 0;
-    this._retryCount = new Map();
-    this._parked = new Map();
-    this._edge = new Map();
-    this._edgeNextAt = 0;
-    this._edgeCount = new Map();
   }
 }
 
 /** Arm short tag for the sub1 prefix (`ctv` → `ctv`, `vta` → `vta`). */
 const armTag = (arm) => String(arm || 'ctv').slice(0, 4);
 
-/** One-shot markers for an identity: stable for the whole slot, so a retry
- * re-announces the same event instead of minting a second one. When the
+/** One-shot markers for an identity: stable for the whole slot, so a
+ * streaming block reload keeps the same event instead of minting a second one.
+ * When the
  * template declares a promotion pool, the slot's drama is drawn here too (same
  * slot → same drama), so one channel signal mixes several landing links. */
 function newMarkers(tpl, slotIndex = 0, key = 0, promo) {
@@ -1454,4 +1286,4 @@ function binShells(shells) {
   return bins;
 }
 
-module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL };
+module.exports = { Run, reviveState, LIVE_STATES, SHELLS, NO_SHELL, TASK_ROWS };
