@@ -92,7 +92,7 @@ class Governor {
     const allowance = Math.max(1, Math.floor(
       Math.min(base, ramp, Math.max(share, borrow)) * LEVELS[this._levelIdx],
     ));
-    this._runs.set(id, { base, active, ramp, rampAt, at: now });
+    this._runs.set(id, { base, active, ramp, rampAt, at: now, limit: allowance });
     return allowance;
   }
 
@@ -155,15 +155,29 @@ class Governor {
     }
   }
 
-  /** Facts for the panel: current shed level and the global budget usage. */
+  /** Facts for the panel: current shed level and the global budget usage,
+   * including the per-run active/ceiling numbers the monitor lists. */
   snapshot(now = Date.now()) {
     let inflight = 0;
     let runs = 0;
-    for (const [, r] of this._runs) {
-      if (now - r.at > STALE_MS) continue;
+    const tasks = [];
+    for (const [id, r] of this._runs) {
+      if (now - r.at > STALE_MS) {
+        this._runs.delete(id);
+        continue;
+      }
       inflight += r.active;
       runs++;
+      tasks.push({
+        id,
+        active: r.active,
+        limit: r.limit != null ? r.limit : null,
+        base: r.base,
+        ramp: r.ramp,
+        at: r.at,
+      });
     }
+    tasks.sort((a, b) => b.active - a.active || String(a.id).localeCompare(String(b.id)));
     let heapRatio = null;
     let rssRatio = null;
     let mem = null;
@@ -186,9 +200,11 @@ class Governor {
     }
     return {
       level: LEVELS[this._levelIdx],
+      levelPct: Math.round(LEVELS[this._levelIdx] * 100),
       inflight,
       budget: CONFIG.maxGlobalInflight,
       runs,
+      tasks,
       heapRatio: heapRatio == null ? null : +heapRatio.toFixed(3),
       rssRatio: rssRatio == null ? null : +rssRatio.toFixed(3),
       mem,

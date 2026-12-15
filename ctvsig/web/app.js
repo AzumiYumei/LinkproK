@@ -56,6 +56,202 @@ const hhmm = (iso) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
+/* ---------------- system monitor: concurrency / load / CPU / memory / disk ---------------- */
+
+let sysLast = null;
+let sysBusy = false;
+const SYS_SEV_TEXT = { ok: '正常', warn: '注意', crit: '告警' };
+
+const fmtBytes = (n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let x = v;
+  let i = 0;
+  while (x >= 1024 && i < units.length - 1) {
+    x /= 1024;
+    i++;
+  }
+  return `${i === 0 || x >= 100 ? Math.round(x) : x.toFixed(1)}${units[i]}`;
+};
+const fmtDur = (sec) => {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return d > 0 ? `${d}天 ${h}小时` : h > 0 ? `${h}小时 ${m}分` : `${m}分 ${s % 60}秒`;
+};
+
+function sysSetText(sel, text) {
+  const n = $(sel);
+  if (n && n.textContent !== text) n.textContent = text;
+}
+function sysSetTone(sel, sev) {
+  const n = $(sel);
+  if (!n) return;
+  n.classList.toggle('warn', sev === 'warn');
+  n.classList.toggle('bad', sev === 'crit');
+}
+function sysSetPill(sel, sev) {
+  const n = $(sel);
+  if (!n) return;
+  n.classList.toggle('s-ok', sev === 'ok');
+  n.classList.toggle('s-fail', sev === 'warn');
+  n.classList.toggle('s-err', sev === 'crit');
+}
+
+function renderSystem(d) {
+  sysLast = d;
+  const c = d.concurrency || {};
+  const load = d.load || {};
+  const cpu = d.cpu || {};
+  const mem = d.memory || {};
+  const proc = mem.process || {};
+  const disk = d.disk || {};
+  const host = d.host || {};
+  const sev = d.severity || 'ok';
+
+  // compact header strip (visible on every tab)
+  sysSetText('#sys-conc', `${c.inflight ?? 0}/${c.budget ?? '—'}`);
+  sysSetTone('#sys-conc', c.severity || 'ok');
+  sysSetText('#sys-load', load.avg ? Number(load.avg[0]).toFixed(2) : '—');
+  sysSetTone('#sys-load', load.severity || 'ok');
+  sysSetText('#sys-cpu', `${cpu.usagePct ?? 0}%`);
+  sysSetTone('#sys-cpu', cpu.severity || 'ok');
+  sysSetText('#sys-mem', `${mem.usedPct ?? 0}%`);
+  sysSetTone('#sys-mem', mem.severity || 'ok');
+  sysSetText('#sys-disk', disk.ok && disk.usedPct != null ? `${disk.usedPct}%` : '—');
+  sysSetTone('#sys-disk', disk.severity || 'ok');
+  const tip = (sel, text) => {
+    const n = $(sel);
+    if (n && n.parentElement) n.parentElement.title = text;
+  };
+  tip('#sys-conc', `在飞 ${c.inflight ?? 0} / 预算 ${c.budget ?? '—'}，活跃任务 ${c.runs ?? 0}，保护级别 ${c.level == null ? '—' : `${Math.round(c.level * 100)}%`}`);
+  tip('#sys-load', load.avg ? `负载 1m ${load.avg[0]} / 5m ${load.avg[1]} / 15m ${load.avg[2]}，每核 ${load.perCore ?? '—'}（${load.cores ?? '—'} 核）` : '当前平台不支持 loadavg');
+  tip('#sys-cpu', `${cpu.model || 'CPU'} · ${cpu.cores ?? '—'} 核 · user ${cpu.userPct ?? 0}% / sys ${cpu.systemPct ?? 0}%`);
+  tip('#sys-mem', `主机已用 ${fmtBytes(mem.usedBytes)} / ${fmtBytes(mem.totalBytes)}，可用 ${fmtBytes(mem.availableBytes)}；进程 RSS ${fmtBytes(proc.rssBytes)}${proc.rssBudgetBytes ? ` / 预算 ${fmtBytes(proc.rssBudgetBytes)}（${proc.rssPct}%）` : ''}`);
+  tip('#sys-disk', disk.ok ? `数据盘已用 ${fmtBytes(disk.usedBytes)} / ${fmtBytes(disk.totalBytes)}，可用 ${fmtBytes(disk.availableBytes)}` : '磁盘容量不可用');
+
+  // detailed card on the run tab
+  sysSetText('#sys-state', SYS_SEV_TEXT[sev] || sev);
+  sysSetPill('#sys-state', sev);
+  sysSetText('#sys-updated', d.ts ? `更新于 ${fmtTime(d.ts)}` : '');
+  sysSetText('#sys-k-conc', `${c.inflight ?? 0}/${c.budget ?? '—'}`);
+  sysSetTone('#sys-k-conc', c.severity || 'ok');
+  sysSetText('#sys-k-load', load.avg ? Number(load.avg[0]).toFixed(2) : '—');
+  sysSetTone('#sys-k-load', load.severity || 'ok');
+  sysSetText('#sys-k-cpu', `${cpu.usagePct ?? 0}%`);
+  sysSetTone('#sys-k-cpu', cpu.severity || 'ok');
+  sysSetText('#sys-k-mem', `${mem.usedPct ?? 0}%`);
+  sysSetTone('#sys-k-mem', mem.severity || 'ok');
+  sysSetText('#sys-k-disk', disk.ok && disk.usedPct != null ? `${disk.usedPct}%` : '—');
+  sysSetTone('#sys-k-disk', disk.severity || 'ok');
+  sysSetText('#sys-k-proc', proc.rssPct != null ? `${proc.rssPct}%` : fmtBytes(proc.rssBytes));
+  sysSetTone('#sys-k-proc', proc.severity || 'ok');
+
+  const meters = [
+    { label: 'CPU', value: `${cpu.usagePct ?? 0}% · ${cpu.cores ?? '—'} 核`, pct: cpu.usagePct, sev: cpu.severity },
+    { label: '主机内存', value: `${mem.usedPct ?? 0}% · ${fmtBytes(mem.usedBytes)}/${fmtBytes(mem.totalBytes)}`, pct: mem.usedPct, sev: mem.severity },
+    proc.rssPct != null
+      ? { label: '进程 RSS / 预算', value: `${proc.rssPct}% · ${fmtBytes(proc.rssBytes)}/${fmtBytes(proc.rssBudgetBytes)}`, pct: proc.rssPct, sev: proc.severity }
+      : { label: '进程堆', value: `${proc.heapPct ?? 0}% · ${fmtBytes(proc.heapUsedBytes)}/${fmtBytes(proc.heapLimitBytes)}`, pct: proc.heapPct, sev: proc.severity },
+    { label: '磁盘使用率', value: disk.ok ? `${disk.usedPct ?? 0}% · 可用 ${fmtBytes(disk.availableBytes)}` : '不可用', pct: disk.ok ? disk.usedPct : 0, sev: disk.severity || 'ok' },
+    disk.ledger && disk.ledger.pct != null
+      ? { label: '账本占用', value: `${disk.ledger.pct}% · ${fmtBytes(disk.ledger.bytes)}/${fmtBytes(disk.ledger.maxBytes)}`, pct: disk.ledger.pct, sev: disk.ledger.severity || 'ok' }
+      : null,
+    mem.swap && mem.swap.totalBytes
+      ? { label: 'Swap', value: `${mem.swap.usedPct ?? 0}% · ${fmtBytes(mem.swap.usedBytes)}/${fmtBytes(mem.swap.totalBytes)}`, pct: mem.swap.usedPct, sev: (mem.swap.usedPct || 0) >= 95 ? 'crit' : (mem.swap.usedPct || 0) >= 80 ? 'warn' : 'ok' }
+      : null,
+    mem.cgroup && mem.cgroup.limitBytes
+      ? { label: 'cgroup 内存', value: `${mem.cgroup.usedPct ?? 0}% · ${fmtBytes(mem.cgroup.usedBytes)}/${fmtBytes(mem.cgroup.limitBytes)}`, pct: mem.cgroup.usedPct, sev: mem.cgroup.severity || 'ok' }
+      : null,
+  ].filter(Boolean);
+  const metersHtml = meters.map((m) => {
+    const p = Math.max(0, Math.min(100, Number(m.pct) || 0));
+    const tone = m.sev === 'crit' ? 'bad' : m.sev === 'warn' ? 'warn' : '';
+    return `<div class="sys-meter"><div class="sys-mhead"><span>${esc(m.label)}</span><b class="${tone}">${esc(m.value)}</b></div><div class="bar"><i class="${tone}" style="width:${p.toFixed(1)}%"></i></div></div>`;
+  }).join('');
+  const meterBox = $('#sys-meters');
+  if (meterBox._html !== metersHtml) {
+    meterBox._html = metersHtml;
+    meterBox.innerHTML = metersHtml;
+  }
+
+  const alerts = Array.isArray(d.alerts) ? d.alerts : [];
+  const alertBox = $('#sys-alerts');
+  const alertText = alerts.map((a) => `${a.severity === 'crit' ? '告警' : '注意'}：${a.message}`).join(' · ');
+  if (alertBox.textContent !== alertText) alertBox.textContent = alertText;
+  alertBox.classList.toggle('hidden', !alerts.length);
+  alertBox.classList.toggle('warn', alerts.length > 0 && sev !== 'crit');
+  alertBox.classList.toggle('bad', sev === 'crit');
+
+  const diskMeta = disk.ok
+    ? [
+        `数据盘：已用 ${fmtBytes(disk.usedBytes)} / ${fmtBytes(disk.totalBytes)}（${disk.usedPct ?? 0}%），可用 ${fmtBytes(disk.availableBytes)}`,
+        `落盘下限 ${fmtBytes(disk.minFreeBytes)}${disk.belowMinFree ? '（已低于下限，停止落盘）' : ''}`,
+        disk.ledger && disk.ledger.maxBytes != null
+          ? `账本 ${fmtBytes(disk.ledger.bytes)} / ${fmtBytes(disk.ledger.maxBytes)}（${disk.ledger.pct ?? 0}%）`
+          : `账本 ${fmtBytes(disk.ledger && disk.ledger.bytes)}`,
+      ].join(' · ')
+    : `数据盘不可用：${disk.error || '未知错误'}`;
+  sysSetText('#sys-disk-meta', diskMeta);
+
+  const hostMeta = [
+    host.hostname,
+    `${host.platform || '—'} ${host.arch || ''} · Node ${host.node || '—'}`,
+    `${host.cores ?? '—'} 核 · ${cpu.model || 'CPU'}`,
+    load.avg ? `负载 ${load.avg.join(' / ')}（每核 ${load.perCore ?? '—'}）` : '负载 —（当前平台不支持 loadavg）',
+    `主机运行 ${fmtDur(host.uptimeSec)} · 进程运行 ${fmtDur(host.processUptimeSec)}`,
+    `并发保护级别 ${c.level != null ? `${Math.round(c.level * 100)}%` : '—'} · 面板连接 ${c.clients ?? 0}`,
+  ].filter(Boolean).join(' · ');
+  sysSetText('#sys-host-meta', hostMeta);
+
+  const tb = $('#sys-tasks tbody');
+  const rows = Array.isArray(c.tasks) ? c.tasks : [];
+  const sig = JSON.stringify(rows.map((t) => [t.id, t.state, t.active, t.limit, t.base, t.name]));
+  if (tb._sig !== sig) {
+    tb._sig = sig;
+    tb.innerHTML = '';
+    if (!rows.length) {
+      const tr = el('tr');
+      const td = el('td', 'hint', '暂无活跃的发送任务');
+      td.colSpan = 5;
+      tr.append(td);
+      tb.append(tr);
+    } else {
+      for (const t of rows.slice(0, 20)) {
+        const tr = el('tr');
+        tr.append(
+          el('td', '', t.name || t.id),
+          el('td', '', STATE_TEXT[t.state] || t.state || '—'),
+          el('td', 'num', String(t.active ?? 0)),
+          el('td', 'num', t.limit == null ? '—' : String(t.limit)),
+          el('td', 'num', t.base == null ? '—' : String(t.base)),
+        );
+        tb.append(tr);
+      }
+    }
+  }
+}
+
+async function loadSystem() {
+  if (sysBusy) return;
+  sysBusy = true;
+  try {
+    const data = await api('/api/system');
+    renderSystem(data);
+  } catch {
+    // the 4 s poll must not toast on every tick while the server restarts;
+    // only blank the monitor when there is no earlier reading to keep showing
+    if (!sysLast) {
+      for (const id of ['sys-conc', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk']) sysSetText(`#${id}`, '—');
+      sysSetText('#sys-updated', '监控不可用');
+    }
+  } finally {
+    sysBusy = false;
+  }
+}
+
 /* curve math (mirrors ctvsig/lib/curve.js) */
 function curveAt(nodes, x) {
   const pts = Array.isArray(nodes) ? nodes : [];
@@ -108,6 +304,7 @@ async function boot() {
   await loadCurves();
   await refreshRunOptions();
   await loadRuns();
+  await loadSystem();
   $('#live').classList.add('on');
 }
 
@@ -2510,6 +2707,7 @@ function syncDetailButtons(rows) {
 }
 
 $('#st-refresh').addEventListener('click', loadStatsTable);
+$('#sys-refresh').addEventListener('click', loadSystem);
 
 async function openDetail(id) {
   detailId = id;
@@ -2964,6 +3162,7 @@ setInterval(() => {
   pollTick++;
   const onRun = $('#tab-run').classList.contains('on');
   const onStats = $('#tab-stats').classList.contains('on');
+  loadSystem();
   if (onRun) loadRuns();
   // the stats table only needs the same snapshot the run page just fetched, so
   // when both pages could be live we render it from cache instead of a second

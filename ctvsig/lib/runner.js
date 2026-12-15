@@ -434,6 +434,12 @@ class Run {
     return templateApp.promoWithPid(base, this._pidPick(i));
   }
 
+  /** Requests currently on the wire for this task (the panel's live monitor
+   * sums this across live runs for the exact current concurrency). */
+  inFlight() {
+    return this._active ? this._active.size : 0;
+  }
+
   snapshot() {
     const done = this.stats.done + this.stats.skipped;
     const app = this.def.appTemplateId

@@ -1081,6 +1081,15 @@ check('全局负载治理：斜坡上升、公平份额不饿死、预算收敛�
     assert.strictEqual(b1, 8, '第二个任务同样从斜坡起步');
     const a1 = g.limitFor('a', 400, 16, t0 + 4600);
     assert.ok(a1 <= 32, `预算不得被单任务突破：${a1}`);
+    // the monitor snapshot exposes each live task's active count and ceiling
+    const gs = g.snapshot(t0 + 4600);
+    assert.strictEqual(gs.runs, 2, `应列出 2 条活跃任务：${gs.runs}`);
+    assert.strictEqual(gs.inflight, 16, `在飞总数应为 16：${gs.inflight}`);
+    assert.strictEqual(gs.budget, 32);
+    assert.strictEqual(gs.levelPct, 100);
+    assert.strictEqual(gs.tasks.length, 2, '快照应带每任务并发明细');
+    const ga = gs.tasks.find((t) => t.id === 'a');
+    assert.ok(ga && ga.active === 16 && ga.limit === a1 && ga.base === 400, `任务 a 的快照不对：${JSON.stringify(ga)}`);
     // many tasks: the fair floor keeps everyone alive and the total in-flight
     // converges to the budget instead of N × base (simulate ticks where each
     // task fills its ceiling gradually, like real dispatchers do)
@@ -1108,6 +1117,64 @@ check('全局负载治理：斜坡上升、公平份额不饿死、预算收敛�
     assert.strictEqual(shed(0.95), 0.1);
   } finally {
     CONFIG.maxGlobalInflight = prevBudget;
+  }
+});
+
+/* --- system monitor: host/process/disk probes behind GET /api/system. The
+ * shapes must hold on Windows (no loadavg/cgroup) and Linux alike. --- */
+check('系统监控：并发/负载/CPU/内存/磁盘指标与告警等级', () => {
+  const { SystemMetrics } = require('../lib/sysmetrics');
+  const ledgerFile = path.join(tmp, 'sys-metrics.jsonl');
+  fs.writeFileSync(ledgerFile, 'x'.repeat(100 * 1024));
+  const m = new SystemMetrics({
+    dataDir: tmp,
+    ledgerFile,
+    rssBudgetBytes: 512 * 1024 * 1024,
+    minFreeBytes: 0,
+    maxLedgerBytes: 5 * 1024 * 1024,
+  });
+  const baseConc = { inflight: 12, budget: 192, runs: 1, level: 1, tasks: [{ id: 't1', name: 'demo', state: 'running', active: 12, limit: 24, base: 24 }] };
+  const s = m.snapshot({ concurrency: baseConc });
+  assert.ok(s.ts && !Number.isNaN(Date.parse(s.ts)), '应带 ISO 时间戳');
+  assert.strictEqual(s.severity, 'ok');
+  assert.strictEqual(s.concurrency.inflight, 12);
+  assert.strictEqual(s.concurrency.budget, 192);
+  assert.strictEqual(s.concurrency.severity, 'ok');
+  assert.ok(s.concurrency.utilizationPct > 0 && s.concurrency.utilizationPct <= 100, `并发利用率应合法：${s.concurrency.utilizationPct}`);
+  assert.ok(s.cpu.cores >= 1, '应报告 CPU 核数');
+  assert.ok(s.cpu.usagePct >= 0 && s.cpu.usagePct <= 100, `CPU 使用率应合法：${s.cpu.usagePct}`);
+  assert.ok(Array.isArray(s.cpu.perCore), '应带每核使用率');
+  assert.strictEqual(s.load.supported, process.platform !== 'win32');
+  if (s.load.supported) assert.strictEqual(s.load.avg.length, 3, '负载应含 1/5/15 分钟三项');
+  assert.ok(s.memory.totalBytes > 0 && s.memory.usedPct >= 0 && s.memory.usedPct <= 100, '主机内存字段应合法');
+  assert.ok(s.memory.process.rssBytes > 0, '应报告进程 RSS');
+  assert.ok(s.memory.process.heapLimitBytes > 0, '应报告 V8 堆上限');
+  assert.ok(s.memory.process.rssPct > 0 && s.memory.process.rssPct <= 100, '应报告 RSS 占预算比例');
+  if (s.disk.ok) {
+    assert.ok(s.disk.totalBytes > 0 && s.disk.availableBytes >= 0, '磁盘容量字段应合法');
+    assert.ok(s.disk.usedPct >= 0 && s.disk.usedPct <= 100, `磁盘使用率应合法：${s.disk.usedPct}`);
+  } else {
+    assert.ok(s.disk.error, 'statfs 不可用时应带原因');
+  }
+  assert.strictEqual(s.disk.ledger.bytes, 100 * 1024);
+  assert.ok(s.disk.ledger.pct > 0 && s.disk.ledger.pct < 100, `账本占比应合法：${s.disk.ledger.pct}`);
+  assert.ok(Array.isArray(s.alerts));
+  // memory shedding and a saturated in-flight budget surface as alerts
+  const shed = m.snapshot({ concurrency: { inflight: 192, budget: 192, runs: 1, level: 0.1, tasks: [] } });
+  assert.strictEqual(shed.concurrency.severity, 'crit');
+  assert.ok(shed.alerts.some((a) => a.key === 'concurrency' && a.severity === 'crit'), '降档保护应产生并发告警');
+  assert.ok(['ok', 'warn', 'crit'].includes(shed.severity));
+  // below the disk water line is critical even when the disk is not "full"
+  const tight = new SystemMetrics({
+    dataDir: tmp,
+    ledgerFile,
+    rssBudgetBytes: 0,
+    minFreeBytes: 1024 ** 5, // 1 PiB: always below the floor
+    maxLedgerBytes: 0,
+  }).snapshot();
+  if (tight.disk.ok) {
+    assert.strictEqual(tight.disk.belowMinFree, true);
+    assert.ok(tight.alerts.some((a) => a.key === 'disk' && a.severity === 'crit'), '低于落盘下限应告警');
   }
 });
 

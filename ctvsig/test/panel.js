@@ -125,6 +125,22 @@ check('比例联动：改一行，其余行按现值吸收差额并保持合计 
   assert.ok(/MixMath\.rebalanceWeights\(rows\.map/.test(js), '模板页剧集/PID 池未联动');
 });
 
+check('系统监控：顶栏与监控卡片接线完整', () => {
+  for (const id of ['sysbar', 'sys-conc', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk',
+    'sys-card', 'sys-state', 'sys-updated', 'sys-refresh',
+    'sys-k-conc', 'sys-k-load', 'sys-k-cpu', 'sys-k-mem', 'sys-k-disk', 'sys-k-proc',
+    'sys-meters', 'sys-alerts', 'sys-tasks', 'sys-disk-meta', 'sys-host-meta']) {
+    assert.ok(htmlIds.has(id), `缺 ${id}`);
+  }
+  assert.ok(js.includes("api('/api/system')"), 'app.js 未拉取 /api/system');
+  assert.ok(server.includes("'/api/system'"), 'server.js 未注册 /api/system');
+  for (const label of ['当前并发', '服务器负载', 'CPU', '内存', '磁盘']) {
+    assert.ok(html.includes(label) || js.includes(label), `缺监控指标文案 ${label}`);
+  }
+  assert.ok(js.includes('renderSystem') && js.includes('loadSystem'), 'app.js 未渲染系统监控');
+  assert.ok(js.includes('每 4 秒') || html.includes('每 4 秒'), '监控刷新周期未说明');
+});
+
 check('旧单臂模板界面已移除', () => {
   for (const id of ['tpl-list', 'tpl-new', 'tpl-del']) {
     assert.ok(!htmlIds.has(id), `index.html 仍残留旧元素 ${id}`);

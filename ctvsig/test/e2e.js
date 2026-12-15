@@ -404,6 +404,20 @@ const api = (base, p, method = 'GET', body) =>
   // multi-hundred-MB slot table is built
   const metaRes = await api(base, '/api/meta');
   ok('meta 暴露数量上限', metaRes.code === 200 && Number(metaRes.data.limits?.maxCount) > 0 && Number(metaRes.data.limits?.maxLiveSlots) > 0, JSON.stringify(metaRes.data.limits));
+  // 10h2. system monitor endpoint: concurrency, loadavg, CPU, memory and disk
+  const sysRes = await api(base, '/api/system');
+  const sys = sysRes.data || {};
+  ok('系统监控接口返回并发/负载/CPU/内存/磁盘指标',
+    sysRes.code === 200
+    && sys.concurrency && Number.isFinite(sys.concurrency.budget) && Array.isArray(sys.concurrency.tasks)
+    && sys.cpu && Number.isFinite(sys.cpu.usagePct) && sys.cpu.cores >= 1
+    && sys.memory && sys.memory.totalBytes > 0 && sys.memory.process?.rssBytes > 0
+    && sys.disk && typeof sys.disk.ok === 'boolean'
+    && Array.isArray(sys.alerts) && ['ok', 'warn', 'crit'].includes(sys.severity),
+    JSON.stringify(sys).slice(0, 300));
+  ok('系统监控磁盘与账本字段完整',
+    !sys.disk?.ok || (sys.disk.totalBytes > 0 && sys.disk.availableBytes >= 0 && Number.isFinite(sys.disk.usedPct) && sys.disk.ledger && Number.isFinite(sys.disk.ledger.bytes)),
+    JSON.stringify(sys.disk).slice(0, 240));
   const overRun = await api(base, '/api/runs', 'POST', { appTemplateId: tid, geoMode: 'US', count: metaRes.data.limits.maxCount + 1, days: 1 });
   ok('超上限数量被拒且点名上限', overRun.code === 400 && /上限/.test(overRun.data.error), JSON.stringify(overRun.data));
 
@@ -425,6 +439,11 @@ const api = (base, p, method = 'GET', body) =>
   const rslowId = rslow.data.run?.id;
   ok('启动慢任务', slowTpl.code === 200 && rslow.code === 200 && rslow.data.run?.stats.total === 8, JSON.stringify(rslow.data).slice(0, 160));
   await new Promise((r) => setTimeout(r, 1800)); // the first wave is in flight now
+  const sysLive = await api(base, '/api/system');
+  const liveTask = (sysLive.data.concurrency?.tasks || []).find((t) => t.id === rslowId);
+  ok('系统监控实时显示运行中任务的在飞并发',
+    sysLive.code === 200 && Boolean(liveTask) && liveTask.active > 0 && liveTask.base === 2 && liveTask.limit > 0 && sysLive.data.concurrency.inflight >= liveTask.active,
+    JSON.stringify({ task: liveTask, conc: sysLive.data.concurrency }).slice(0, 320));
   await api(base, `/api/runs/${rslowId}/stop`, 'POST', {});
   const stoppedMid = await waitState(rslowId, ['stopped']);
   ok('停止后可继续', Boolean(stoppedMid && stoppedMid.resumable), JSON.stringify({ state: stoppedMid?.state, resumable: stoppedMid?.resumable, done: stoppedMid?.stats.done }));

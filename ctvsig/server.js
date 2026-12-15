@@ -29,6 +29,7 @@ const seedApps = require('./lib/seed-apps');
 const sdk = require('./lib/sdk');
 const schedule = require('./lib/schedule');
 const { shared: loadGovernor } = require('./lib/governor');
+const { SystemMetrics } = require('./lib/sysmetrics');
 const { Run, LIVE_STATES, reviveState, TASK_ROWS } = require('./lib/runner');
 
 const WEB = path.resolve(__dirname, 'web');
@@ -47,6 +48,54 @@ let appTemplates = loadAppTemplates();
 /** id -> Run (live) or plain snapshot (archive). */
 const runs = new Map();
 const clients = new Set();
+/** Host/process/disk probe for the panel monitor (`GET /api/system`). */
+const systemMetrics = new SystemMetrics({
+  dataDir: CONFIG.data,
+  ledgerFile: CONFIG.ledgerFile,
+  rssBudgetBytes: CONFIG.rssBudgetBytes,
+  minFreeBytes: CONFIG.minFreeBytes,
+  maxLedgerBytes: CONFIG.maxLedgerBytes,
+});
+
+/** Current concurrency for the monitor: exact in-flight send count per live
+ * task from each Run, paired with the governor's current ceiling/budget and
+ * shed level. Archived records have no live sends and are left out. */
+function concurrencySnapshot(now = Date.now()) {
+  const gov = loadGovernor.snapshot(now);
+  const limits = new Map((gov.tasks || []).map((t) => [t.id, t]));
+  const tasks = [];
+  let inflight = 0;
+  for (const run of runs.values()) {
+    if (typeof run.inFlight !== 'function' || !LIVE_STATES.has(run.state)) continue;
+    const active = run.inFlight();
+    const g = limits.get(run.id) || {};
+    const def = run.def || {};
+    inflight += active;
+    tasks.push({
+      id: run.id,
+      name: def.name || def.appName || def.templateName || run.id,
+      state: run.state,
+      active,
+      limit: g.limit != null ? g.limit : null,
+      base: g.base != null ? g.base : def.concurrency != null ? def.concurrency : null,
+      ramp: g.ramp != null ? g.ramp : null,
+    });
+  }
+  tasks.sort((a, b) => b.active - a.active || String(a.name).localeCompare(String(b.name)));
+  return {
+    inflight,
+    budget: gov.budget,
+    runs: tasks.length,
+    tasks,
+    level: gov.level,
+    levelPct: gov.levelPct,
+    clients: clients.size,
+  };
+}
+
+function systemSnapshot(now = Date.now()) {
+  return systemMetrics.snapshot({ concurrency: concurrencySnapshot(now) }, now);
+}
 
 /* ---------- helpers ---------- */
 
@@ -647,6 +696,11 @@ async function route(req, res, url) {
       clients.delete(res);
     });
     return;
+  }
+
+  /* -- system monitor: concurrency, loadavg, CPU, memory, disk -- */
+  if (method === 'GET' && pathname === '/api/system') {
+    return json(res, 200, systemSnapshot());
   }
 
   /* -- meta -- */
