@@ -86,6 +86,7 @@ function concurrencySnapshot(now = Date.now()) {
     budget: gov.budget,
     rpsTarget: gov.rpsTarget,
     rpsLimit: gov.rpsLimit,
+    rpsCruise: gov.rpsCruise,
     rpsActual: gov.rpsActual,
     edgeState: gov.edgeState,
     edgeCoolRemainingMs: gov.edgeCoolRemainingMs,

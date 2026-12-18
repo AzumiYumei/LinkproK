@@ -342,7 +342,7 @@ function renderSystem(d) {
     load.avg ? `负载 ${load.avg.join(' / ')}（每核 ${load.perCore ?? '—'}）` : '负载 —（当前平台不支持 loadavg）',
     `主机运行 ${fmtDur(host.uptimeSec)} · 进程运行 ${fmtDur(host.processUptimeSec)}`,
     `并发保护级别 ${c.level != null ? `${Math.round(c.level * 100)}%` : '—'} · 面板连接 ${c.clients ?? 0}`,
-    `全局限速 ${rpsTgt ? `${rpsTgt} RPS${rpsLim && rpsLim < rpsTgt ? `（自适应恢复 ${rpsLim} RPS）` : ''}` : '不限'} · 边缘 ${edgeLabel || '正常'}`,
+    `全局限速 ${rpsTgt ? `${rpsTgt} RPS${rpsLim && rpsLim < rpsTgt ? `（当前 ${rpsLim}${c.rpsCruise ? ` / 巡航 ${c.rpsCruise}` : ''} RPS）` : ''}` : '不限'} · 边缘 ${edgeLabel || '正常'}`,
   ].filter(Boolean).join(' · ');
   sysSetText('#sys-host-meta', hostMeta);
 

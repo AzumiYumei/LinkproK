@@ -36,10 +36,19 @@ const LEVELS = [1, 0.6, 0.3, 0.1];
 /** Sliding window (seconds) for edge-error ratio detection. */
 const EDGE_WINDOW_SEC = 3;
 const EDGE_MIN_SAMPLES = 12;
-const EDGE_MIN_ERRORS = 6;
+const EDGE_MIN_ERRORS = 5;
 const EDGE_TRIP_RATIO = 0.3;
+/** Immediate trip on consecutive edge errors (< 100 ms reaction). */
+const EDGE_STREAK_TRIP = 5;
 const EDGE_PROBE_OK_NEEDED = 2;
-const AIMD_STEP_MS = 20000;
+/** Fast confirmation probe interval once the first probe succeeds. */
+const EDGE_CONFIRM_MS = 400;
+/** Fast ramp back up to the learned safe cruise rate, then hold across 3
+ * full 60 s upstream windows before gently exploring higher. */
+const FAST_RAMP_STEP_MS = 5000;
+const CRUISE_HOLD_MS = 180000;
+const EXPLORE_STEP_MS = 60000;
+const SEND_HISTORY_SEC = 65;
 
 class Governor {
   constructor() {
@@ -54,7 +63,7 @@ class Governor {
     this._tokenAt = 0;
     this._sendBuckets = []; // [{ sec, count }]
 
-    // edge circuit breaker + AIMD recovery
+    // edge circuit breaker + ceiling-aware cruise recovery
     this._edgeState = 'normal'; // 'normal' | 'cooling' | 'probing'
     this._coolUntil = 0;
     this._edgeProbeAt = 0;
@@ -63,6 +72,10 @@ class Governor {
     this._trips = 0;
     this._consecutiveTrips = 0;
     this._aimdRps = null;
+    this._cruiseRps = null;
+    this._cruiseReachedAt = 0;
+    this._normalSince = 0;
+    this._edgeErrStreak = 0;
     this._lastAimdAt = 0;
     this._outcomeBuckets = []; // [{ sec, total, edgeErr }]
   }
@@ -72,25 +85,50 @@ class Governor {
     return Number.isFinite(v) && v > 0 ? Math.min(5000, v) : 0;
   }
 
-  /** Effective global RPS ceiling (0 = unlimited), applying AIMD step-up while
-   * healthy after a recent edge trip. */
+  /** Effective global RPS ceiling (0 = unlimited):
+   *  1) fast ramp from post-trip resume rate back to learned `_cruiseRps`;
+   *  2) hold steady at `_cruiseRps` for `CRUISE_HOLD_MS` (3 x 60 s windows);
+   *  3) gently explore upward every `EXPLORE_STEP_MS` until `target`. */
   _effectiveRps(now = Date.now()) {
     const target = this._configuredRps();
     if (!(target > 0)) return 0;
-    if (this._aimdRps != null) {
-      if (this._edgeState === 'normal' && now - this._lastAimdAt >= AIMD_STEP_MS) {
-        const steps = Math.floor((now - this._lastAimdAt) / AIMD_STEP_MS);
-        const stepInc = Math.max(1, Math.round(target * 0.08));
-        this._aimdRps = Math.min(target, this._aimdRps + steps * stepInc);
-        this._lastAimdAt = now;
-        if (this._aimdRps >= target) {
-          this._aimdRps = null;
-          this._consecutiveTrips = 0;
+    if (this._aimdRps == null) return target;
+    if (this._edgeState === 'normal') {
+      const cruiseTarget = this._cruiseRps != null ? Math.min(target, this._cruiseRps) : target;
+      while (this._aimdRps < cruiseTarget && now - this._lastAimdAt >= FAST_RAMP_STEP_MS) {
+        const stepInc = Math.max(2, Math.ceil((cruiseTarget - this._aimdRps) / 2));
+        this._lastAimdAt += FAST_RAMP_STEP_MS;
+        this._aimdRps = Math.min(cruiseTarget, this._aimdRps + stepInc);
+        if (this._aimdRps >= cruiseTarget) {
+          this._cruiseReachedAt = this._lastAimdAt;
         }
       }
-      if (this._aimdRps != null) return Math.min(target, this._aimdRps);
+      if (this._aimdRps >= cruiseTarget && this._aimdRps < target) {
+        if (!this._cruiseReachedAt) this._cruiseReachedAt = this._lastAimdAt || now;
+        const nextExploreAt = this._lastAimdAt < this._cruiseReachedAt + CRUISE_HOLD_MS
+          ? this._cruiseReachedAt + CRUISE_HOLD_MS
+          : this._lastAimdAt + EXPLORE_STEP_MS;
+        if (now >= nextExploreAt) {
+          const steps = 1 + Math.floor((now - nextExploreAt) / EXPLORE_STEP_MS);
+          const stepInc = Math.max(2, Math.min(6, Math.round(target * 0.05)));
+          this._aimdRps = Math.min(target, this._aimdRps + steps * stepInc);
+          this._cruiseRps = this._aimdRps;
+          this._lastAimdAt = nextExploreAt + (steps - 1) * EXPLORE_STEP_MS;
+          if (this._aimdRps >= target) {
+            this._aimdRps = null;
+            this._cruiseRps = null;
+            this._cruiseReachedAt = 0;
+            this._consecutiveTrips = 0;
+          }
+        }
+      } else if (this._aimdRps >= target) {
+        this._aimdRps = null;
+        this._cruiseRps = null;
+        this._cruiseReachedAt = 0;
+        this._consecutiveTrips = 0;
+      }
     }
-    return target;
+    return this._aimdRps != null ? Math.min(target, this._aimdRps) : target;
   }
 
   /** Dynamically update the configured global RPS ceiling without restarting
@@ -102,17 +140,16 @@ class Governor {
     }
     const clean = Math.round(v * 10) / 10;
     CONFIG.maxGlobalRps = clean;
+    this._aimdRps = null;
+    this._cruiseRps = null;
+    this._cruiseReachedAt = 0;
+    this._consecutiveTrips = 0;
     if (clean === 0) {
-      this._aimdRps = null;
       this._tokens = null;
       this._tokenAt = now;
     } else {
       const cap = this._bucketCap(clean);
       if (this._tokens != null) this._tokens = Math.min(this._tokens, cap);
-      if (this._aimdRps != null) {
-        this._aimdRps = Math.min(this._aimdRps, clean);
-        if (this._aimdRps >= clean) this._aimdRps = null;
-      }
     }
     return clean;
   }
@@ -122,13 +159,25 @@ class Governor {
   }
 
   _tallySend(now) {
+    if (this._normalSince === 0 && this._edgeState === 'normal') this._normalSince = now;
     const sec = Math.floor(now / 1000);
     const tail = this._sendBuckets[this._sendBuckets.length - 1];
     if (tail && tail.sec === sec) tail.count++;
     else this._sendBuckets.push({ sec, count: 1 });
-    while (this._sendBuckets.length && this._sendBuckets[0].sec < sec - 5) {
+    while (this._sendBuckets.length && this._sendBuckets[0].sec < sec - SEND_HISTORY_SEC) {
       this._sendBuckets.shift();
     }
+  }
+
+  _recentAvgRps(now, windowSec) {
+    const curSec = Math.floor(now / 1000);
+    const minSec = curSec - windowSec;
+    let sum = 0;
+    for (const b of this._sendBuckets) {
+      if (b.sec >= minSec && b.sec <= curSec) sum += b.count;
+    }
+    if (!sum) return 0;
+    return sum / Math.max(1, windowSec);
   }
 
   _actualRps(now) {
@@ -172,7 +221,8 @@ class Governor {
         if (this._probeInFlight && now - this._edgeProbeAt > 30000) {
           this._probeInFlight = false;
         }
-        const probeMs = Math.max(100, Number(CONFIG.edgeProbeMs) || 4000);
+        const baseProbeMs = Math.max(100, Number(CONFIG.edgeProbeMs) || 2000);
+        const probeMs = this._probeOkStreak > 0 ? Math.min(baseProbeMs, EDGE_CONFIRM_MS) : baseProbeMs;
         if (this._probeInFlight || (this._edgeProbeAt > 0 && now - this._edgeProbeAt < probeMs)) {
           const waitMs = this._probeInFlight
             ? 250
@@ -229,14 +279,17 @@ class Governor {
       this._probeOkStreak++;
       if (this._probeOkStreak >= EDGE_PROBE_OK_NEEDED) {
         this._edgeState = 'normal';
+        this._normalSince = now;
+        this._edgeErrStreak = 0;
         this._tokens = 1;
         this._tokenAt = now;
         this._lastAimdAt = now;
         this._outcomeBuckets = [];
+        this._cruiseReachedAt = (this._aimdRps != null && this._cruiseRps != null && this._aimdRps >= this._cruiseRps) ? now : 0;
         const target = this._configuredRps();
         console.warn(
           `[governor] ${new Date(now).toISOString()} edge circuit closed: probing ok -> resuming${
-            target > 0 && this._aimdRps != null ? ` at ${this._aimdRps} rps` : ''
+            target > 0 && this._aimdRps != null ? ` at ${this._aimdRps} rps (cruise ${this._cruiseRps || target} rps)` : ''
           }`,
         );
       }
@@ -245,6 +298,7 @@ class Governor {
 
     if (this._edgeState === 'cooling') return;
 
+    this._edgeErrStreak = isEdgeErr ? this._edgeErrStreak + 1 : 0;
     const sec = Math.floor(now / 1000);
     const tail = this._outcomeBuckets[this._outcomeBuckets.length - 1];
     if (tail && tail.sec === sec) {
@@ -264,25 +318,36 @@ class Governor {
       total += b.total;
       edgeErr += b.edgeErr;
     }
-    if (total >= EDGE_MIN_SAMPLES && edgeErr >= EDGE_MIN_ERRORS && edgeErr / total >= EDGE_TRIP_RATIO) {
+    const streakTrip = this._edgeErrStreak >= EDGE_STREAK_TRIP;
+    const ratioTrip = total >= EDGE_MIN_SAMPLES && edgeErr >= EDGE_MIN_ERRORS && edgeErr / total >= EDGE_TRIP_RATIO;
+    if (streakTrip || ratioTrip) {
+      const streak = this._edgeErrStreak;
       this._trips++;
       this._consecutiveTrips++;
-      const coolMs = Math.min(60000, Math.round(cooldownMs * Math.pow(1.5, Math.min(3, this._consecutiveTrips - 1))));
+      // Keep a fixed short quiet drain period; fast probing discovers exact
+      // upstream unblock time instead of compounding blind 51s waits.
+      const coolMs = cooldownMs;
       this._edgeState = 'cooling';
       this._coolUntil = now + coolMs;
       this._probeInFlight = false;
       this._probeOkStreak = 0;
       this._outcomeBuckets = [];
+      this._edgeErrStreak = 0;
       const target = this._configuredRps();
       if (target > 0) {
         const cur = this._aimdRps != null ? Math.min(target, this._aimdRps) : target;
+        const activeSec = this._normalSince > 0 ? Math.min(60, Math.floor((now - this._normalSince) / 1000)) : 0;
+        const obsRps = activeSec >= 20 ? this._recentAvgRps(now, activeSec) : 0;
+        const tripRef = obsRps > 0 ? Math.min(cur, obsRps) : cur;
         const floor = target >= 10 ? 10 : 1;
-        this._aimdRps = Math.max(floor, Math.floor(cur * 0.6));
+        this._cruiseRps = Math.max(floor, Math.round(tripRef * 0.88));
+        this._aimdRps = Math.max(floor, Math.round(this._cruiseRps * 0.85));
+        this._cruiseReachedAt = 0;
         this._lastAimdAt = now;
       }
       console.warn(
-        `[governor] ${new Date(now).toISOString()} edge circuit open (${edgeErr}/${total} in ${EDGE_WINDOW_SEC}s): cooling ${Math.round(coolMs / 1000)}s${
-          this._aimdRps != null ? `, aimd ${this._aimdRps} rps` : ''
+        `[governor] ${new Date(now).toISOString()} edge circuit open (${edgeErr}/${total} in ${EDGE_WINDOW_SEC}s, streak ${streak}): cooling ${Math.round(coolMs / 1000)}s${
+          this._cruiseRps != null ? `, cruise ${this._cruiseRps} rps (resume ${this._aimdRps} rps)` : ''
         }`,
       );
     }
@@ -455,6 +520,7 @@ class Governor {
       budget: CONFIG.maxGlobalInflight,
       rpsTarget,
       rpsLimit,
+      rpsCruise: this._cruiseRps,
       rpsActual: this._actualRps(now),
       edgeState: this._edgeState,
       edgeCoolRemainingMs: this._edgeState === 'cooling' ? Math.max(0, this._coolUntil - now) : 0,

@@ -2158,8 +2158,8 @@ check('PID 池：与剧集池独立，比例 clamp 后精确落到槽位', () =>
   assert.deepStrictEqual(snap.pids.map((p) => p.planned), [2, 6]);
 });
 
-/* --- 15. global RPS token bucket & edge circuit breaker + AIMD --- */
-check('全局 RPS 令牌桶、动态调速与边缘错误熔断 AIMD 恢复', () => {
+/* --- 15. global RPS token bucket & edge circuit breaker + ceiling-aware cruise --- */
+check('全局 RPS 令牌桶、动态调速与边缘错误熔断巡航恢复', () => {
   const { Governor } = require('../lib/governor');
   const { CONFIG } = require('../lib/config');
   const prev = {
@@ -2169,8 +2169,8 @@ check('全局 RPS 令牌桶、动态调速与边缘错误熔断 AIMD 恢复', ()
   };
   try {
     CONFIG.maxGlobalRps = 100;
-    CONFIG.edgeCooldownMs = 15000;
-    CONFIG.edgeProbeMs = 4000;
+    CONFIG.edgeCooldownMs = 5000;
+    CONFIG.edgeProbeMs = 2000;
     const g = new Governor();
     let t = 2_000_000_000_000;
     // initial bucket holds at most 2 tokens so idle startup never bursts
@@ -2190,41 +2190,74 @@ check('全局 RPS 令牌桶、动态调速与边缘错误熔断 AIMD 恢复', ()
     t += 5;
     assert.strictEqual(g.tryAcquire('r1', t).ok, true);
 
-    // trip edge circuit breaker with >=12 samples and >=30% x-cache: error
+    // fast trip on 5 consecutive x-cache: error responses (< 100ms reaction)
     g.setMaxRps(120, t);
-    for (let i = 0; i < 4; i++) g.recordOutcome({ ok: true, status: 'sent', httpStatus: 200, cacheState: 'miss', edge: false }, t);
-    for (let i = 0; i < 8; i++) g.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, t);
+    for (let i = 0; i < 5; i++) g.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, t);
     const snapCool = g.snapshot(t);
-    assert.strictEqual(snapCool.edgeState, 'cooling', '连续 x-cache error 应触发冷却');
+    assert.strictEqual(snapCool.edgeState, 'cooling', '连续 5 次 x-cache error 应立即触发冷却');
     assert.strictEqual(snapCool.edgeTrips, 1);
-    assert.strictEqual(snapCool.rpsLimit, 72, '首次熔断后 AIMD 降到 60% (72 RPS)');
+    assert.strictEqual(snapCool.edgeCoolRemainingMs, 5000, '默认静默冷却为 5s');
+    assert.strictEqual(snapCool.rpsCruise, 106, '巡航上限应学习为 120 * 0.88 = 106');
+    assert.strictEqual(snapCool.rpsLimit, 90, '恢复起步速率为 106 * 0.85 = 90');
     const coolGate = g.tryAcquire('r1', t + 1000);
     assert.strictEqual(coolGate.ok, false);
     assert.strictEqual(coolGate.reason, 'edge-cooling');
 
-    // after cooldown -> probing allows 1 probe per edgeProbeMs
-    t += 15000;
+    // after 5s cooldown -> probing allows 1 probe per edgeProbeMs, then fast 400ms confirm
+    t += 5000;
     const p1 = g.tryAcquire('r1', t);
     assert.strictEqual(p1.ok, true);
     assert.strictEqual(p1.probe, true);
     const pBlocked = g.tryAcquire('r1', t + 100);
     assert.strictEqual(pBlocked.ok, false);
     assert.strictEqual(pBlocked.reason, 'edge-probing');
-    // failed probe keeps breaker in probing
+    // failed probe keeps breaker in probing and waits full edgeProbeMs (2000ms)
     g.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, t + 200);
     assert.strictEqual(g.snapshot(t + 200).edgeState, 'probing');
-    // two clean probes close the circuit at AIMD speed (72 RPS)
-    t += 4000;
+    assert.strictEqual(g.tryAcquire('r1', t + 500).ok, false);
+    // 1st clean probe triggers fast 400ms confirmation probe
+    t += 2000;
     assert.strictEqual(g.tryAcquire('r1', t).probe, true);
     g.recordOutcome({ ok: true, status: 'sent', httpStatus: 200, cacheState: 'miss', edge: false }, t + 50);
-    t += 4000;
-    assert.strictEqual(g.tryAcquire('r1', t).probe, true);
+    assert.strictEqual(g.tryAcquire('r1', t + 200).ok, false, '400ms 内等待二次确认');
+    t += 400;
+    assert.strictEqual(g.tryAcquire('r1', t).probe, true, '400ms 后应立即放行二次确认探针');
     g.recordOutcome({ ok: true, status: 'sent', httpStatus: 200, cacheState: 'miss', edge: false }, t + 50);
-    assert.strictEqual(g.snapshot(t + 50).edgeState, 'normal', '连续 2 次正常探测后应解除熔断');
-    assert.strictEqual(g.snapshot(t + 50).rpsLimit, 72, '解除熔断后先以 AIMD 72 RPS 起步');
-    // clean running steps up linearly back to 120 RPS
-    assert.ok(g.snapshot(t + 50 + 20000).rpsLimit > 72, '20s 后应线性恢复速率');
-    assert.strictEqual(g.snapshot(t + 50 + 120000).rpsLimit, 120, '最终恢复至目标 120 RPS');
+    const resumeAt = t + 50;
+    assert.strictEqual(g.snapshot(resumeAt).edgeState, 'normal', '连续 2 次正常探测后应解除熔断');
+    assert.strictEqual(g.snapshot(resumeAt).rpsLimit, 90, '解除熔断后先以 90 RPS 起步');
+    // fast ramp reaches learned cruise (106 RPS) within 20s, then holds steady for 180s
+    assert.strictEqual(g.snapshot(resumeAt + 20000).rpsLimit, 106, '20s 内快爬到巡航上限 106 RPS');
+    assert.strictEqual(g.snapshot(resumeAt + 80000).rpsLimit, 106, '巡航保持期内（+60s）不得盲目冲破 106');
+    assert.strictEqual(g.snapshot(resumeAt + 195000).rpsLimit, 106, '3 分钟巡航期结束前保持 106');
+    // after 180s cruise hold -> gently explores upward every 60s
+    assert.strictEqual(g.snapshot(resumeAt + 200000).rpsLimit, 112, '稳态 3 分钟后温和试探 +6 RPS');
+    assert.strictEqual(g.snapshot(resumeAt + 320000).rpsLimit, 120, '持续健康后最终恢复至目标 120 RPS');
+
+    // repeat trip keeps fixed 5s cooldown (no exponential 51s backoff) & learns from observed rate
+    const g2 = new Governor();
+    g2.setMaxRps(120, t);
+    // simulate 40s of ~70 RPS traffic before tripping
+    const sStart = t + 100000;
+    for (let sec = 0; sec < 40; sec++) {
+      for (let k = 0; k < 70; k++) {
+        g2._tallySend(sStart + sec * 1000 + k * 10);
+      }
+    }
+    const tripAt = sStart + 40000;
+    for (let i = 0; i < 5; i++) g2.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, tripAt);
+    const s2 = g2.snapshot(tripAt);
+    assert.ok(s2.rpsCruise >= 60 && s2.rpsCruise <= 66, `应从实测 ~70 RPS 学习巡航上限而非 120：${s2.rpsCruise}`);
+    assert.strictEqual(s2.edgeCoolRemainingMs, 5000);
+    // second trip still cools 5s (no 1.5^n escalation)
+    g2._edgeState = 'normal';
+    for (let i = 0; i < 5; i++) g2.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, tripAt + 10000);
+    assert.strictEqual(g2.snapshot(tripAt + 10000).edgeCoolRemainingMs, 5000, '重复触发不应指数拉长冷却');
+    // manual setMaxRps clears learned cruise cap immediately
+    assert.strictEqual(g2.setMaxRps(110, tripAt + 11000), 110);
+    assert.strictEqual(g2.snapshot(tripAt + 11000).rpsCruise, null);
+    assert.strictEqual(g2.snapshot(tripAt + 11000).rpsLimit, 110);
+
     // setting 0 disables global RPS pacing
     assert.strictEqual(g.setMaxRps(0, t), 0);
     assert.strictEqual(g.tryAcquire('r1', t).ok, true);
