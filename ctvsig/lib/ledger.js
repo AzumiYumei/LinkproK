@@ -125,6 +125,7 @@ class Ledger {
     const s = this._blank();
     let total = 0;
     store.streamLines(this.file, (line) => {
+      if (!line.includes(runId)) return;
       let r;
       try {
         r = JSON.parse(line);
@@ -432,7 +433,11 @@ class Ledger {
    */
   runScan(runId) {
     const hit = this._runCache.get(runId);
-    if (hit) return hit;
+    if (hit) {
+      this._runCache.delete(runId);
+      this._runCache.set(runId, hit);
+      return hit;
+    }
     const RETENTION = 20000;
     const rows = [];
     const s = {
@@ -448,6 +453,7 @@ class Ledger {
       if (rows.length > RETENTION) rows.splice(0, rows.length - RETENTION);
     };
     store.streamLines(this.file, (line) => {
+      if (!line.includes(runId)) return;
       let r;
       try {
         r = JSON.parse(line);
@@ -462,6 +468,10 @@ class Ledger {
     rows.sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? 1 : -1));
     if (rows.length > RETENTION) rows.splice(RETENTION);
     const out = { rows, total, summary: this._summaryOf(s), truncated: rows.length < total };
+    if (this._runCache.size >= 10) {
+      const oldest = this._runCache.keys().next().value;
+      this._runCache.delete(oldest);
+    }
     this._runCache.set(runId, out);
     return out;
   }

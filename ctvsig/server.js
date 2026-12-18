@@ -13,6 +13,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const { URL } = require('url');
 const { CONFIG } = require('./lib/config');
 const store = require('./lib/store');
@@ -106,16 +107,43 @@ function systemSnapshot(now = Date.now()) {
 
 /* ---------- helpers ---------- */
 
-const json = (res, code, obj) => {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, {
+const acceptsGzip = (req) => /\bgzip\b/i.test(String(req?.headers?.['accept-encoding'] || ''));
+
+const json = (res, code, obj, req = null) => {
+  const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+  const headers = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
-    'content-length': Buffer.byteLength(body),
-  });
-  res.end(body);
+    vary: 'Accept-Encoding',
+  };
+  if (raw.length > 1024 && acceptsGzip(req)) {
+    const gz = zlib.gzipSync(raw, { level: 6 });
+    headers['content-encoding'] = 'gzip';
+    headers['content-length'] = gz.length;
+    res.writeHead(code, headers);
+    return res.end(gz);
+  }
+  headers['content-length'] = raw.length;
+  res.writeHead(code, headers);
+  res.end(raw);
 };
-const bad = (res, code, message) => json(res, code, { error: message });
+const sendCachedJson = (req, res, cacheObj) => {
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    vary: 'Accept-Encoding',
+  };
+  if (cacheObj.gz && acceptsGzip(req)) {
+    headers['content-encoding'] = 'gzip';
+    headers['content-length'] = cacheObj.gz.length;
+    res.writeHead(200, headers);
+    return res.end(cacheObj.gz);
+  }
+  headers['content-length'] = cacheObj.raw.length;
+  res.writeHead(200, headers);
+  return res.end(cacheObj.raw);
+};
+const bad = (res, code, message, req = null) => json(res, code, { error: message }, req);
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -259,6 +287,63 @@ function saveRuns() {
 
 const snapshotOf = (r) => (typeof r.snapshot === 'function' ? r.snapshot() : r);
 
+function briefSnapshot(r) {
+  const snap = snapshotOf(r);
+  const live = LIVE_STATES.has(snap.state);
+  const def = snap.def || {};
+  const curve = snap.curve || { mode: 'local' };
+  const out = {
+    id: snap.id,
+    name: snap.name || null,
+    templateId: snap.templateId,
+    templateName: snap.templateName,
+    app: snap.app || null,
+    arms: Array.isArray(snap.arms)
+      ? snap.arms.map((a) => ({
+          arm: a.arm,
+          kind: a.kind,
+          planned: a.planned || 0,
+          sent: a.sent || 0,
+          failed: a.failed || 0,
+          error: a.error || 0,
+        }))
+      : [],
+    state: snap.state,
+    startedAt: snap.startedAt,
+    endedAt: snap.endedAt || null,
+    def: {
+      geoList: def.geoList,
+      geoWeights: def.geoWeights,
+      geoMode: def.geoMode,
+      days: def.days,
+      noise: def.noise,
+      concurrency: def.concurrency,
+      count: def.count,
+    },
+    curve: { mode: curve.mode || 'local', id: curve.id, name: curve.name, tz: curve.tz },
+    stats: snap.stats,
+    pending: snap.pending,
+    progress: snap.progress,
+    resumable: Boolean(snap.resumable),
+    days: snap.days,
+    tz: snap.tz,
+    instant: Boolean(snap.instant),
+    delivery: snap.delivery,
+    timing: snap.timing,
+  };
+  if (live) {
+    out.curveShape = snap.curveShape || null;
+    out.expectBins = snap.expectBins;
+    out.planBins = snap.planBins;
+    out.actualBins = snap.actualBins;
+    out.failBins = snap.failBins;
+    out.nextAt = snap.nextAt;
+    out.rangeStart = snap.rangeStart;
+    out.rangeEnd = snap.rangeEnd;
+  }
+  return out;
+}
+
 let saveTimer = null;
 /** Checkpoint a running task at most this often (a write is a full rewrite of
  * the small runs file, so per-event saving would be wasteful). */
@@ -362,15 +447,58 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+const staticCache = new Map();
+
 function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? '/index.html' : pathname;
   const file = path.join(WEB, path.normalize(rel).replace(/^(\.\.[/\\])+/, ''));
-  if (!file.startsWith(WEB) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+  if (!file.startsWith(WEB)) {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
     return res.end('404');
   }
-  res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' });
-  fs.createReadStream(file).pipe(res);
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    return res.end('404');
+  }
+  if (stat.isDirectory()) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    return res.end('404');
+  }
+  let cached = staticCache.get(file);
+  if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+    const raw = fs.readFileSync(file);
+    const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+    const gz = raw.length > 512 ? zlib.gzipSync(raw, { level: 6 }) : null;
+    cached = { mtimeMs: stat.mtimeMs, size: stat.size, etag, raw, gz };
+    staticCache.set(file, cached);
+  }
+  const mime = MIME[path.extname(file)] || 'application/octet-stream';
+  if (req.headers['if-none-match'] === cached.etag) {
+    res.writeHead(304, {
+      etag: cached.etag,
+      'cache-control': 'no-cache',
+      vary: 'Accept-Encoding',
+    });
+    return res.end();
+  }
+  const headers = {
+    'content-type': mime,
+    'cache-control': 'no-cache',
+    etag: cached.etag,
+    vary: 'Accept-Encoding',
+  };
+  if (cached.gz && acceptsGzip(req)) {
+    headers['content-encoding'] = 'gzip';
+    headers['content-length'] = cached.gz.length;
+    res.writeHead(200, headers);
+    return res.end(cached.gz);
+  }
+  headers['content-length'] = cached.raw.length;
+  res.writeHead(200, headers);
+  return res.end(cached.raw);
 }
 
 /* ---------- task helpers ---------- */
@@ -378,10 +506,10 @@ function serveStatic(req, res, pathname) {
 /** Pending/in-flight rows of a task. A live task is served from the session
  * ring merged with its adopted pre-restart disk tail (never blocks on disk
  * per request); an archive from disk (streamed once, cached). */
-function taskRows(run, { status, offset = 0, limit = 100 } = {}) {
+function taskRows(run, { status, offset = 0, limit = 100 } = {}, scanCache = null) {
   const live = typeof run.snapshot === 'function' && LIVE_STATES.has(run.state);
   if (live) return { ...ledger.listLive(run.id, { status, offset, limit }) };
-  const scan = ledger.runScan(run.id);
+  const scan = scanCache || ledger.runScan(run.id);
   const page = ledger.listRun(scan.rows, { status, offset, limit });
   return { ...page, scope: 'disk', truncated: scan.truncated };
 }
@@ -391,11 +519,12 @@ function taskDetail(run, query) {
   const status = query.get('status') || null;
   const offset = Number(query.get('offset')) || 0;
   const limit = Math.min(Number(query.get('limit')) || 100, 500);
-  const page = taskRows(run, { status, offset, limit });
+  const live = typeof run.snapshot === 'function' && LIVE_STATES.has(run.state);
+  const scan = live ? null : ledger.runScan(run.id);
+  const page = taskRows(run, { status, offset, limit }, scan);
   // counters: session aggregates when available (complete and cheap),
   // otherwise re-aggregated from the task's rows
-  const live = typeof run.snapshot === 'function' && LIVE_STATES.has(run.state);
-  const summary = ledger.summaryFor(run.id) || (live ? ledger.summarize(ledger.ringRows(run.id)) : ledger.runScan(run.id).summary);
+  const summary = ledger.summaryFor(run.id) || (live ? ledger.summarize(ledger.ringRows(run.id)) : scan.summary);
   return {
     run: snap,
     ledger: { total: page.total, rows: page.rows, scope: page.scope, truncated: Boolean(page.truncated) },
@@ -703,6 +832,9 @@ function startRun(rawDef, { resume = false, planBaseMs = null } = {}) {
 
 /* ---------- routes ---------- */
 
+let metaCache = null;
+let presetsCache = null;
+
 async function route(req, res, url) {
   const { pathname } = url;
   const method = req.method.toUpperCase();
@@ -721,7 +853,7 @@ async function route(req, res, url) {
 
   /* -- system monitor: concurrency, loadavg, CPU, memory, disk -- */
   if (method === 'GET' && pathname === '/api/system') {
-    return json(res, 200, systemSnapshot());
+    return json(res, 200, systemSnapshot(), req);
   }
 
   if (method === 'POST' && pathname === '/api/system/rps') {
@@ -729,32 +861,38 @@ async function route(req, res, url) {
     const raw = body.maxGlobalRps ?? body.rps;
     const val = Number(raw);
     if (!Number.isFinite(val) || val < 0 || val > 5000) {
-      return bad(res, 400, 'maxGlobalRps 必须是 0–5000 之间的数值（0 表示不限速）');
+      return bad(res, 400, 'maxGlobalRps 必须是 0–5000 之间的数值（0 表示不限速）', req);
     }
     const applied = loadGovernor.setMaxRps(val);
+    metaCache = null;
     store.writeJson(CONFIG.settingsFile, { maxGlobalRps: applied, updatedAt: store.nowIso() });
-    return json(res, 200, { ok: true, maxGlobalRps: applied, concurrency: concurrencySnapshot() });
+    return json(res, 200, { ok: true, maxGlobalRps: applied, concurrency: concurrencySnapshot() }, req);
   }
 
   /* -- meta -- */
   if (method === 'GET' && pathname === '/api/meta') {
-    const geos = sdk.geo.PACKS;
-    return json(res, 200, {
-      fields: template.keyCatalogSample(),
-      platforms: ['tizen', 'webos', 'roku', 'androidtv', 'fireos'],
-      geos: Object.keys(geos).map((cc) => ({
-        cc,
-        lang: geos[cc].lang,
-        tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
-        brands: Object.keys(geos[cc].model),
-      })),
-      limits: { maxConcurrency: CONFIG.maxConcurrency, maxGlobalInflight: CONFIG.maxGlobalInflight, maxGlobalRps: CONFIG.maxGlobalRps, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
-    });
+    if (!metaCache) {
+      const geos = sdk.geo.PACKS;
+      const payload = {
+        fields: template.keyCatalogSample(),
+        platforms: ['tizen', 'webos', 'roku', 'androidtv', 'fireos'],
+        geos: Object.keys(geos).map((cc) => ({
+          cc,
+          lang: geos[cc].lang,
+          tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
+          brands: Object.keys(geos[cc].model),
+        })),
+        limits: { maxConcurrency: CONFIG.maxConcurrency, maxGlobalInflight: CONFIG.maxGlobalInflight, maxGlobalRps: CONFIG.maxGlobalRps, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
+      };
+      const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+      metaCache = { raw, gz: raw.length > 1024 ? zlib.gzipSync(raw, { level: 6 }) : null };
+    }
+    return sendCachedJson(req, res, metaCache);
   }
 
   /* -- curves -- */
   if (pathname === '/api/curves' && method === 'GET') {
-    return json(res, 200, { rows: curves.list() });
+    return json(res, 200, { rows: curves.list() }, req);
   }
 
   if (pathname === '/api/curves' && method === 'POST') {
@@ -765,17 +903,21 @@ async function route(req, res, url) {
       tz: typeof body.tz === 'string' && body.tz ? body.tz : undefined,
       nodes: body.nodes || body.points,
     });
-    return json(res, 200, { row });
+    return json(res, 200, { row }, req);
   }
 
   if (pathname.startsWith('/api/curves/') && method === 'DELETE') {
     const id = decodeURIComponent(pathname.split('/').pop());
-    return json(res, 200, { ok: curves.remove(id) });
+    return json(res, 200, { ok: curves.remove(id) }, req);
   }
 
   /* -- built-in strategy curves (BLS ATUS-based) -- */
   if (pathname === '/api/presets' && method === 'GET') {
-    return json(res, 200, { source: presets.SOURCE, rows: presets.list() });
+    if (!presetsCache) {
+      const raw = Buffer.from(JSON.stringify({ source: presets.SOURCE, rows: presets.list() }), 'utf8');
+      presetsCache = { raw, gz: raw.length > 1024 ? zlib.gzipSync(raw, { level: 6 }) : null };
+    }
+    return sendCachedJson(req, res, presetsCache);
   }
 
   /* -- app templates: one app, several arms, one drama pool, one pid pool -- */
@@ -790,7 +932,7 @@ async function route(req, res, url) {
         poolSize: a.promotions.length,
         pidSize: a.pids.length,
       })),
-    });
+    }, req);
   }
 
   if (pathname === '/api/app-templates' && method === 'POST') {
@@ -998,14 +1140,19 @@ async function route(req, res, url) {
 
   /* -- runs (tasks) -- */
   if (pathname === '/api/runs' && method === 'GET') {
-    const rows = [...runs.values()].map(snapshotOf).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
-    return json(res, 200, { rows });
+    const brief = url.searchParams.get('brief') === '1';
+    const rawLimit = Number(url.searchParams.get('limit'));
+    let rows = [...runs.values()]
+      .map(brief ? briefSnapshot : snapshotOf)
+      .sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
+    if (Number.isFinite(rawLimit) && rawLimit > 0) rows = rows.slice(0, Math.floor(rawLimit));
+    return json(res, 200, { rows }, req);
   }
 
   if (pathname === '/api/runs' && method === 'POST') {
     const out = startRun(await readBody(req));
-    if (out.error) return bad(res, out.code, out.error);
-    return json(res, 200, { run: out.run.snapshot() });
+    if (out.error) return bad(res, out.code, out.error, req);
+    return json(res, 200, { run: out.run.snapshot() }, req);
   }
 
   if (pathname.startsWith('/api/runs/')) {
@@ -1050,7 +1197,7 @@ async function route(req, res, url) {
     }
 
     if (sub === '' && method === 'GET') {
-      return json(res, 200, taskDetail(run, url.searchParams));
+      return json(res, 200, taskDetail(run, url.searchParams), req);
     }
 
     if (sub === '' && method === 'DELETE') {
@@ -1084,7 +1231,7 @@ async function route(req, res, url) {
     else if (saved) cv = { mode: 'custom', tz: tzQ || saved.tz, nodes: saved.nodes };
     try {
       const plan = schedule.planTask({ countries, weights: geo.weights, count, days, baseMs: Date.now(), curve: cv, noise });
-      return json(res, 200, {
+    return json(res, 200, {
         geos: geo.list.map((c, i) => `${c}:${geo.weights[i]}`).join(','),
         days: plan.days,
         tz: plan.tz,
@@ -1101,7 +1248,7 @@ async function route(req, res, url) {
         perDay: plan.perDay.map((d) => ({ start: new Date(d.start).toISOString(), end: new Date(d.end).toISOString(), count: d.count })),
         rangeStart: new Date(plan.startMs).toISOString(),
         rangeEnd: new Date(plan.endMs).toISOString(),
-      });
+      }, req);
     } catch (err) {
       return bad(res, 400, err.message);
     }

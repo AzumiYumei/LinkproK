@@ -17,14 +17,52 @@ let currentApp = null;
 let curves = [];
 let presets = [];
 let fillSeq = 0;
+let fillOpen = false;
+let fillCache = new Map();
 let lastFocus = null;
 let detailId = null;
 let detailRun = null;
 let detailOffset = 0;
+let detailSeq = 0;
+let sseConnected = false;
+let runsLimitShown = 25;
 
 const STATUS_TEXT = { sent: '成功', failed: '判失败', error: '异常' };
 const STATE_TEXT = { running: '进行中', stopping: '停止中', stopped: '已停', finished: '完成', pending: '待开始', interrupted: '已中断' };
 const isLive = (s) => s === 'pending' || s === 'running' || s === 'stopping';
+
+const withBusy = async (btn, fn) => {
+  if (!btn) return fn();
+  btn.classList.add('is-busy');
+  btn.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    btn.classList.remove('is-busy');
+    btn.disabled = false;
+  }
+};
+
+function switchTab(name) {
+  $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === name));
+  $$('.tab').forEach((t) => t.classList.toggle('on', t.id === `tab-${name}`));
+  if (name === 'curve') {
+    if (!curveNodes.length) newCurve();
+    if (!curves.length) loadCurves({ skipRefresh: true });
+    drawEditor();
+  }
+  if (name === 'stats') {
+    if (lastRuns.length) renderStatsTable(lastRuns);
+    loadStatsTable();
+  }
+}
+
+function updateLiveBadge(count) {
+  const b = $('#nav-live-badge');
+  if (!b) return;
+  b.textContent = String(count);
+  b.classList.toggle('hidden', count <= 0);
+}
 
 const toast = (msg, bad) => {
   const t = $('#toast');
@@ -185,15 +223,40 @@ function renderSystem(d) {
       ? { label: 'cgroup 内存', value: `${mem.cgroup.usedPct ?? 0}% · ${fmtBytes(mem.cgroup.usedBytes)}/${fmtBytes(mem.cgroup.limitBytes)}`, pct: mem.cgroup.usedPct, sev: mem.cgroup.severity || 'ok' }
       : null,
   ].filter(Boolean);
-  const metersHtml = meters.map((m) => {
-    const p = Math.max(0, Math.min(100, Number(m.pct) || 0));
-    const tone = m.sev === 'crit' ? 'bad' : m.sev === 'warn' ? 'warn' : '';
-    return `<div class="sys-meter"><div class="sys-mhead"><span>${esc(m.label)}</span><b class="${tone}">${esc(m.value)}</b></div><div class="bar"><i class="${tone}" style="width:${p.toFixed(1)}%"></i></div></div>`;
-  }).join('');
   const meterBox = $('#sys-meters');
-  if (meterBox._html !== metersHtml) {
-    meterBox._html = metersHtml;
-    meterBox.innerHTML = metersHtml;
+  const sigMeters = meters.map((m) => m.label).join('|');
+  if (meterBox._sig !== sigMeters || meterBox.children.length !== meters.length) {
+    meterBox._sig = sigMeters;
+    const frag = document.createDocumentFragment();
+    for (const m of meters) {
+      const p = Math.max(0, Math.min(100, Number(m.pct) || 0));
+      const tone = m.sev === 'crit' ? 'bad' : m.sev === 'warn' ? 'warn' : '';
+      const card = el('div', 'sys-meter');
+      const head = el('div', 'sys-mhead');
+      const lbl = el('span', '', m.label);
+      const val = el('b', tone, m.value);
+      head.append(lbl, val);
+      const bar = el('div', 'bar');
+      const fill = el('i', tone);
+      fill.style.width = `${p.toFixed(1)}%`;
+      bar.append(fill);
+      card.append(head, bar);
+      card._parts = { val, fill };
+      frag.append(card);
+    }
+    meterBox.replaceChildren(frag);
+  } else {
+    meters.forEach((m, i) => {
+      const parts = meterBox.children[i] && meterBox.children[i]._parts;
+      if (!parts) return;
+      const p = Math.max(0, Math.min(100, Number(m.pct) || 0));
+      const tone = m.sev === 'crit' ? 'bad' : m.sev === 'warn' ? 'warn' : '';
+      if (parts.val.textContent !== m.value) parts.val.textContent = m.value;
+      if (parts.val.className !== tone) parts.val.className = tone;
+      if (parts.fill.className !== tone) parts.fill.className = tone;
+      const w = `${p.toFixed(1)}%`;
+      if (parts.fill.style.width !== w) parts.fill.style.width = w;
+    });
   }
 
   const alerts = Array.isArray(d.alerts) ? d.alerts : [];
@@ -298,34 +361,59 @@ function hourlyShares(nodes) {
   return vals.map((v) => (total > 0 ? +((v / total) * 100).toFixed(1) : 0));
 }
 
-/* ---------------- tabs ---------------- */
+/* ---------------- tabs & monitor collapse ---------------- */
 
-$$('#tabs button').forEach((b) => b.addEventListener('click', () => {
-  $$('#tabs button').forEach((x) => x.classList.toggle('on', x === b));
-  $$('.tab').forEach((t) => t.classList.toggle('on', t.id === `tab-${b.dataset.tab}`));
-  if (b.dataset.tab === 'curve') {
-    if (!curveNodes.length) newCurve();
-    loadCurves();
-    drawEditor();
+function setSysExpanded(open, persist = true) {
+  const details = $('#sys-details');
+  const btn = $('#sys-toggle');
+  if (details) details.classList.toggle('hidden', !open);
+  if (btn) btn.textContent = open ? '收起详情' : '展开详情';
+  if (persist) {
+    try { localStorage.setItem('ctvsig_sys_open', open ? '1' : '0'); } catch {}
   }
-  if (b.dataset.tab === 'stats') loadStatsTable();
-}));
+}
+
+setSysExpanded((() => {
+  try { return localStorage.getItem('ctvsig_sys_open') === '1'; } catch { return false; }
+})(), false);
+
+$('#sys-toggle').addEventListener('click', () => {
+  setSysExpanded($('#sys-details').classList.contains('hidden'));
+});
+
+$('#sysbar').addEventListener('click', () => {
+  if (!$('#tab-run').classList.contains('on')) switchTab('run');
+  setSysExpanded(true);
+  $('#sys-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+
+$$('#tabs button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
 /* ---------------- boot ---------------- */
 
 async function boot() {
-  meta = await api('/api/meta');
+  const [metaData, appsData, presetsData, curvesData, runsData, sysData] = await Promise.all([
+    api('/api/meta'),
+    api('/api/app-templates'),
+    api('/api/presets'),
+    api('/api/curves'),
+    api('/api/runs?brief=1&limit=200'),
+    api('/api/system').catch(() => null),
+  ]);
+  meta = metaData;
   fillGeos();
   applyLimits();
   drawer.renderFields('');
   fillTzOptions();
-  await loadAppTemplates();
-  await loadPresets();
-  await loadCurves();
-  await refreshRunOptions();
-  await loadRuns();
-  await loadSystem();
-  $('#live').classList.add('on');
+  applyAppTemplatesData(appsData.rows, { skipRefresh: true });
+  applyPresetsData(presetsData, { skipRefresh: true });
+  applyCurvesData(curvesData.rows, { skipRefresh: true });
+  refreshRunOptions();
+  lastRuns = runsData.rows || [];
+  lastRunsSig = runsSignature(lastRuns);
+  renderRunsTable(lastRuns);
+  if (sysData) renderSystem(sysData);
+  if (sseConnected) $('#live').classList.add('on');
 }
 
 /** Server-side limits drive the form: the count box accepts exactly what the
@@ -423,15 +511,16 @@ function fillTzOptions() {
 const ARM_TEXT = { ctv: 'CTV 曝光（电视）', vta: 'VTA 曝光（手机）', cta: 'CTA 点击（手机）' };
 const ARM_ORDER = ['ctv', 'vta', 'cta'];
 
-async function loadAppTemplates() {
-  appTemplates = (await api('/api/app-templates')).rows;
+function applyAppTemplatesData(rows, { skipRefresh = false } = {}) {
+  appTemplates = rows || [];
   $('#app-count').textContent = `${appTemplates.length} 个应用`;
   const sel = $('#app-list');
-  sel.innerHTML = '';
+  const frag = document.createDocumentFragment();
   for (const a of appTemplates) {
     const tags = (a.armList || []).map((x) => x.toUpperCase()).join('/');
-    sel.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'}`), { value: a.id }));
+    frag.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'}`), { value: a.id }));
   }
+  sel.replaceChildren(frag);
   if (appTemplates.length) {
     const keep = appTemplates.find((a) => a.id === (currentApp && currentApp.id)) || appTemplates[0];
     sel.value = keep.id;
@@ -440,7 +529,12 @@ async function loadAppTemplates() {
     currentApp = null;
     renderApp({ name: '', app: {}, arms: {}, promotions: [] });
   }
-  refreshRunOptions();
+  if (!skipRefresh) refreshRunOptions();
+}
+
+async function loadAppTemplates(opts = {}) {
+  const data = await api('/api/app-templates');
+  applyAppTemplatesData(data.rows, opts);
 }
 
 /** Work on a deep copy so an unsaved edit never leaks into the run form. */
@@ -501,7 +595,8 @@ function localProfile(a, arm) {
 function armCard(a, arm) {
   const raw = (a.arms && a.arms[arm]) || null;
   const profile = (a.armProfiles || []).find((p) => p.arm === arm) || null;
-  const card = el('div', `arm-card${raw && raw.enabled === false ? ' disabled' : ''}`);
+  const isEditing = Boolean(currentArmEdit && currentArmEdit.appId === a.id && currentArmEdit.arm === arm);
+  const card = el('div', `arm-card${raw && raw.enabled === false ? ' disabled' : ''}${isEditing ? ' active-arm' : ''}`);
   const head = el('div', 'row between');
   head.append(el('h4', '', ARM_TEXT[arm]));
   const chk = el('input');
@@ -555,7 +650,11 @@ function armCard(a, arm) {
     card.append(el('div', `arm-meta${profile.verified ? '' : ' warn'}`, bits.join(' · ')));
   }
   const btn = el('button', 'mini', '编辑请求');
-  btn.addEventListener('click', () => openArmEditor(a, arm));
+  btn.addEventListener('click', () => {
+    openArmEditor(a, arm);
+    renderApp(a);
+    $('#tpl-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
   card.append(btn);
   return card;
 }
@@ -927,7 +1026,7 @@ $('#app-pid-even').addEventListener('click', () => {
   evenPool(currentApp.pids);
   renderApp(currentApp);
 });
-$('#app-save').addEventListener('click', async () => {
+$('#app-save').addEventListener('click', () => withBusy($('#app-save'), async () => {
   const msg = $('#app-msg');
   if (!currentApp) return;
   // read the identity fields from the form into the draft first, so a name
@@ -963,18 +1062,19 @@ $('#app-save').addEventListener('click', async () => {
   };
   try {
     const out = await api('/api/app-templates', { method: 'POST', body });
+    fillCache.clear();
     msg.textContent = '已保存';
     msg.className = 'msg good';
-    await loadAppTemplates();
+    await loadAppTemplates({ skipRefresh: true });
     currentApp = JSON.parse(JSON.stringify(out.row));
     renderApp(currentApp);
-    await refreshRunOptions();
+    refreshRunOptions();
   } catch (err) {
     msg.textContent = err.message;
     msg.className = 'msg bad';
   }
-});
-$('#app-preview').addEventListener('click', async () => {
+}));
+$('#app-preview').addEventListener('click', () => withBusy($('#app-preview'), async () => {
   const pre = $('#app-preview-out');
   if (!currentApp) return;
   pre.classList.remove('hidden');
@@ -989,11 +1089,11 @@ $('#app-preview').addEventListener('click', async () => {
   } catch (err) {
     pre.textContent = err.message;
   }
-});
+}));
 
 /** Real one-shot send per arm: an unverified arm must be probed before a task
  * relies on it, and a combined probe would hide which arm answered. */
-$$('.app-probe').forEach((btn) => btn.addEventListener('click', async () => {
+$$('.app-probe').forEach((btn) => btn.addEventListener('click', () => withBusy(btn, async () => {
   const pre = $('#app-preview-out');
   const msg = $('#app-msg');
   if (!currentApp) return;
@@ -1022,44 +1122,78 @@ $$('.app-probe').forEach((btn) => btn.addEventListener('click', async () => {
     msg.textContent = err.message;
     msg.className = 'msg bad';
   }
-}));
+})));
 
-async function loadFill() {
+let fillTimer = 0;
+async function loadFill({ immediate = false } = {}) {
   const box = $('#run-fill');
   const id = $('#run-template').value;
   if (!id || !id.startsWith('app:')) {
     box.innerHTML = '';
     return;
   }
-  const seq = ++fillSeq;
+  const app = selectedApp();
   const first = readGeos()[0];
   const cc = first && first.cc !== 'ALL' ? first.cc : null; // `all` previews on a random country
-  box.innerHTML = '<p class="hint">预览中…</p>';
-  let data;
-  try {
-    data = await api(`/api/app-templates/${encodeURIComponent(id.slice(4))}/app-preview`, { method: 'POST', body: { cc } });
-  } catch (err) {
-    if (seq === fillSeq) box.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  // Collapsed by default: avoid burning a POST /app-preview on initial page load
+  if (!fillOpen) {
+    renderAppFillShell(box, app, cc);
     return;
   }
-  if (seq !== fillSeq) return; // a newer selection already ran
-  renderAppFill(box, data, cc);
+  const cacheKey = `${id}|${cc || ''}`;
+  if (fillCache.has(cacheKey)) {
+    renderAppFill(box, fillCache.get(cacheKey), cc);
+    return;
+  }
+  const seq = ++fillSeq;
+  const runFetch = async () => {
+    let data;
+    try {
+      data = await api(`/api/app-templates/${encodeURIComponent(id.slice(4))}/app-preview`, { method: 'POST', body: { cc } });
+      fillCache.set(cacheKey, data);
+    } catch (err) {
+      if (seq === fillSeq) box.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+      return;
+    }
+    if (seq !== fillSeq) return; // a newer selection already ran
+    renderAppFill(box, data, cc);
+  };
+  if (immediate) {
+    box.innerHTML = '<p class="hint">预览加载中…</p>';
+    return runFetch();
+  }
+  clearTimeout(fillTimer);
+  fillTimer = setTimeout(runFetch, 200);
+}
+
+function renderAppFillShell(box, app, cc) {
+  const armsCount = app ? (app.armList || []).length : 0;
+  const head = el('div', 'fill-head');
+  head.append(el('b', '', `请求样本预览 · ${app?.name || '应用'}（${armsCount} 个信号臂）`));
+  head.append(el('span', 'meta', `样本地区 ${cc || '按密度随机'}`));
+  const toggle = el('button', 'mini', '展开预览');
+  toggle.type = 'button';
+  toggle.addEventListener('click', () => {
+    fillOpen = true;
+    loadFill({ immediate: true });
+  });
+  head.append(toggle);
+  box.replaceChildren(head);
 }
 
 /** App fill: one section per enabled arm, each a real rendered URL. */
 function renderAppFill(box, data, cc) {
-  box.innerHTML = '';
   const head = el('div', 'fill-head');
   head.append(el('b', '', `应用「${data.app?.name || ''}」· ${(data.arms || []).length} 个信号臂样本`));
   head.append(el('span', 'meta', `样本身份 ${cc || '按密度随机'}`));
-  const toggle = el('button', 'mini', '收起');
-  head.append(toggle);
-  const body = el('div', 'fill-body');
+  const toggle = el('button', 'mini', fillOpen ? '收起' : '展开预览');
+  toggle.type = 'button';
+  const body = el('div', `fill-body${fillOpen ? '' : ' hidden'}`);
   toggle.addEventListener('click', () => {
-    const off = body.classList.toggle('hidden');
-    toggle.textContent = off ? '展开' : '收起';
+    fillOpen = !body.classList.toggle('hidden');
+    toggle.textContent = fillOpen ? '收起' : '展开预览';
   });
-  box.append(head, body);
+  head.append(toggle);
   for (const a of data.arms || []) {
     const sec = el('div', 'arm-section');
     const shell = a.shell ? ` · ${a.shell}${a.osFallback ? '（回落到该国现有外壳）' : ''}` : '';
@@ -1073,6 +1207,7 @@ function renderAppFill(box, data, cc) {
     }
     body.append(sec);
   }
+  box.replaceChildren(head, body);
 }
 
 const readList = (text) => String(text || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -1148,7 +1283,7 @@ $('#tpl-save').addEventListener('click', async () => {
   }
 });
 
-$('#tpl-preview-btn').addEventListener('click', async () => {
+$('#tpl-preview-btn').addEventListener('click', () => withBusy($('#tpl-preview-btn'), async () => {
   if (!currentArmEdit || !currentApp) return toast('先在应用卡片的某个臂上点「编辑请求」', true);
   const pre = $('#tpl-preview');
   pre.textContent = '渲染中…';
@@ -1178,9 +1313,9 @@ $('#tpl-preview-btn').addEventListener('click', async () => {
   } catch (err) {
     pre.textContent = err.message;
   }
-});
+}));
 
-$('#tpl-probe').addEventListener('click', async () => {
+$('#tpl-probe').addEventListener('click', () => withBusy($('#tpl-probe'), async () => {
   if (!currentArmEdit || !currentApp) return toast('先在应用卡片的某个臂上点「编辑请求」', true);
   const pre = $('#tpl-probe-out');
   pre.textContent = '发送中…';
@@ -1199,7 +1334,7 @@ $('#tpl-probe').addEventListener('click', async () => {
   } catch (err) {
     pre.textContent = err.message;
   }
-});
+}));
 
 /* ---------------- field drawer ---------------- */
 
@@ -1207,16 +1342,21 @@ const drawer = {
   fields: [],
   renderFields(filter) {
     const host = $('#field-list');
-    host.innerHTML = '';
-    if (!meta.fields) return;
+    if (!meta.fields) {
+      host.replaceChildren();
+      return;
+    }
     const needle = (filter || '').toLowerCase();
+    const frag = document.createDocumentFragment();
     for (const f of meta.fields) {
       if (needle && !`${f.key} ${f.header || ''} ${f.sample}`.toLowerCase().includes(needle)) continue;
       const b = el('button', f.header ? 'hdr' : '', f.key);
+      b.type = 'button';
       b.title = `${f.sample}${f.header ? `\n头：${f.header}` : ''}`;
       b.addEventListener('click', () => insert(`{{${f.key}}}`));
-      host.append(b);
+      frag.append(b);
     }
+    host.replaceChildren(frag);
   },
 };
 
@@ -1236,11 +1376,11 @@ $('#field-search').addEventListener('input', (e) => drawer.renderFields(e.target
 let curveNodes = []; // current editing buffer: [[h,w,b],...]
 let currentCurve = null; // the saved curve being edited, null = unsaved
 
-async function loadCurves() {
-  curves = (await api('/api/curves')).rows;
+function applyCurvesData(rows, { skipRefresh = false } = {}) {
+  curves = rows || [];
   $('#curve-count').textContent = `${curves.length} 条`;
   const body = $('#curve-tbl tbody');
-  body.innerHTML = '';
+  const frag = document.createDocumentFragment();
   for (const c of curves) {
     const tr = el('tr');
     const nameTd = el('td');
@@ -1261,14 +1401,19 @@ async function loadCurves() {
       await api(`/api/curves/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
       toast('已删除曲线');
       loadCurves();
-      refreshRunOptions();
     });
-    const td = el('td');
+    const td = el('td', 'actions-cell');
     td.append(edit, ' ', use, ' ', del);
     tr.append(nameTd, el('td', '', c.tz || '跟随地区'), el('td', '', shapeText(c.nodes)), el('td', '', fmtDate(c.updatedAt)), td);
-    body.append(tr);
+    frag.append(tr);
   }
-  refreshRunOptions();
+  body.replaceChildren(frag);
+  if (!skipRefresh) refreshRunOptions();
+}
+
+async function loadCurves(opts = {}) {
+  const data = await api('/api/curves');
+  applyCurvesData(data.rows, opts);
 }
 
 function shapeText(nodes) {
@@ -1326,8 +1471,7 @@ function useCurveForTask(c) {
   const opt = [...sel.options].find((o) => o.value === c.id);
   if (!opt) return toast('曲线列表未刷新', true);
   sel.value = c.id;
-  $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'run'));
-  $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-run'));
+  switchTab('run');
   refreshCurvePreview();
   toast(`已选择曲线「${c.name}」`);
 }
@@ -1338,6 +1482,8 @@ function useCurveForTask(c) {
 const EDIT = { h: 230 };
 let curveSelected = 0;
 let dragIndex = null;
+let editorRaf = 0;
+let handleEls = [];
 
 /** Metrics only — never touches canvas size (resizing clears the bitmap). */
 function editorMetrics() {
@@ -1349,41 +1495,75 @@ function editorMetrics() {
   return { w, plotW, plotH, x: (hh) => pad.l + (hh / 24) * plotW, y: (v) => pad.t + (1 - v) * plotH };
 }
 
-function drawEditor() {
+function drawEditorCanvas() {
   if (!curveNodes.length) return;
   const canvas = $('#curve-canvas');
   const { w, x, y } = editorMetrics();
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = w * dpr;
-  canvas.height = EDIT.h * dpr;
+  const needW = Math.round(w * dpr);
+  const needH = Math.round(EDIT.h * dpr);
+  if (canvas.width !== needW || canvas.height !== needH) {
+    canvas.width = needW;
+    canvas.height = needH;
+  }
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  // the curve is drawn by the same renderer as every task chart (dense 0..24
-  // samples over the same axis, 0..100% density), so the editor and the plan
-  // look alike regardless of which surface is showing
   const shape = curveShape(curveNodes);
   drawCurveChart(ctx, w, EDIT.h, { shape, mode: 'density', yMax: 1 });
-  // handles
   curveNodes.forEach((n, i) => {
     const px = x(n[0]);
     const py = y(Math.max(0, Math.min(1, n[1])));
     ctx.beginPath();
     ctx.arc(px, py, i === curveSelected ? 6 : 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = i === curveSelected ? '#4ea1ff' : '#d7e0ea';
-    ctx.strokeStyle = '#4ea1ff';
+    ctx.fillStyle = i === curveSelected ? '#4f9cff' : '#e2e8f0';
+    ctx.strokeStyle = '#4f9cff';
     ctx.lineWidth = 2;
     ctx.fill();
     ctx.stroke();
   });
-  syncEditorFields();
 }
 
-function syncEditorFields() {
-  const sel = $('#curve-node');
-  sel.innerHTML = '';
-  curveNodes.forEach((n, i) => {
-    sel.append(Object.assign(el('option', '', `${n[0].toFixed(2)} 时`), { value: String(i) }));
+function scheduleEditorCanvas() {
+  if (editorRaf) return;
+  editorRaf = requestAnimationFrame(() => {
+    editorRaf = 0;
+    drawEditorCanvas();
   });
+}
+
+function drawEditor() {
+  if (!curveNodes.length) return;
+  drawEditorCanvas();
+  syncEditorFields({ rebuildHandles: true });
+}
+
+function formatHourClock(hh) {
+  const h = Math.floor(hh);
+  const m = Math.round((hh - h) * 60);
+  return `${String(m >= 60 ? h + 1 : h).padStart(2, '0')}:${String(m >= 60 ? 0 : m).padStart(2, '0')}`;
+}
+
+function showCurveTooltip(px, py, node) {
+  const tip = $('#curve-tooltip');
+  if (!tip || !node) return;
+  tip.textContent = `${formatHourClock(node[0])} · 权重 ${node[1].toFixed(2)}`;
+  tip.style.left = `${px}px`;
+  tip.style.top = `${py}px`;
+  tip.classList.remove('hidden');
+}
+
+function hideCurveTooltip() {
+  const tip = $('#curve-tooltip');
+  if (tip) tip.classList.add('hidden');
+}
+
+function syncEditorFields({ rebuildHandles = true } = {}) {
+  const sel = $('#curve-node');
+  const nodeFrag = document.createDocumentFragment();
+  curveNodes.forEach((n, i) => {
+    nodeFrag.append(Object.assign(el('option', '', `${n[0].toFixed(2)} 时`), { value: String(i) }));
+  });
+  sel.replaceChildren(nodeFrag);
   sel.value = String(Math.min(curveSelected, curveNodes.length - 1));
   const i = Math.min(Math.max(0, curveSelected), curveNodes.length - 1);
   const n = curveNodes[i];
@@ -1391,59 +1571,83 @@ function syncEditorFields() {
   $('#curve-weight').value = n[1].toFixed(2);
   $('#curve-bend').value = String(n[2]);
   $('#curve-bend').disabled = i === curveNodes.length - 1;
-  // pointer overlay: same CSS-pixel space as the drawing
-  const host = $('#curve-points');
-  host.innerHTML = '';
-  host.style.height = `${EDIT.h}px`;
+
   const { x, y } = editorMetrics();
-  curveNodes.forEach((nn, idx) => {
-    const btn = el('button', 'curve-point');
-    btn.type = 'button';
-    btn.style.left = `${x(nn[0])}px`;
-    btn.style.top = `${y(Math.max(0, Math.min(1, nn[1])))}px`;
-    btn.title = `${nn[0].toFixed(2)} 时 · 权重 ${nn[1].toFixed(2)}`;
-    if (idx === curveSelected) btn.classList.add('sel');
-    btn.addEventListener('pointerdown', (ev) => {
-      ev.preventDefault();
-      curveSelected = idx;
-      dragIndex = idx;
-      btn.setPointerCapture(ev.pointerId);
-      drawEditor();
+  if (rebuildHandles) {
+    const host = $('#curve-points');
+    host.style.height = `${EDIT.h}px`;
+    const hFrag = document.createDocumentFragment();
+    handleEls = [];
+    curveNodes.forEach((nn, idx) => {
+      const btn = el('button', 'curve-point');
+      btn.type = 'button';
+      btn.style.left = `${x(nn[0])}px`;
+      btn.style.top = `${y(Math.max(0, Math.min(1, nn[1])))}px`;
+      btn.title = `${nn[0].toFixed(2)} 时 · 权重 ${nn[1].toFixed(2)}`;
+      if (idx === curveSelected) btn.classList.add('sel');
+      btn.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault();
+        curveSelected = idx;
+        dragIndex = idx;
+        btn.setPointerCapture(ev.pointerId);
+        handleEls.forEach((b, k) => b.classList.toggle('sel', k === idx));
+        const cur = curveNodes[idx];
+        showCurveTooltip(x(cur[0]), y(cur[1]), cur);
+        drawEditorCanvas();
+        $('#curve-node').value = String(idx);
+        $('#curve-weight').value = cur[1].toFixed(2);
+        $('#curve-bend').value = String(cur[2]);
+        $('#curve-bend').disabled = idx === curveNodes.length - 1;
+      });
+      btn.addEventListener('pointermove', (ev) => {
+        if (dragIndex !== idx) return;
+        const g = editorMetrics();
+        const rect = $('#curve-canvas').getBoundingClientRect();
+        const px = ev.clientX - rect.left;
+        const py = ev.clientY - rect.top;
+        const hh = Math.max(0, Math.min(24, ((px - CHART.pad.l) / g.plotW) * 24));
+        const v = Math.max(0, Math.min(1, 1 - (py - CHART.pad.t) / g.plotH));
+        const nn2 = curveNodes[idx];
+        nn2[1] = +v.toFixed(3);
+        if (idx > 0 && idx < curveNodes.length - 1) {
+          nn2[0] = +Math.max(curveNodes[idx - 1][0] + 0.01, Math.min(curveNodes[idx + 1][0] - 0.01, hh)).toFixed(2);
+        }
+        const nx = g.x(nn2[0]);
+        const ny = g.y(nn2[1]);
+        btn.style.left = `${nx}px`;
+        btn.style.top = `${ny}px`;
+        btn.title = `${nn2[0].toFixed(2)} 时 · 权重 ${nn2[1].toFixed(2)}`;
+        $('#curve-weight').value = nn2[1].toFixed(2);
+        showCurveTooltip(nx, ny, nn2);
+        scheduleEditorCanvas();
+      });
+      const stop = () => {
+        if (dragIndex === idx) {
+          dragIndex = null;
+          hideCurveTooltip();
+          syncEditorFields({ rebuildHandles: false });
+        }
+      };
+      btn.addEventListener('pointerup', stop);
+      btn.addEventListener('pointercancel', stop);
+      btn.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault();
+        removeNode(idx);
+      });
+      handleEls.push(btn);
+      hFrag.append(btn);
     });
-    btn.addEventListener('pointermove', (ev) => {
-      if (dragIndex !== idx) return;
-      const g = editorMetrics();
-      const rect = $('#curve-canvas').getBoundingClientRect();
-      const px = ev.clientX - rect.left;
-      const py = ev.clientY - rect.top;
-      const hh = Math.max(0, Math.min(24, ((px - CHART.pad.l) / g.plotW) * 24));
-      const v = Math.max(0, Math.min(1, 1 - (py - CHART.pad.t) / g.plotH));
-      const nn2 = curveNodes[idx];
-      nn2[1] = +v.toFixed(3);
-      if (idx > 0 && idx < curveNodes.length - 1) {
-        nn2[0] = +Math.max(curveNodes[idx - 1][0] + 0.01, Math.min(curveNodes[idx + 1][0] - 0.01, hh)).toFixed(2);
-      }
-      drawEditor();
-    });
-    const stop = () => {
-      if (dragIndex === idx) dragIndex = null;
-    };
-    btn.addEventListener('pointerup', stop);
-    btn.addEventListener('pointercancel', stop);
-    btn.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      removeNode(idx);
-    });
-    host.append(btn);
-  });
+    host.replaceChildren(hFrag);
+  }
   const shares = hourlyShares(curveNodes);
   const grid = $('#curve-shares');
-  grid.innerHTML = '';
+  const sFrag = document.createDocumentFragment();
   shares.forEach((s, h) => {
     const cell = el('span');
     cell.innerHTML = `${h}:00 <b>${s.toFixed(1)}%</b>`;
-    grid.append(cell);
+    sFrag.append(cell);
   });
+  grid.replaceChildren(sFrag);
 }
 
 function removeNode(i) {
@@ -1490,7 +1694,7 @@ $('#curve-bend').addEventListener('input', (e) => {
 });
 $('#curve-delnode').addEventListener('click', () => removeNode(curveSelected));
 
-$('#curve-save').addEventListener('click', async () => {
+$('#curve-save').addEventListener('click', () => withBusy($('#curve-save'), async () => {
   const msg = $('#curve-msg');
   try {
     const out = await api('/api/curves', {
@@ -1510,7 +1714,7 @@ $('#curve-save').addEventListener('click', async () => {
     msg.textContent = err.message;
     msg.className = 'msg bad';
   }
-});
+}));
 
 $('#curve-new').addEventListener('click', newCurve);
 
@@ -1531,12 +1735,11 @@ $('#curve-refresh').addEventListener('click', () => loadCurves());
 
 /* ---------------- built-in strategy curves ---------------- */
 
-async function loadPresets() {
-  const data = await api('/api/presets');
-  presets = data.rows;
-  $('#preset-src').textContent = `数据源：${data.source}`;
+function applyPresetsData(data, { skipRefresh = false } = {}) {
+  presets = (data && data.rows) || [];
+  $('#preset-src').textContent = `数据源：${(data && data.source) || ''}`;
   const body = $('#preset-tbl tbody');
-  body.innerHTML = '';
+  const frag = document.createDocumentFragment();
   for (const p of presets) {
     const nameTd = el('td');
     nameTd.append(el('span', '', p.name), ' ');
@@ -1547,19 +1750,20 @@ async function loadPresets() {
     nameTd.append(spark);
     const use = el('button', 'mini', '用于任务');
     use.addEventListener('click', () => usePresetForTask(p));
-    const td = el('td');
+    const td = el('td', 'actions-cell');
     td.append(use);
-    trAppend(body, nameTd, el('td', '', `${p.tz} · ${p.desc}`), td);
+    const tr = el('tr');
+    tr.append(nameTd, el('td', '', `${p.tz} · ${p.desc}`), td);
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
   // keep the run select in step with the fetched catalog
-  if ($('#run-curve')) refreshRunOptions();
+  if (!skipRefresh && $('#run-curve')) refreshRunOptions();
 }
 
-function trAppend(body, ...cells) {
-  const tr = el('tr');
-  tr.append(...cells);
-  body.append(tr);
-  return tr;
+async function loadPresets(opts = {}) {
+  const data = await api('/api/presets');
+  applyPresetsData(data, opts);
 }
 
 function usePresetForTask(p) {
@@ -1567,8 +1771,7 @@ function usePresetForTask(p) {
   const opt = [...sel.options].find((o) => o.value === p.id);
   if (!opt) return toast('内置曲线列表未刷新', true);
   sel.value = p.id;
-  $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'run'));
-  $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-run'));
+  switchTab('run');
   refreshCurvePreview();
   toast(`已选择内置曲线「${p.name}」`);
 }
@@ -1955,7 +2158,18 @@ $('#mix-pid-all').addEventListener('click', () => {
 });
 
 let previewSeq = 0;
-async function refreshCurvePreview() {
+let previewTimer = 0;
+let lastPreviewQuery = '';
+let lastPreviewData = null;
+
+function refreshCurvePreview(immediate = false) {
+  clearTimeout(previewTimer);
+  const run = () => doRefreshCurvePreview();
+  if (immediate) return run();
+  previewTimer = setTimeout(run, 180);
+}
+
+async function doRefreshCurvePreview() {
   const sel = $('#run-curve').value;
   const canvas = $('#run-curve-canvas');
   const note = $('#run-curve-note');
@@ -1982,7 +2196,7 @@ async function refreshCurvePreview() {
       now,
       series: [
         { values: expect, color: '#9fc3e8', dashed: true },
-        { values: bins, color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
+        { values: bins, color: '#4f9cff', fill: 'rgba(79,156,255,.16)' },
       ],
       mode: 'count',
     });
@@ -2003,9 +2217,12 @@ async function refreshCurvePreview() {
   const q = new URLSearchParams({ geos, count: String(count), days: String(days), noise: String(Math.min(1, noisePct / 100)) });
   if (sel !== 'local' && presets.some((p) => p.id === sel)) q.set('preset', sel);
   else if (sel !== 'local') q.set('curve', sel);
+  const qs = q.toString();
   try {
-    const data = await api(`/api/schedule?${q.toString()}`);
+    const data = qs === lastPreviewQuery && lastPreviewData ? lastPreviewData : await api(`/api/schedule?${qs}`);
     if (seq !== previewSeq) return;
+    lastPreviewQuery = qs;
+    lastPreviewData = data;
     let label;
     if (sel === 'local') label = `按涉入国家当地作息`;
     else if (presets.some((p) => p.id === sel)) label = `内置「${presets.find((p) => p.id === sel).name}」`;
@@ -2286,6 +2503,7 @@ function renderLive() {
   const host = $('#live-tasks');
   const ids = [...liveRuns.keys()].filter((id) => isLive(liveRuns.get(id).run.state));
   $('#live-count').textContent = String(ids.length);
+  updateLiveBadge(ids.length);
   $('#live-empty').classList.toggle('hidden', ids.length > 0);
   for (const child of [...host.children]) {
     if (!ids.includes(child.dataset.id)) child.remove();
@@ -2307,7 +2525,7 @@ function buildLiveCard(id) {
   const head = el('div', 'row between');
   const title = el('b', '', '');
   head.append(title);
-  const actions = el('div', 'row');
+  const actions = el('div', 'row tight');
   const stop = el('button', 'mini', '停止');
   stop.addEventListener('click', async () => {
     await api(`/api/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} });
@@ -2315,8 +2533,7 @@ function buildLiveCard(id) {
   });
   const detail = el('button', 'mini', '详情');
   detail.addEventListener('click', () => {
-    $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'stats'));
-    $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-stats'));
+    switchTab('stats');
     openDetail(id);
   });
   actions.append(stop, detail);
@@ -2453,20 +2670,19 @@ function updateLiveCard(card, entry) {
       : '';
     if (ui.armLine.textContent !== armText) ui.armLine.textContent = armText;
   }
-  // stream: newest first. Only rebuild when the head item changed; dropping the
-  // oldest row alone is handled by removing the tail instead of a full redraw.
+  // stream: newest first. Prepend only fresh head items and trim tail without rebuilding.
   const want = entry.stream;
   if (ui.stream._n !== want.length || ui.stream._first !== want[0]) {
-    const last = ui.stream.lastElementChild;
-    if (ui.stream._first !== want[0] || !last) {
-      ui.stream.textContent = '';
-      for (const item of want) ui.stream.append(streamRow(item));
-    } else {
-      // an item was prepended: build only the newest ones, drop the overflow
-      const added = want.findIndex((it) => it === ui.stream._first);
-      const fresh = added > 0 ? want.slice(0, added) : [];
-      for (let k = fresh.length - 1; k >= 0; k--) ui.stream.prepend(streamRow(fresh[k]));
+    const idx = ui.stream._first ? want.indexOf(ui.stream._first) : -1;
+    if (idx > 0 && ui.stream.lastElementChild) {
+      const frag = document.createDocumentFragment();
+      for (let k = 0; k < idx; k++) frag.append(streamRow(want[k]));
+      ui.stream.prepend(frag);
       while (ui.stream.children.length > want.length) ui.stream.lastElementChild.remove();
+    } else if (idx !== 0 || ui.stream.children.length !== want.length) {
+      const frag = document.createDocumentFragment();
+      for (const item of want) frag.append(streamRow(item));
+      ui.stream.replaceChildren(frag);
     }
     ui.stream._n = want.length;
     ui.stream._first = want[0];
@@ -2537,18 +2753,36 @@ let lastRuns = [];
 let lastRunsSig = '';
 let lastStatsSig = '';
 
+const runsSignature = (rows) => JSON.stringify((rows || []).map((r) => [r.id, r.state, r.stats.done, r.stats.sent, r.stats.failed, r.stats.error, r.resumable, r.stats.total]));
+
+function stateBadge(state) {
+  const s = state || 'unknown';
+  return el('span', `state-badge st-${s}`, STATE_TEXT[s] || s);
+}
+
+function filterRunsList(rows, searchVal, stateVal) {
+  const q = String(searchVal || '').trim().toLowerCase();
+  const st = String(stateVal || '');
+  return (rows || []).filter((r) => {
+    if (st === 'live' && !isLive(r.state)) return false;
+    if (st && st !== 'live' && r.state !== st) return false;
+    if (!q) return true;
+    const hay = `${r.id} ${r.name || ''} ${r.templateName || ''} ${geoLabel(r.def)}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
 async function loadRuns() {
-  const data = await api('/api/runs');
-  lastRuns = data.rows;
-  // skip the whole DOM rebuild when the snapshot is unchanged (the 4 s poll
-  // would otherwise reflow up to 60 rows for nothing)
-  const sig = JSON.stringify(data.rows.map((r) => [r.id, r.state, r.stats.done, r.stats.sent, r.stats.failed, r.stats.error, r.resumable, r.stats.total]));
+  const data = await api('/api/runs?brief=1&limit=200');
+  lastRuns = data.rows || [];
+  const sig = runsSignature(lastRuns);
   if (sig === lastRunsSig) {
-    syncLiveFromRows(data.rows);
+    syncLiveFromRows(lastRuns);
     return;
   }
   lastRunsSig = sig;
-  renderRunsTable(data.rows);
+  renderRunsTable(lastRuns);
+  if ($('#tab-stats').classList.contains('on')) renderStatsTable(lastRuns);
 }
 
 /** Refresh live-card state from a fresh snapshot without touching the table. */
@@ -2566,43 +2800,69 @@ function syncLiveFromRows(rows) {
 /** Render the "全部任务" table from a run snapshot. */
 function renderRunsTable(rows) {
   const body = $('#runs-tbl tbody');
-  body.innerHTML = '';
-  for (const r of rows.slice(0, 60)) {
+  const filtered = filterRunsList(rows, $('#runs-search')?.value, $('#runs-state-filter')?.value);
+  $('#runs-count').textContent = `${filtered.length}${filtered.length !== rows.length ? `/${rows.length}` : ''} 条`;
+  const shown = filtered.slice(0, runsLimitShown);
+  const frag = document.createDocumentFragment();
+  if (!shown.length) {
+    const tr = el('tr');
+    const td = el('td', 'hint', rows.length ? '没有匹配的任务' : '暂无任务记录');
+    td.colSpan = 8;
+    tr.append(td);
+    frag.append(tr);
+  }
+  for (const r of shown) {
     const tr = el('tr');
     const name = r.name || r.templateName || r.templateId;
+    const done = (r.stats.done || 0) + (r.stats.skipped || 0);
+    const total = Math.max(1, r.stats.total || 0);
+    const progPct = Math.min(100, Math.round((done / total) * 100));
+    const progTd = el('td', 'prog-cell');
+    const progTxt = el('div', 'prog-text', `${done}/${r.stats.total}`);
+    const miniBar = el('div', 'mini-bar');
+    const barFill = el('i');
+    barFill.style.width = `${progPct}%`;
+    miniBar.append(barFill);
+    progTd.append(progTxt, miniBar);
+
+    const sfTd = el('td');
+    const okSpan = el('span', 's-ok', String(r.stats.sent));
+    const failSpan = el('span', 's-fail', String(r.stats.failed + r.stats.error));
+    sfTd.append(okSpan, ' / ', failSpan);
+
+    const stTd = el('td');
+    stTd.append(stateBadge(r.state));
+
+    const detail = el('button', 'mini', '详情');
+    detail.addEventListener('click', () => {
+      switchTab('stats');
+      openDetail(r.id);
+    });
+    const td = el('td', 'actions-cell');
+    td.append(detail, ' ', ...runMiniButtons(r));
     tr.append(
       el('td', '', fmtTime(r.startedAt)),
       el('td', '', name),
       el('td', '', r.templateName || r.templateId),
       el('td', '', geoLabel(r.def)),
-      el('td', '', `${(r.stats.done + r.stats.skipped)}/${r.stats.total}`),
-      el('td', '', ``),
-      el('td', '', STATE_TEXT[r.state] || r.state),
+      progTd,
+      sfTd,
+      stTd,
+      td,
     );
-    tr.children[5].innerHTML = `<span class="s-ok">${r.stats.sent}</span> / <span class="s-fail">${r.stats.failed + r.stats.error}</span>`;
-    const detail = el('button', 'mini', '详情');
-    detail.addEventListener('click', () => {
-      $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'stats'));      $$('.tab').forEach((t) => t.classList.toggle('on', t.id === 'tab-stats'));;
-      openDetail(r.id);
-    });
-    const td = el('td');
-    td.append(detail, ' ', ...runMiniButtons(r));
-    tr.append(td);
-    body.append(tr);
+    frag.append(tr);
   }
-  // keep the live cards in step: refresh known entries, add new live ones,
-  // drop entries for tasks that no longer exist
-  const known = new Set(rows.map((r) => r.id));
-  for (const id of [...liveRuns.keys()]) if (!known.has(id)) liveRuns.delete(id);
-  for (const r of rows) {
-    const en = liveRuns.get(r.id);
-    if (en) en.run = { ...en.run, ...r };
-    else if (isLive(r.state)) upsertLive(r);
+  body.replaceChildren(frag);
+  const moreBtn = $('#runs-more');
+  if (moreBtn) {
+    const left = filtered.length - shown.length;
+    moreBtn.classList.toggle('hidden', left <= 0);
+    if (left > 0) moreBtn.textContent = `显示更多（还有 ${left} 条）`;
   }
-  queueRender();
+  syncLiveFromRows(rows);
 }
 
-$('#run-start').addEventListener('click', async () => {
+$('#run-start').addEventListener('click', () => withBusy($('#run-start'), async () => {
   const curveSel = $('#run-curve').value;
   let curve;
   if (curveSel === 'local') {
@@ -2641,7 +2901,7 @@ $('#run-start').addEventListener('click', async () => {
   } catch (err) {
     toast(err.message, true);
   }
-});
+}));
 
 $('#run-template').addEventListener('change', () => {
   renderMixPanel();
@@ -2654,63 +2914,112 @@ $('#run-count').addEventListener('input', () => {
 $('#run-geo').addEventListener('change', () => addGeo($('#run-geo').value));
 $('#run-geos').addEventListener('change', () => {
   syncGeoPicker();
+  syncQuickChips();
   loadFill();
   refreshCurvePreview();
 });
-['#run-count', '#run-days', '#run-noise'].forEach((sel) => $(sel).addEventListener('change', refreshCurvePreview));
-$('#run-curve').addEventListener('change', refreshCurvePreview);
+['#run-count', '#run-days', '#run-noise'].forEach((sel) => $(sel).addEventListener('change', () => {
+  syncQuickChips();
+  refreshCurvePreview();
+}));
+$('#run-curve').addEventListener('change', () => refreshCurvePreview(true));
+
+function syncQuickChips() {
+  const curGeo = $('#run-geos').value.trim();
+  $$('#geo-quick .chip').forEach((b) => b.classList.toggle('on', b.dataset.geo === curGeo));
+  const curCnt = String(Number($('#run-count').value) || '');
+  $$('#count-quick .chip').forEach((b) => b.classList.toggle('on', b.dataset.count === curCnt));
+}
+$$('#geo-quick .chip').forEach((b) => b.addEventListener('click', () => {
+  addGeo(b.dataset.geo);
+  syncQuickChips();
+}));
+$$('#count-quick .chip').forEach((b) => b.addEventListener('click', () => {
+  const inp = $('#run-count');
+  const max = Number(inp.max) || Infinity;
+  inp.value = String(Math.min(max, Number(b.dataset.count) || 240));
+  syncQuickChips();
+  const app = selectedApp();
+  if (app) updateMixNote(app);
+  refreshCurvePreview(true);
+}));
+syncQuickChips();
+
+$('#runs-search').addEventListener('input', () => renderRunsTable(lastRuns));
+$('#runs-state-filter').addEventListener('change', () => renderRunsTable(lastRuns));
+$('#runs-more').addEventListener('click', () => {
+  runsLimitShown += 40;
+  renderRunsTable(lastRuns);
+});
 
 /* ================= stats: per-task ================= */
 
 async function loadStatsTable() {
-  const data = await api('/api/runs');
-  lastRuns = data.rows;
-  renderStatsTable(data.rows);
+  const data = await api('/api/runs?brief=1&limit=200');
+  lastRuns = data.rows || [];
+  renderStatsTable(lastRuns, true);
 }
 
 /** Render the stats table from a run snapshot (reuses the run page's fetch).
  * A signature guard keeps the 4 s poll from rebuilding identical rows. */
-function renderStatsTable(rows) {
-  const sig = JSON.stringify(rows.map((r) => [r.id, r.state, r.stats.done, r.stats.sent, r.stats.failed, r.stats.error, r.resumable, r.stats.total]));
-  if (sig === lastStatsSig) {
+function renderStatsTable(rows, force = false) {
+  const searchVal = $('#st-search')?.value || '';
+  const stateVal = $('#st-state-filter')?.value || '';
+  const sig = `${runsSignature(rows)}|${searchVal}|${stateVal}|${detailId || ''}`;
+  if (!force && sig === lastStatsSig) {
     syncDetailButtons(rows);
     return;
   }
   lastStatsSig = sig;
   const body = $('#st-task-tbl tbody');
-  body.innerHTML = '';
-  $('#st-count').textContent = `${rows.length} 条`;
+  const filtered = filterRunsList(rows, searchVal, stateVal);
+  $('#st-count').textContent = `${filtered.length}${filtered.length !== rows.length ? `/${rows.length}` : ''} 条`;
   $('#st-empty').classList.toggle('hidden', rows.length > 0);
-  for (const r of rows) {
+  const frag = document.createDocumentFragment();
+  if (rows.length > 0 && !filtered.length) {
+    const tr = el('tr');
+    const td = el('td', 'hint', '没有匹配的任务');
+    td.colSpan = 10;
+    tr.append(td);
+    frag.append(tr);
+  }
+  for (const r of filtered) {
     const done = r.stats.done + r.stats.skipped;
     const tr = el('tr');
+    if (detailId && r.id === detailId) tr.classList.add('is-selected');
     const name = r.name || r.templateName || r.templateId;
     const src = el('td');
     src.append(el('div', '', r.templateName || r.templateId));
     if (Array.isArray(r.arms) && r.arms.length > 1) {
       src.append(el('div', 'meta', r.arms.map((a) => `${String(a.arm).toUpperCase()} ${a.planned}`).join(' · ')));
     }
+    const stTd = el('td');
+    stTd.append(stateBadge(r.state));
     tr.append(
       el('td', '', fmtTime(r.startedAt)),
       el('td', '', name),
       src,
       el('td', '', `${done}/${r.stats.total}`),
-      el('td', 's-ok', String(r.stats.sent)),
-      el('td', 's-fail', String(r.stats.failed)),
-      el('td', 's-err', String(r.stats.error)),
-      el('td', '', pct(r.stats.sent, done)),
-      el('td', '', STATE_TEXT[r.state] || r.state),
+      el('td', 'num s-ok', String(r.stats.sent)),
+      el('td', 'num s-fail', String(r.stats.failed)),
+      el('td', 'num s-err', String(r.stats.error)),
+      el('td', 'num', pct(r.stats.sent, done)),
+      stTd,
     );
     const btn = el('button', 'mini', '详情');
     btn.addEventListener('click', () => openDetail(r.id));
-    const td = el('td');
+    const td = el('td', 'actions-cell');
     td.append(btn, ' ', ...runMiniButtons(r));
     tr.append(td);
     tr.dataset.run = r.id;
-    body.append(tr);
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
   if (detailId) syncDetailButtons(rows);
 }
+
+$('#st-search').addEventListener('input', () => renderStatsTable(lastRuns, true));
+$('#st-state-filter').addEventListener('change', () => renderStatsTable(lastRuns, true));
 
 /** Keep the detail pane's action buttons in step with the task's state. */
 function syncDetailButtons(rows) {
@@ -2730,7 +3039,7 @@ $('#st-refresh').addEventListener('click', loadStatsTable);
 $('#sys-refresh').addEventListener('click', loadSystem);
 $('#sys-rps-input').addEventListener('input', (e) => { e.target.dataset.dirty = '1'; });
 $('#sys-rps-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#sys-rps-save').click(); });
-$('#sys-rps-save').addEventListener('click', async () => {
+$('#sys-rps-save').addEventListener('click', () => withBusy($('#sys-rps-save'), async () => {
   const inp = $('#sys-rps-input');
   const val = Number(inp.value);
   if (!Number.isFinite(val) || val < 0 || val > 5000) {
@@ -2745,7 +3054,7 @@ $('#sys-rps-save').addEventListener('click', async () => {
   } catch (err) {
     toast(err.message, true);
   }
-});
+}));
 
 async function openDetail(id) {
   detailId = id;
@@ -2753,12 +3062,34 @@ async function openDetail(id) {
   $('#task-detail').classList.remove('hidden');
   $('#dt-status').value = '';
   $('#dt-log-detail').classList.add('hidden');
+  $('#dt-log-inspector').classList.add('hidden');
+  if (lastRuns.length) renderStatsTable(lastRuns, true);
+  $('#task-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
   await refreshDetail(true);
 }
 
 $('#dt-close').addEventListener('click', () => {
   detailId = null;
+  detailRun = null;
   $('#task-detail').classList.add('hidden');
+  if (lastRuns.length) renderStatsTable(lastRuns, true);
+});
+
+$('#dt-log-close').addEventListener('click', () => {
+  $('#dt-log-inspector').classList.add('hidden');
+  $('#dt-log-detail').classList.add('hidden');
+  $$('#dt-log-tbl tbody tr.is-selected').forEach((tr) => tr.classList.remove('is-selected'));
+});
+
+$('#dt-log-copy').addEventListener('click', async () => {
+  const text = $('#dt-log-detail').textContent || '';
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制明细详情');
+  } catch {
+    toast('复制失败，请手动选择', true);
+  }
 });
 
 $('#dt-refresh').addEventListener('click', () => refreshDetail(false));
@@ -2823,15 +3154,19 @@ $('#dt-del').addEventListener('click', async () => {
 
 async function refreshDetail(reset, more = false) {
   if (!detailId) return;
+  const reqId = detailId;
+  const seq = ++detailSeq;
   if (reset) {
     detailOffset = 0;
     $('#dt-log-detail').classList.add('hidden');
+    $('#dt-log-inspector').classList.add('hidden');
   }
   const tbody = $('#dt-log-tbl tbody');
   const shownBefore = more ? tbody.children.length : 0;
   const status = $('#dt-status').value;
   const limit = more ? 100 : Math.max(100, tbody.children.length || 100);
-  const data = await api(`/api/runs/${encodeURIComponent(detailId)}?status=${status}&offset=${shownBefore}&limit=${limit}`);
+  const data = await api(`/api/runs/${encodeURIComponent(reqId)}?status=${status}&offset=${shownBefore}&limit=${limit}`);
+  if (seq !== detailSeq || detailId !== reqId) return;
   const run = data.run;
   const sum = data.summary;
   $('#dt-title').textContent = `任务详情 · ${run.name || run.templateName || run.id}`;
@@ -2906,7 +3241,7 @@ async function refreshDetail(reset, more = false) {
   fillPromoTable(run, sum.byPromotion || {});
   fillPidTable(run, sum.byPid || {});
 
-  tbody.innerHTML = more ? tbody.innerHTML : '';
+  const frag = document.createDocumentFragment();
   for (const r of data.ledger.rows) {
     const tr = el('tr');
     tr.append(
@@ -2919,13 +3254,17 @@ async function refreshDetail(reset, more = false) {
       el('td', '', r.localHour != null ? `${String(r.localHour).padStart(2, '0')}:00` : '—'),
       el('td', '', r.platform || '—'),
       el('td', '', r.ip || '—'),
-      el('td', '', String(r.httpStatus ?? '—')),
+      el('td', 'num', String(r.httpStatus ?? '—')),
       el('td', r.cacheState === 'error' ? 's-fail' : '', r.cacheState || '—'),
-      el('td', '', r.ms != null ? `${r.ms}ms` : '—'),
+      el('td', 'num', r.ms != null ? `${r.ms}ms` : '—'),
       el('td', '', (r.body || '').slice(0, 40)),
     );
     tr.addEventListener('click', () => {
+      $$('#dt-log-tbl tbody tr.is-selected').forEach((row) => row.classList.remove('is-selected'));
+      tr.classList.add('is-selected');
+      const insp = $('#dt-log-inspector');
       const box = $('#dt-log-detail');
+      insp.classList.remove('hidden');
       box.classList.remove('hidden');
       box.textContent = [
         `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? `（${r.note || '未落盘'}）` : ''}`,
@@ -2938,9 +3277,12 @@ async function refreshDetail(reset, more = false) {
         r.request ? `\n${r.request.method} ${r.request.url}\n${Object.entries(r.request.headers).map(([k, v]) => `${k}: ${v}`).join('\n')}` : '',
         `\n返回:\n${r.body}`,
       ].filter(Boolean).join('\n');
+      insp.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
-    tbody.append(tr);
+    frag.append(tr);
   }
+  if (!more) tbody.replaceChildren(frag);
+  else tbody.append(frag);
   const shown = tbody.children.length;
   $('#dt-log-count').textContent = `${shown}/${data.ledger.total}`;
   $('#dt-scope').textContent = data.lost
@@ -2960,13 +3302,14 @@ async function refreshDetail(reset, more = false) {
 function fillGeoTable(sel, by) {
   const body = $(`${sel} tbody`);
   if (!body) return;
-  body.innerHTML = '';
   const rows = Object.entries(by || {}).sort((a, b) => b[1].total - a[1].total);
+  const frag = document.createDocumentFragment();
   for (const [k, v] of rows) {
     const tr = el('tr');
-    tr.append(el('td', '', k), el('td', 's-ok', String(v.ok)), el('td', 's-fail', String(v.fail)), el('td', 's-err', String(v.err)), el('td', '', pct(v.ok, v.total)));
-    body.append(tr);
+    tr.append(el('td', '', k), el('td', 'num s-ok', String(v.ok)), el('td', 'num s-fail', String(v.fail)), el('td', 'num s-err', String(v.err)), el('td', 'num', pct(v.ok, v.total)));
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
 }
 
 /** Per-arm table: planned quota from the task snapshot next to what the ledger
@@ -2974,33 +3317,36 @@ function fillGeoTable(sel, by) {
 function fillArmTable(run, by) {
   const body = $('#dt-arm tbody');
   if (!body) return;
-  body.innerHTML = '';
   const planned = Array.isArray(run.arms) ? run.arms : [];
   const seen = new Set();
+  const frag = document.createDocumentFragment();
   for (const a of planned) {
     seen.add(a.arm);
     const got = by[a.arm] || { ok: 0, fail: 0, err: 0, total: 0 };
     const tr = el('tr');
     tr.append(
       el('td', '', `${String(a.arm).toUpperCase()}${a.kind === 'mobile' ? '（手机）' : '（电视）'}`),
-      el('td', '', String(a.planned)),
-      el('td', 's-ok', String(got.ok)),
-      el('td', 's-fail', String(got.fail)),
-      el('td', 's-err', String(got.err)),
+      el('td', 'num', String(a.planned)),
+      el('td', 'num s-ok', String(got.ok)),
+      el('td', 'num s-fail', String(got.fail)),
+      el('td', 'num s-err', String(got.err)),
     );
-    body.append(tr);
+    frag.append(tr);
   }
   for (const [arm, got] of Object.entries(by)) {
     if (seen.has(arm)) continue;
     const tr = el('tr');
-    tr.append(el('td', '', arm), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
-    body.append(tr);
+    tr.append(el('td', '', arm), el('td', 'num', '—'), el('td', 'num s-ok', String(got.ok)), el('td', 'num s-fail', String(got.fail)), el('td', 'num s-err', String(got.err)));
+    frag.append(tr);
   }
-  if (!body.children.length) {
+  if (!frag.childNodes.length) {
     const tr = el('tr');
-    tr.append(el('td', 'hint', '暂无信号'));
-    body.append(tr);
+    const td = el('td', 'hint', '暂无信号');
+    td.colSpan = 5;
+    tr.append(td);
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
 }
 
 /** Per-drama table: planned (from the task's snapshot) next to what the ledger
@@ -3008,29 +3354,30 @@ function fillArmTable(run, by) {
 function fillPromoTable(run, by) {
   const body = $('#dt-promo tbody');
   if (!body) return;
-  body.innerHTML = '';
   const planned = Array.isArray(run.promotions) ? run.promotions : [];
   const seen = new Set();
+  const frag = document.createDocumentFragment();
   for (const p of planned) {
     seen.add(p.id);
     const got = by[p.id] || { ok: 0, fail: 0, err: 0, total: 0 };
     const tr = el('tr');
     tr.append(
       el('td', '', p.name || p.id),
-      el('td', '', String(p.planned)),
-      el('td', '', String(p.actual)),
-      el('td', 's-ok', String(got.ok)),
-      el('td', 's-fail', String(got.fail)),
-      el('td', 's-err', String(got.err)),
+      el('td', 'num', String(p.planned)),
+      el('td', 'num', String(p.actual)),
+      el('td', 'num s-ok', String(got.ok)),
+      el('td', 'num s-fail', String(got.fail)),
+      el('td', 'num s-err', String(got.err)),
     );
-    body.append(tr);
+    frag.append(tr);
   }
   for (const [id, got] of Object.entries(by)) {
     if (seen.has(id)) continue;
     const tr = el('tr');
-    tr.append(el('td', '', id), el('td', '', '—'), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
-    body.append(tr);
+    tr.append(el('td', '', id), el('td', 'num', '—'), el('td', 'num', '—'), el('td', 'num s-ok', String(got.ok)), el('td', 'num s-fail', String(got.fail)), el('td', 'num s-err', String(got.err)));
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
 }
 
 /** Per-pid table: planned (from the task's snapshot) next to what the ledger
@@ -3038,9 +3385,9 @@ function fillPromoTable(run, by) {
 function fillPidTable(run, by) {
   const body = $('#dt-pid tbody');
   if (!body) return;
-  body.innerHTML = '';
   const planned = Array.isArray(run.pids) ? run.pids : [];
   const seen = new Set();
+  const frag = document.createDocumentFragment();
   for (const p of planned) {
     const key = p.pid || p.id;
     seen.add(key);
@@ -3049,25 +3396,28 @@ function fillPidTable(run, by) {
     tr.append(
       el('td', '', p.name || p.pid || p.id),
       el('td', 'mono', key),
-      el('td', '', String(p.planned)),
-      el('td', '', String(p.actual)),
-      el('td', 's-ok', String(got.ok)),
-      el('td', 's-fail', String(got.fail)),
-      el('td', 's-err', String(got.err)),
+      el('td', 'num', String(p.planned)),
+      el('td', 'num', String(p.actual)),
+      el('td', 'num s-ok', String(got.ok)),
+      el('td', 'num s-fail', String(got.fail)),
+      el('td', 'num s-err', String(got.err)),
     );
-    body.append(tr);
+    frag.append(tr);
   }
   for (const [key, got] of Object.entries(by)) {
     if (!key || key === 'null' || seen.has(key)) continue;
     const tr = el('tr');
-    tr.append(el('td', '', key), el('td', 'mono', key), el('td', '', '—'), el('td', '', '—'), el('td', 's-ok', String(got.ok)), el('td', 's-fail', String(got.fail)), el('td', 's-err', String(got.err)));
-    body.append(tr);
+    tr.append(el('td', '', key), el('td', 'mono', key), el('td', 'num', '—'), el('td', 'num', '—'), el('td', 'num s-ok', String(got.ok)), el('td', 'num s-fail', String(got.fail)), el('td', 'num s-err', String(got.err)));
+    frag.append(tr);
   }
-  if (!body.children.length) {
+  if (!frag.childNodes.length) {
     const tr = el('tr');
-    tr.append(el('td', 'hint', '该任务没有 PID 池（不带 pid 的臂）'));
-    body.append(tr);
+    const td = el('td', 'hint', '该任务没有 PID 池（不带 pid 的臂）');
+    td.colSpan = 7;
+    tr.append(td);
+    frag.append(tr);
   }
+  body.replaceChildren(frag);
 }
 
 /** The task-detail chart: the same picture the live card draws, from the same
@@ -3111,6 +3461,10 @@ function drawTaskCurve(canvas, run, height = 132) {
 /* ---------------- SSE ---------------- */
 
 const es = new EventSource(appUrl('/api/events'));
+es.onopen = () => {
+  sseConnected = true;
+  $('#live').classList.add('on');
+};
 es.onmessage = (ev) => {
   const e = JSON.parse(ev.data);
   if (e.type === 'start') {
@@ -3118,7 +3472,7 @@ es.onmessage = (ev) => {
     // it shows up as a live card here too
     if (e.snapshot) upsertLive(e.snapshot);
     else if (e.run && !liveRuns.has(e.run)) {
-      api('/api/runs').then((d) => {
+      api('/api/runs?brief=1&limit=50').then((d) => {
         const r = d.rows.find((x) => x.id === e.run);
         if (r) upsertLive(r);
       }).catch(() => {});
@@ -3170,7 +3524,10 @@ es.onmessage = (ev) => {
     }
   }
 };
-es.onerror = () => $('#live').classList.remove('on');
+es.onerror = () => {
+  sseConnected = false;
+  $('#live').classList.remove('on');
+};
 
 boot().catch((err) => toast(`启动失败：${err.message}`, true));
 
@@ -3183,8 +3540,11 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => {
     if ($('#tab-curve').classList.contains('on')) drawEditor();
     if ($('#tab-run').classList.contains('on')) {
-      for (const en of liveRuns.values()) en.ui && (en.ui._chartSig = '');
+      for (const card of $$('#live-tasks .live-card')) {
+        if (card._ui) card._ui._chartSig = '';
+      }
       renderLive();
+      refreshCurvePreview(true);
     }
     if ($('#tab-stats').classList.contains('on') && detailRun && !$('#task-detail').classList.contains('hidden')) {
       drawTaskCurve($('#dt-curve'), detailRun, 150);
@@ -3193,7 +3553,7 @@ window.addEventListener('resize', () => {
 });
 
 // 后台轮询：只在对应页签可见时拉取，避免隐藏页签白跑网络与重绘；SSE 已连上
-// 时实时数据由事件推送，这里的 4s 轮询只做兜底对账。
+// 且无活跃任务时降低 /api/runs 兜底频率，详情仅对进行中任务自动刷新。
 let pollTick = 0;
 setInterval(() => {
   if (document.hidden) return;
@@ -3201,15 +3561,12 @@ setInterval(() => {
   const onRun = $('#tab-run').classList.contains('on');
   const onStats = $('#tab-stats').classList.contains('on');
   loadSystem();
-  if (onRun) loadRuns();
-  // the stats table only needs the same snapshot the run page just fetched, so
-  // when both pages could be live we render it from cache instead of a second
-  // request (the two tabs are never visible at once, but the poll may tick
-  // across a tab switch)
+  const hasLive = [...liveRuns.values()].some((en) => isLive(en.run?.state));
+  if (onRun && (hasLive || !sseConnected || pollTick % 3 === 0)) loadRuns();
   if (onStats) {
-    if (lastRuns.length) renderStatsTable(lastRuns);
-    else loadStatsTable();
-    if (detailId && !$('#task-detail').classList.contains('hidden')) {
+    if (hasLive || !sseConnected || pollTick % 3 === 0) loadStatsTable();
+    else if (lastRuns.length) renderStatsTable(lastRuns);
+    if (detailId && !$('#task-detail').classList.contains('hidden') && detailRun && isLive(detailRun.state)) {
       const firstPage = ($('#dt-log-tbl tbody').children.length || 0) <= 100;
       if (firstPage && pollTick % 2 === 0) refreshDetail(false);
     }

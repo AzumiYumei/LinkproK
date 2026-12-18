@@ -9,17 +9,17 @@
 <body>
 <header>
   <div class="brand">
-    <span class="dot" id="live"></span>
+    <span class="dot" id="live" title="实时事件流状态"></span>
     <strong>ctvsig</strong>
-    <span class="sub">CTV S2S 信号发射台</span>
+    <span class="sub">CTV S2S 信号台</span>
   </div>
   <nav id="tabs">
-    <button data-tab="run" class="on">发射</button>
+    <button data-tab="run" class="on">发射 <span class="nav-badge hidden" id="nav-live-badge">0</span></button>
     <button data-tab="curve">曲线</button>
     <button data-tab="tpl">模板</button>
     <button data-tab="stats">统计</button>
   </nav>
-  <div class="sysbar" id="sysbar" title="系统监控：并发 / 速率 / 负载 / CPU / 内存 / 磁盘，每 4 秒刷新">
+  <div class="sysbar" id="sysbar" title="系统监控（每 4 秒刷新）：点击查看或展开监控详情">
     <span class="sys-chip">并发 <b id="sys-conc">—</b></span>
     <span class="sys-chip">速率 <b id="sys-rps">—</b></span>
     <span class="sys-chip">负载 <b id="sys-load">—</b></span>
@@ -32,17 +32,21 @@
 <main>
   <!-- ============ 发射 ============ -->
   <section id="tab-run" class="tab on">
-    <div class="card" id="sys-card">
-      <div class="row between">
-        <h2>系统监控 <span class="pill" id="sys-state">—</span></h2>
-        <div class="row" style="margin:0">
+    <div class="card sys-card" id="sys-card">
+      <div class="row between sys-head">
+        <div class="row tight">
+          <h2>系统监控</h2>
+          <span class="pill" id="sys-state">—</span>
+          <span class="hint inline-hint" id="sys-updated"></span>
+        </div>
+        <div class="row tight">
           <label class="rps-ctl" title="全局 RPS 上限（0 = 不限速）；实时生效且不中断运行中任务">限速(RPS) <input id="sys-rps-input" type="number" min="0" max="5000" step="5" value="120"></label>
-          <button id="sys-rps-save" class="mini">应用</button>
-          <span class="hint" style="margin:0" id="sys-updated"></span>
-          <button id="sys-refresh" class="mini">刷新</button>
+          <button id="sys-rps-save" class="mini" type="button">应用</button>
+          <button id="sys-refresh" class="mini" type="button">刷新</button>
+          <button id="sys-toggle" class="mini" type="button">展开详情</button>
         </div>
       </div>
-      <div class="kpis small">
+      <div class="kpis small sys-kpis">
         <div><b id="sys-k-conc">—</b><span>当前并发（在飞 / 预算）</span></div>
         <div><b id="sys-k-rps">—</b><span>全局速率（实时 / 上限）</span></div>
         <div><b id="sys-k-load">—</b><span>服务器负载（1 分钟）</span></div>
@@ -51,105 +55,176 @@
         <div><b id="sys-k-disk">—</b><span>磁盘使用率</span></div>
         <div><b id="sys-k-proc">—</b><span>进程内存</span></div>
       </div>
-      <div class="sys-meters" id="sys-meters"></div>
       <div class="meta bad hidden" id="sys-alerts"></div>
-      <div class="grid2">
-        <div>
-          <h3>活跃任务并发</h3>
-          <table class="tbl" id="sys-tasks">
-            <thead><tr><th>任务</th><th>状态</th><th class="num">在飞</th><th class="num">上限</th><th class="num">配置</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <div>
-          <h3>磁盘与落盘</h3>
-          <div class="meta" id="sys-disk-meta"></div>
-          <h3>主机信息</h3>
-          <div class="meta" id="sys-host-meta"></div>
+      <div id="sys-details" class="sys-details hidden">
+        <div class="sys-meters" id="sys-meters"></div>
+        <div class="grid2">
+          <div>
+            <h3>活跃任务并发</h3>
+            <div class="table-wrap">
+              <table class="tbl" id="sys-tasks">
+                <thead><tr><th>任务</th><th>状态</th><th class="num">在飞</th><th class="num">上限</th><th class="num">配置</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h3>磁盘与落盘</h3>
+            <div class="meta" id="sys-disk-meta"></div>
+            <h3>主机信息</h3>
+            <div class="meta" id="sys-host-meta"></div>
+          </div>
         </div>
       </div>
     </div>
-    <div class="grid2">
+
+    <div class="grid2 run-workspace">
       <div class="card">
-        <h2>新建任务</h2>
-        <label>任务名（可选）<input id="run-name" placeholder="如 US 晚间补量"></label>
-        <label>信号来源<select id="run-template"></select></label>
+        <div class="row between">
+          <h2>新建任务</h2>
+          <span class="pill">一次结算 · 失败不重试</span>
+        </div>
+
+        <div class="form-section">
+          <div class="row">
+            <label>任务名（可选）<input id="run-name" placeholder="如 US 晚间补量"></label>
+            <label>信号来源<select id="run-template"></select></label>
+          </div>
+        </div>
+
         <div id="run-mix" class="mix-box hidden">
-          <div class="row between">
-            <h4>信号比例（%）</h4>
-            <span class="row" style="margin:0">
-              <span class="hint mix-total" id="run-mix-arm-total"></span>
-              <button type="button" class="mini" id="mix-arm-even">均分</button>
-            </span>
+          <div class="mix-group">
+            <div class="row between">
+              <h4>信号比例（%）</h4>
+              <span class="row tight">
+                <span class="hint mix-total" id="run-mix-arm-total"></span>
+                <button type="button" class="mini" id="mix-arm-even">均分</button>
+              </span>
+            </div>
+            <div class="row mix-arms" id="run-mix-arms"></div>
           </div>
-          <div class="row mix-arms" id="run-mix-arms"></div>
-          <div class="row between">
-            <h4>剧集比例（%）</h4>
-            <span class="row" style="margin:0">
-              <span class="hint mix-total" id="run-mix-promo-total"></span>
-              <button type="button" class="mini" id="mix-even">均分</button>
-              <button type="button" class="mini" id="mix-all">全选</button>
-              <button type="button" class="mini" id="mix-pool-weight">按池比例</button>
-            </span>
+
+          <div class="mix-group">
+            <div class="row between">
+              <h4>剧集比例（%）</h4>
+              <span class="row tight">
+                <span class="hint mix-total" id="run-mix-promo-total"></span>
+                <button type="button" class="mini" id="mix-even">均分</button>
+                <button type="button" class="mini" id="mix-all">全选</button>
+                <button type="button" class="mini" id="mix-pool-weight">按池比例</button>
+              </span>
+            </div>
+            <div id="run-mix-pool" class="mix-pool"></div>
           </div>
-          <div id="run-mix-pool" class="mix-pool"></div>
-          <div class="row between">
-            <h4>PID 比例（%）</h4>
-            <span class="row" style="margin:0">
-              <span class="hint mix-total" id="run-mix-pid-total"></span>
-              <button type="button" class="mini" id="mix-pid-even">均分</button>
-              <button type="button" class="mini" id="mix-pid-all">全选</button>
-            </span>
+
+          <div class="mix-group">
+            <div class="row between">
+              <h4>PID 比例（%）</h4>
+              <span class="row tight">
+                <span class="hint mix-total" id="run-mix-pid-total"></span>
+                <button type="button" class="mini" id="mix-pid-even">均分</button>
+                <button type="button" class="mini" id="mix-pid-all">全选</button>
+              </span>
+            </div>
+            <div id="run-mix-pid" class="mix-pool"></div>
           </div>
-          <div id="run-mix-pid" class="mix-pool"></div>
+
           <p class="hint" id="run-mix-hint"></p>
-          <p class="hint">三组比例都是联动的：改一行，其余行按当前数值吸收差额，合计恒为 100%；只勾一项时它必然是 100%。</p>
+          <p class="hint muted-note">三组比例自动联动：改一行其余按现值吸收差额，合计恒为 100%；仅勾一项时锁定为 100%。</p>
         </div>
+
         <div id="run-fill" class="fill-box"></div>
-        <div class="row">
-          <label>地区<select id="run-geo" title="快速选择；选中即写入右侧的「地区 / 权重」字段，多地区直接在字段里用逗号写"></select></label>
-          <label>地区 / 权重
-            <input id="run-geos" list="geo-codes" value="all" spellcheck="false"
-              title="逗号分隔，可带权重：US:3,DE:1。all = 全部地区按人口密度。同一地区最多 32 个">
-            <datalist id="geo-codes"></datalist>
-          </label>
-          <label>数量<input id="run-count" type="number" min="1" max="10000000" value="240"></label>
+
+        <div class="form-section">
+          <div class="row">
+            <label>地区快速选择<select id="run-geo" title="快速选择；选中即写入右侧的「地区 / 权重」字段，多地区直接在字段里用逗号写"></select></label>
+            <label>地区 / 权重
+              <input id="run-geos" list="geo-codes" value="all" spellcheck="false"
+                title="逗号分隔，可带权重：US:3,DE:1。all = 全部地区按人口密度。同一地区最多 32 个">
+              <datalist id="geo-codes"></datalist>
+            </label>
+          </div>
+          <div class="quick-chips" id="geo-quick">
+            <span class="chip-label">常用地区</span>
+            <button type="button" class="chip" data-geo="all">全部地区</button>
+            <button type="button" class="chip" data-geo="US">US</button>
+            <button type="button" class="chip" data-geo="GB">GB</button>
+            <button type="button" class="chip" data-geo="DE">DE</button>
+            <button type="button" class="chip" data-geo="JP">JP</button>
+            <button type="button" class="chip" data-geo="CA">CA</button>
+            <button type="button" class="chip" data-geo="US:3,GB:1,CA:1">英美加 3:1:1</button>
+          </div>
+
+          <div class="row">
+            <label>数量<input id="run-count" type="number" min="1" max="10000000" value="240"></label>
+            <label>并发<input id="run-conc" type="number" min="1" max="2000" value="24"></label>
+            <label>铺开天数<input id="run-days" type="number" min="0" max="30" step="1" value="1" title="按地区当地民用日铺开：从创建时刻起算的整整 N 天，N=0 表示尽快发（不铺开）"></label>
+            <label>噪声（±%）<input id="run-noise" type="number" min="0" max="100" step="5" value="0" title="0 = 不打散；按比例把≤60秒的时间戳微调，受相邻间隔约束，顺序与总量不变"></label>
+          </div>
+          <div class="quick-chips" id="count-quick">
+            <span class="chip-label">快捷数量</span>
+            <button type="button" class="chip" data-count="240">240</button>
+            <button type="button" class="chip" data-count="1000">1,000</button>
+            <button type="button" class="chip" data-count="10000">10,000</button>
+            <button type="button" class="chip" data-count="100000">100,000</button>
+            <button type="button" class="chip" data-count="1000000">1,000,000</button>
+          </div>
+
+          <div class="row">
+            <label>发射曲线<select id="run-curve"></select></label>
+          </div>
         </div>
-        <div class="row">
-          <label>并发<input id="run-conc" type="number" min="1" max="2000" value="24"></label>
-        </div>
-        <div class="row">
-          <label>铺开天数<input id="run-days" type="number" min="0" max="30" step="1" value="1" title="按地区当地民用日铺开：从创建时刻起算的整整 N 天，N=0 表示尽快发（不铺开）"></label>
-          <label>噪声（±%）<input id="run-noise" type="number" min="0" max="100" step="5" value="0" title="0 = 不打散；按比例把≤60秒的时间戳微调，受相邻间隔约束，顺序与总量不变"></label>
-        </div>
-        <div class="row">
-          <label>发射曲线<select id="run-curve"></select></label>
-        </div>
-        <p class="hint">每个槽位只发送一次：失败不重试、不补发，只记为失败并计入缺口。仅失败信号会落盘，每任务固定最多 1000 条（不可设置），账本文件总大小上限 5MB。</p>
+
         <div class="curve-box">
           <canvas id="run-curve-canvas" height="132"></canvas>
           <div class="chart-legend" id="run-curve-legend"></div>
           <p class="hint" id="run-curve-note"></p>
         </div>
-        <p class="hint" id="run-hint">任务按所选曲线在曲线锚定时区的当地时钟上铺开信号：横轴是当地 0–24 点，纵轴是每小时信号数。创建时快照冻结，之后改曲线不影响已建任务。铺开天数从创建时刻起算；填 0 表示尽快发。多条任务可同时进行。</p>
-        <div class="row">
-          <button id="run-start" class="primary">开始任务</button>
+
+        <p class="hint" id="run-hint">任务按所选曲线在锚定时区当地时钟上铺开；创建时快照冻结。铺开 0 天为尽快发。失败信号仅落盘（每任务上限 1000 条，账本 5MB 滚动）。</p>
+        <div class="row action-row">
+          <button id="run-start" class="primary cta-btn" type="button">开始任务</button>
         </div>
         <div id="run-current" class="meta"></div>
       </div>
-      <div class="card">
-        <div class="row between"><h2>进行中任务 <span class="pill" id="live-count">0</span></h2></div>
+
+      <div class="card live-panel">
+        <div class="row between">
+          <h2>进行中任务 <span class="pill" id="live-count">0</span></h2>
+          <span class="hint inline-hint">SSE 实时推送</span>
+        </div>
         <div id="live-tasks"></div>
-        <p class="hint" id="live-empty">暂无进行中的任务。发起任务后会在这里实时显示曲线位置与信号流；可以同时开多条。</p>
+        <div class="empty-box" id="live-empty">
+          <strong>暂无进行中的任务</strong>
+          <p class="hint">在左侧配置参数并发起任务后，这里会实时展示进度、曲线落位与最新信号流；支持多任务并行。</p>
+        </div>
       </div>
     </div>
+
     <div class="card">
-      <h2>全部任务</h2>
-      <table class="tbl" id="runs-tbl">
-        <thead><tr><th>开始</th><th>任务</th><th>应用</th><th>地区</th><th>进度</th><th>成功/失败</th><th>状态</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-      <p class="hint">点「详情」到统计页查看该任务的统计与明细，明细附着在任务下。</p>
+      <div class="row between toolbar-row">
+        <h2>全部任务 <span class="pill" id="runs-count">0 条</span></h2>
+        <div class="row tight filter-bar">
+          <input id="runs-search" class="filter-input" type="search" placeholder="搜索任务名 / ID / 地区…">
+          <select id="runs-state-filter" class="narrow">
+            <option value="">全部状态</option>
+            <option value="live">进行中</option>
+            <option value="finished">已完成</option>
+            <option value="stopped">已停止</option>
+            <option value="interrupted">已中断</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="tbl" id="runs-tbl">
+          <thead><tr><th>开始</th><th>任务</th><th>应用</th><th>地区</th><th>进度</th><th>成功 / 失败</th><th>状态</th><th class="actions-col">操作</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="row between table-foot">
+        <p class="hint" style="margin:0">点「详情」可在统计页查看任务曲线、维度分布与失败明细。</p>
+        <button id="runs-more" class="mini hidden" type="button">显示更多</button>
+      </div>
     </div>
   </section>
 
@@ -159,13 +234,14 @@
       <div class="card">
         <div class="row between">
           <h2>曲线编辑</h2>
-          <span class="hint" id="curve-axis-hint">横轴＝当地 0–24 点，纵轴＝相对密度（0–100%）；与任务图的「设定曲线」是同一条</span>
+          <span class="hint inline-hint" id="curve-axis-hint">横轴＝当地 0–24 点，纵轴＝相对密度（0–100%）</span>
         </div>
         <div class="curve-editor">
           <canvas id="curve-canvas" height="230"></canvas>
           <div class="curve-points" id="curve-points"></div>
+          <div id="curve-tooltip" class="curve-tooltip hidden"></div>
         </div>
-        <p class="hint" id="curve-hint">拖动节点调整；双击空白处添加节点；在中间节点上右键删除；首尾节点保留。选中节点可精确调整权重与下一段弧度。</p>
+        <p class="hint" id="curve-hint">拖动节点调整位置；双击空白处加点；在中间节点右键删点（首尾节点保留）。</p>
         <div class="row curve-fields">
           <label>节点
             <select id="curve-node"></select>
@@ -181,15 +257,17 @@
           </label>
         </div>
         <div class="row">
-          <button class="mini danger" id="curve-delnode">删除选中节点</button>
-          <span class="hint" style="margin:0">首尾节点保留；幅度 0.5 为自然过渡，越大越陡。</span>
+          <button class="mini danger" id="curve-delnode" type="button">删除选中节点</button>
+          <span class="hint inline-hint">幅度 0.5 为自然 S 型过渡，越大越陡峭。</span>
         </div>
-        <label>曲线名<input id="curve-name" placeholder="如 晚间双峰"></label>
         <div class="row">
-          <button id="curve-save" class="primary">保存曲线</button>
-          <button id="curve-new">新建</button>
-          <button id="curve-del" class="danger">删除</button>
-          <button id="curve-use">用此曲线建任务</button>
+          <label>曲线名<input id="curve-name" placeholder="如 晚间双峰"></label>
+        </div>
+        <div class="row">
+          <button id="curve-save" class="primary" type="button">保存曲线</button>
+          <button id="curve-new" type="button">新建</button>
+          <button id="curve-del" class="danger" type="button">删除</button>
+          <button id="curve-use" type="button">用此曲线建任务</button>
         </div>
         <p class="msg" id="curve-msg"></p>
         <p class="hint">任务创建时快照所用曲线（含时区）；之后改曲线、删曲线都不影响已建任务。</p>
@@ -204,21 +282,25 @@
           <h2>内置策略曲线 <span class="pill">SignalHub 调研</span></h2>
         </div>
         <p class="hint" id="preset-src"></p>
-        <table class="tbl" id="preset-tbl">
-          <thead><tr><th>名称</th><th>说明</th><th></th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="tbl" id="preset-tbl">
+            <thead><tr><th>名称</th><th>说明</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
     </div>
     <div class="card">
       <div class="row between">
         <h2>曲线库 <span class="pill" id="curve-count"></span></h2>
-        <button id="curve-refresh" class="mini">刷新</button>
+        <button id="curve-refresh" class="mini" type="button">刷新</button>
       </div>
-      <table class="tbl" id="curve-tbl">
-        <thead><tr><th>名称</th><th>时区</th><th>形状</th><th>更新</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="tbl" id="curve-tbl">
+          <thead><tr><th>名称</th><th>时区</th><th>形状</th><th>更新</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -227,54 +309,64 @@
     <div class="card">
       <div class="row between">
         <h2>应用模板 <span class="pill" id="app-count">0 个应用</span></h2>
-        <div class="row" style="margin:0">
-          <select id="app-list" class="narrow" style="min-width:180px"></select>
-          <button id="app-new" class="mini">新建应用</button>
-          <button id="app-del" class="mini danger">删除应用</button>
+        <div class="row tight">
+          <select id="app-list" class="narrow" style="min-width:190px"></select>
+          <button id="app-new" class="mini" type="button">新建应用</button>
+          <button id="app-del" class="mini danger" type="button">删除应用</button>
         </div>
       </div>
-      <p class="hint">一个应用 = 一个模板：内置 CTV / VTA / CTA 三种信号臂，共用同一批剧集参数和同一个渠道 PID 池。任务里分别分配信号比例、剧集比例与 PID 比例（都是 0–100%）。</p>
+      <p class="hint">一个应用 = 一个模板：内置 CTV / VTA / CTA 三种信号臂，共用剧集池与渠道 PID 池；任务里可分别调整三组比例（0–100%）。</p>
       <div class="row">
         <label>应用名<input id="a-name" placeholder="如 FlickReels"></label>
         <label>包名<input id="a-package" placeholder="com.example.app" spellcheck="false"></label>
         <label>平台<select id="a-platform"><option>android</option><option>ios</option></select></label>
       </div>
       <div class="grid3 arm-cards" id="app-arms"></div>
-      <div class="row between" style="margin-top:10px">
-        <h3 style="margin:0">剧集池（CTV/VTA/CTA 共用）<span class="hint mix-total" id="app-pool-total"></span></h3>
-        <span class="row" style="margin:0">
-          <button id="app-pool-even" class="mini">均分</button>
-          <button id="app-pool-add" class="mini">+ 剧集</button>
+
+      <div class="row between" style="margin-top:14px">
+        <h3 style="margin:0">剧集池（CTV / VTA / CTA 共用）<span class="hint mix-total" id="app-pool-total"></span></h3>
+        <span class="row tight">
+          <button id="app-pool-even" class="mini" type="button">均分</button>
+          <button id="app-pool-add" class="mini" type="button">+ 剧集</button>
         </span>
       </div>
-      <div id="app-pool" class="pool-editor"></div>
-      <div class="row between" style="margin-top:10px">
+      <div class="pool-editor-wrap">
+        <div class="pool-head"><span>#</span><span>剧名</span><span>剧集号</span><span>c 参数</span><span>比例 %</span><span></span></div>
+        <div id="app-pool" class="pool-editor"></div>
+      </div>
+
+      <div class="row between" style="margin-top:14px">
         <h3 style="margin:0">渠道 PID 池（与剧集池独立）<span class="hint mix-total" id="app-pid-total"></span></h3>
-        <span class="row" style="margin:0">
-          <button id="app-pid-even" class="mini">均分</button>
-          <button id="app-pid-add" class="mini">+ PID</button>
+        <span class="row tight">
+          <button id="app-pid-even" class="mini" type="button">均分</button>
+          <button id="app-pid-add" class="mini" type="button">+ PID</button>
         </span>
       </div>
-      <p class="hint" style="margin:0 0 4px">同一个应用可以挂多个渠道的 PID（Facebook / TikTok / YouTube…）。每条臂的 <code>pid</code> 一律绑定为 <code>{{promo_pid}}</code>，具体发哪个渠道由任务里的 PID 比例决定。两个池的比例也是联动的：改一行，其余行按现值吸收差额，合计恒为 100%。</p>
-      <div id="app-pids" class="pool-editor"></div>
-      <div class="row" style="margin-top:10px">
-        <button id="app-save" class="primary">保存应用模板</button>
-        <button id="app-preview" class="mini">预览三臂请求</button>
+      <p class="hint" style="margin:2px 0 6px">同一应用可挂多个渠道 PID（Facebook / TikTok / YouTube…），臂内 <code>pid</code> 一律绑定 <code>{{promo_pid}}</code>。两个池均支持比例联动（合计恒为 100%）。</p>
+      <div class="pool-editor-wrap">
+        <div class="pool-head pid-head"><span>#</span><span>PID</span><span>渠道名</span><span>c 前缀</span><span>比例 %</span><span></span></div>
+        <div id="app-pids" class="pool-editor"></div>
       </div>
-      <div class="row">
-        <span class="hint" style="margin:0">实发一次（每个臂各发一条）：</span>
-        <button class="mini app-probe" data-arm="ctv">试发 CTV</button>
-        <button class="mini app-probe" data-arm="vta">试发 VTA</button>
-        <button class="mini app-probe" data-arm="cta">试发 CTA</button>
+
+      <div class="row" style="margin-top:14px">
+        <button id="app-save" class="primary" type="button">保存应用模板</button>
+        <button id="app-preview" type="button">预览三臂请求</button>
+        <span class="row tight probe-group">
+          <span class="hint inline-hint">实发一次：</span>
+          <button class="mini app-probe" data-arm="ctv" type="button">试发 CTV</button>
+          <button class="mini app-probe" data-arm="vta" type="button">试发 VTA</button>
+          <button class="mini app-probe" data-arm="cta" type="button">试发 CTA</button>
+        </span>
       </div>
       <p id="app-msg" class="msg"></p>
       <pre id="app-preview-out" class="preview hidden"></pre>
     </div>
+
     <div class="grid2 wide-left">
       <div class="card">
         <div class="row between">
           <h2>信号臂请求编辑</h2>
-          <span class="hint" style="margin:0" id="arm-edit-target">在上方某个臂卡片点「编辑请求」</span>
+          <span class="hint inline-hint" id="arm-edit-target">在上方某个臂卡片点「编辑请求」</span>
         </div>
         <div id="tpl-form">
           <div class="row">
@@ -288,11 +380,11 @@
             <label>成功状态码<input id="t-status" type="number" value="200"></label>
           </div>
           <div class="bind-editor">
-            <div class="row between"><h3>查询参数</h3><button class="mini" data-add="query">+ 行</button></div>
+            <div class="row between"><h3>查询参数</h3><button class="mini" data-add="query" type="button">+ 行</button></div>
             <div id="t-query"></div>
           </div>
           <div class="bind-editor">
-            <div class="row between"><h3>请求头</h3><button class="mini" data-add="headers">+ 行</button></div>
+            <div class="row between"><h3>请求头</h3><button class="mini" data-add="headers" type="button">+ 行</button></div>
             <div id="t-headers"></div>
           </div>
           <div class="bind-editor">
@@ -306,15 +398,15 @@
             <label>必须不存在（逗号分隔）<input id="t-forbid" placeholder="advertising_id,gps_adid,…（空=按臂默认）" spellcheck="false"></label>
           </div>
           <div class="bind-editor">
-            <div class="row between"><h3>JSON 字段</h3><button class="mini" data-add="json">+ 行</button></div>
+            <div class="row between"><h3>JSON 字段</h3><button class="mini" data-add="json" type="button">+ 行</button></div>
             <div id="t-json"></div>
             <label class="chk"><input id="t-json-all" type="checkbox"> 全部命中才算成功（否则任一命中）</label>
           </div>
           <label>备注<textarea id="t-notes" rows="2"></textarea></label>
           <div class="row">
-            <button id="tpl-save" class="primary">写回草稿</button>
-            <button id="tpl-preview-btn">预览请求</button>
-            <button id="tpl-probe">实发一次</button>
+            <button id="tpl-save" class="primary" type="button">写回草稿</button>
+            <button id="tpl-preview-btn" type="button">预览请求</button>
+            <button id="tpl-probe" type="button">实发一次</button>
           </div>
           <p id="tpl-msg" class="msg"></p>
         </div>
@@ -322,10 +414,10 @@
       <div class="card">
         <h2>绑定字段</h2>
         <p class="hint">点字段插入到光标处；带 <code>头</code> 标记的已有请求头拼写。</p>
-        <input id="field-search" placeholder="筛字段">
+        <input id="field-search" type="search" placeholder="筛字段…">
         <div id="field-list" class="fields"></div>
         <h3>预览</h3>
-        <pre id="tpl-preview" class="preview">（点「预览」或实发查看）</pre>
+        <pre id="tpl-preview" class="preview">（点「预览请求」或实发查看）</pre>
         <h3>实测返回</h3>
         <pre id="tpl-probe-out" class="preview"></pre>
       </div>
@@ -334,32 +426,21 @@
 
   <!-- ============ 统计 ============ -->
   <section id="tab-stats" class="tab">
-    <div class="card">
-      <div class="row between">
-        <h2>任务统计 <span class="pill" id="st-count"></span></h2>
-        <button id="st-refresh" class="mini">刷新</button>
-      </div>
-      <table class="tbl" id="st-task-tbl">
-        <thead><tr><th>开始</th><th>任务</th><th>应用</th><th>进度</th><th>成功</th><th>判失败</th><th>异常</th><th>成功率</th><th>状态</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-      <p class="hint" id="st-empty">还没有任务。到「发射」页发起任务后，这里按任务列出统计。</p>
-    </div>
     <div id="task-detail" class="hidden">
-      <div class="card">
+      <div class="card detail-card">
         <div class="row between">
           <h2 id="dt-title">任务详情</h2>
-          <div class="row">
+          <div class="row tight">
             <select id="dt-status" class="narrow">
               <option value="">全部状态</option><option value="sent">成功</option><option value="failed">判失败</option><option value="error">异常</option>
             </select>
-            <button id="dt-refresh" class="mini">刷新</button>
-            <button id="dt-stop" class="mini">停止</button>
-            <button id="dt-resume" class="mini">继续</button>
-            <button id="dt-rerun" class="mini">重来</button>
-            <button id="dt-clear" class="mini danger">清空明细</button>
-            <button id="dt-del" class="mini danger">删除任务</button>
-            <button id="dt-close" class="mini">关闭</button>
+            <button id="dt-refresh" class="mini" type="button">刷新</button>
+            <button id="dt-stop" class="mini" type="button">停止</button>
+            <button id="dt-resume" class="mini" type="button">继续</button>
+            <button id="dt-rerun" class="mini" type="button">重来</button>
+            <button id="dt-clear" class="mini danger" type="button">清空明细</button>
+            <button id="dt-del" class="mini danger" type="button">删除任务</button>
+            <button id="dt-close" class="mini" type="button">关闭</button>
           </div>
         </div>
         <div class="kpis">
@@ -372,39 +453,82 @@
           <div><b id="dt-progress">0/0</b><span>进度</span></div>
         </div>
         <div class="meta" id="dt-meta"></div>
-        <div class="row between">
-          <h3>设定曲线 vs 计划每小时 vs 已发 vs 失败（锚定时区当地时刻）</h3>
-          <span class="hint"><i class="swatch plan"></i>设定曲线 <i class="swatch sent"></i>计划每小时 <i class="swatch act"></i>已发 <i class="swatch fail"></i>失败 · <i class="swatch now"></i>现在 · 横轴＝当地 0–24 时，纵轴＝每小时信号数</span>
+        <div class="row between" style="margin-top:10px">
+          <h3 style="margin:0">设定曲线 vs 计划每小时 vs 已发 vs 失败（锚定时区当地时刻）</h3>
+          <span class="hint inline-hint"><i class="swatch plan"></i>设定曲线 <i class="swatch sent"></i>计划每小时 <i class="swatch act"></i>已发 <i class="swatch fail"></i>失败 · <i class="swatch now"></i>现在</span>
         </div>
         <canvas id="dt-curve" height="150"></canvas>
         <div class="meta" id="dt-plan-meta"></div>
         <div class="grid2">
           <div>
             <h3>按地区</h3>
-            <table class="tbl" id="dt-geo"><thead><tr><th>地区</th><th>成功</th><th>失败</th><th>异常</th><th>成功率</th></tr></thead><tbody></tbody></table>
+            <div class="table-wrap">
+              <table class="tbl" id="dt-geo"><thead><tr><th>地区</th><th class="num">成功</th><th class="num">失败</th><th class="num">异常</th><th class="num">成功率</th></tr></thead><tbody></tbody></table>
+            </div>
           </div>
           <div>
             <h3>按信号臂</h3>
-            <table class="tbl" id="dt-arm"><thead><tr><th>信号</th><th>预计</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
+            <div class="table-wrap">
+              <table class="tbl" id="dt-arm"><thead><tr><th>信号</th><th class="num">预计</th><th class="num">成功</th><th class="num">失败</th><th class="num">异常</th></tr></thead><tbody></tbody></table>
+            </div>
           </div>
         </div>
         <h3>按剧集</h3>
-        <table class="tbl" id="dt-promo"><thead><tr><th>剧集</th><th>预计</th><th>已发</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
+        <div class="table-wrap">
+          <table class="tbl" id="dt-promo"><thead><tr><th>剧集</th><th class="num">预计</th><th class="num">已发</th><th class="num">成功</th><th class="num">失败</th><th class="num">异常</th></tr></thead><tbody></tbody></table>
+        </div>
         <h3>按 PID</h3>
-        <table class="tbl" id="dt-pid"><thead><tr><th>渠道</th><th>PID</th><th>预计</th><th>已发</th><th>成功</th><th>失败</th><th>异常</th></tr></thead><tbody></tbody></table>
+        <div class="table-wrap">
+          <table class="tbl" id="dt-pid"><thead><tr><th>渠道</th><th>PID</th><th class="num">预计</th><th class="num">已发</th><th class="num">成功</th><th class="num">失败</th><th class="num">异常</th></tr></thead><tbody></tbody></table>
+        </div>
       </div>
       <div class="card">
         <div class="row between">
           <h2>任务明细 <span class="pill" id="dt-log-count"></span></h2>
-          <span class="hint" id="dt-scope"></span>
+          <span class="hint inline-hint" id="dt-scope"></span>
         </div>
-        <table class="tbl" id="dt-log-tbl">
-          <thead><tr><th>时间</th><th>状态</th><th>信号</th><th>剧集</th><th>PID</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
+        <div id="dt-log-inspector" class="inspector-panel hidden">
+          <div class="row between inspector-head">
+            <span class="hint inline-hint" style="margin:0">信号请求与返回详情（点表格任意行查看）</span>
+            <div class="row tight">
+              <button id="dt-log-copy" class="mini" type="button">复制</button>
+              <button id="dt-log-close" class="mini" type="button">收起</button>
+            </div>
+          </div>
+          <pre id="dt-log-detail" class="preview hidden"></pre>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl clickable" id="dt-log-tbl">
+            <thead><tr><th>时间</th><th>状态</th><th>信号</th><th>剧集</th><th>PID</th><th>地区</th><th>当地</th><th>平台</th><th>IP</th><th>HTTP</th><th>缓存</th><th>延迟</th><th>返回</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top:10px"><button id="dt-more" type="button">加载更多</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between toolbar-row">
+        <h2>任务统计 <span class="pill" id="st-count"></span></h2>
+        <div class="row tight filter-bar">
+          <input id="st-search" class="filter-input" type="search" placeholder="搜索任务名 / 应用 / ID…">
+          <select id="st-state-filter" class="narrow">
+            <option value="">全部状态</option>
+            <option value="live">进行中</option>
+            <option value="finished">已完成</option>
+            <option value="stopped">已停止</option>
+            <option value="interrupted">已中断</option>
+          </select>
+          <button id="st-refresh" class="mini" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="tbl" id="st-task-tbl">
+          <thead><tr><th>开始</th><th>任务</th><th>应用</th><th>进度</th><th class="num">成功</th><th class="num">判失败</th><th class="num">异常</th><th class="num">成功率</th><th>状态</th><th class="actions-col">操作</th></tr></thead>
           <tbody></tbody>
         </table>
-        <div class="row"><button id="dt-more">更多</button></div>
-        <pre id="dt-log-detail" class="preview hidden"></pre>
       </div>
+      <p class="hint" id="st-empty">还没有任务。到「发射」页发起任务后，这里按任务列出统计。</p>
     </div>
   </section>
 </main>
