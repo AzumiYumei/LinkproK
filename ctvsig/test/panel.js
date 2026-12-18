@@ -125,9 +125,9 @@ check('比例联动：改一行，其余行按现值吸收差额并保持合计 
   assert.ok(/MixMath\.rebalanceWeights\(rows\.map/.test(js), '模板页剧集/PID 池未联动');
 });
 
-check('系统监控：顶栏与监控卡片接线完整', () => {
-  for (const id of ['sysbar', 'sys-conc', 'sys-rps', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk',
-    'sys-card', 'sys-state', 'sys-updated', 'sys-refresh', 'sys-rps-input', 'sys-rps-save',
+check('系统监控：侧栏摘要与独立监控页接线完整', () => {
+  for (const id of ['sidebar-health', 'sys-conc', 'sys-rps', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk',
+    'view-monitor', 'sys-state', 'sys-updated', 'sys-refresh', 'sys-rps-input', 'sys-rps-save',
     'sys-k-conc', 'sys-k-rps', 'sys-k-load', 'sys-k-cpu', 'sys-k-mem', 'sys-k-disk', 'sys-k-proc',
     'sys-meters', 'sys-alerts', 'sys-tasks', 'sys-disk-meta', 'sys-host-meta']) {
     assert.ok(htmlIds.has(id), `缺 ${id}`);
@@ -141,6 +141,14 @@ check('系统监控：顶栏与监控卡片接线完整', () => {
   }
   assert.ok(js.includes('renderSystem') && js.includes('loadSystem'), 'app.js 未渲染系统监控');
   assert.ok(js.includes('每 4 秒') || html.includes('每 4 秒'), '监控刷新周期未说明');
+});
+
+check('独立六视图与侧边栏导航完整', () => {
+  for (const id of ['app-shell', 'sidebar', 'sidebar-toggle', 'nav-list', 'log-drawer',
+    'view-tasks', 'view-create', 'view-detail', 'view-apps', 'view-curves', 'view-monitor']) {
+    assert.ok(htmlIds.has(id), `index.html 缺独立视图/壳层元素 ${id}`);
+  }
+  assert.ok(js.includes('function navigate(') && js.includes('applyHashRoute'), 'app.js 缺独立视图路由');
 });
 
 check('旧单臂模板界面已移除', () => {

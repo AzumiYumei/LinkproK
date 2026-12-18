@@ -1,5 +1,5 @@
 'use strict';
-/* Panel logic. Plain DOM, one SSE feed, no framework. */
+/* Panel logic. Plain DOM, 6 independent views, one SSE feed, no framework. */
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -14,22 +14,33 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 let meta = { fields: [], platforms: [], geos: [], limits: {} };
 let appTemplates = [];
 let currentApp = null;
+let currentArmEdit = null;
+let appDirty = false;
 let curves = [];
 let presets = [];
 let fillSeq = 0;
 let fillOpen = false;
-let fillCache = new Map();
+const fillCache = new Map();
 let lastFocus = null;
 let detailId = null;
 let detailRun = null;
-let detailOffset = 0;
 let detailSeq = 0;
 let sseConnected = false;
-let runsLimitShown = 25;
+let runsLimitShown = 30;
+let runsStateFilter = '';
+let currentView = 'tasks';
 
 const STATUS_TEXT = { sent: '成功', failed: '判失败', error: '异常' };
 const STATE_TEXT = { running: '进行中', stopping: '停止中', stopped: '已停', finished: '完成', pending: '待开始', interrupted: '已中断' };
 const isLive = (s) => s === 'pending' || s === 'running' || s === 'stopping';
+
+const toast = (msg, bad) => {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = `on${bad ? ' bad' : ''}`;
+  clearTimeout(t._x);
+  t._x = setTimeout(() => (t.className = ''), 2600);
+};
 
 const withBusy = async (btn, fn) => {
   if (!btn) return fn();
@@ -41,35 +52,6 @@ const withBusy = async (btn, fn) => {
     btn.classList.remove('is-busy');
     btn.disabled = false;
   }
-};
-
-function switchTab(name) {
-  $$('#tabs button').forEach((x) => x.classList.toggle('on', x.dataset.tab === name));
-  $$('.tab').forEach((t) => t.classList.toggle('on', t.id === `tab-${name}`));
-  if (name === 'curve') {
-    if (!curveNodes.length) newCurve();
-    if (!curves.length) loadCurves({ skipRefresh: true });
-    drawEditor();
-  }
-  if (name === 'stats') {
-    if (lastRuns.length) renderStatsTable(lastRuns);
-    loadStatsTable();
-  }
-}
-
-function updateLiveBadge(count) {
-  const b = $('#nav-live-badge');
-  if (!b) return;
-  b.textContent = String(count);
-  b.classList.toggle('hidden', count <= 0);
-}
-
-const toast = (msg, bad) => {
-  const t = $('#toast');
-  t.textContent = msg;
-  t.className = `on${bad ? ' bad' : ''}`;
-  clearTimeout(t._x);
-  t._x = setTimeout(() => (t.className = ''), 2600);
 };
 
 const appUrl = (path) => new URL(path.replace(/^\//, ''), document.baseURI).href;
@@ -94,7 +76,93 @@ const hhmm = (iso) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
-/* ---------------- system monitor: concurrency / load / CPU / memory / disk ---------------- */
+/* ---------------- Shell Navigation & Routing ---------------- */
+
+const VIEW_IDS = ['tasks', 'create', 'detail', 'apps', 'curves', 'monitor'];
+
+function closeMobileSidebar() {
+  $('#app-shell').classList.remove('sidebar-open');
+}
+
+function setSidebarCollapsed(collapsed, persist = true) {
+  $('#app-shell').classList.toggle('sidebar-collapsed', collapsed);
+  if (persist) {
+    try { localStorage.setItem('ctvsig_sidebar_collapsed', collapsed ? '1' : '0'); } catch {}
+  }
+  setTimeout(() => redrawVisibleCanvases(), 190);
+}
+
+setSidebarCollapsed((() => {
+  try { return localStorage.getItem('ctvsig_sidebar_collapsed') === '1'; } catch { return false; }
+})(), false);
+
+$('#sidebar-toggle').addEventListener('click', () => {
+  setSidebarCollapsed(!$('#app-shell').classList.contains('sidebar-collapsed'));
+});
+$('#mobile-menu-btn').addEventListener('click', () => {
+  $('#app-shell').classList.toggle('sidebar-open');
+});
+$('#sidebar-backdrop').addEventListener('click', closeMobileSidebar);
+
+function navigate(view, { id = null, syncHash = true } = {}) {
+  const target = VIEW_IDS.includes(view) ? view : 'tasks';
+  currentView = target;
+  closeMobileSidebar();
+  closeLogDrawer();
+
+  $$('.view').forEach((v) => v.classList.toggle('on', v.id === `view-${target}`));
+  const navActive = target === 'detail' ? 'tasks' : target;
+  $$('#nav-list .nav-item').forEach((btn) => btn.classList.toggle('on', btn.dataset.view === navActive));
+
+  if (syncHash) {
+    const nextHash = target === 'detail' && id ? `#/tasks/${encodeURIComponent(id)}` : `#/${target}`;
+    if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+  }
+  window.scrollTo({ top: 0, behavior: 'auto' });
+
+  if (target === 'tasks') {
+    loadRuns();
+    renderLive();
+  } else if (target === 'create') {
+    requestAnimationFrame(() => refreshCurvePreview(true));
+  } else if (target === 'curves') {
+    if (!curveNodes.length) newCurve();
+    requestAnimationFrame(() => drawEditor());
+  } else if (target === 'monitor') {
+    loadSystem();
+  } else if (target === 'detail' && id) {
+    openDetail(id, { skipNav: true });
+  }
+}
+
+function applyHashRoute() {
+  const h = (location.hash || '').replace(/^#\/?/, '');
+  if (!h) return;
+  if (h.startsWith('tasks/')) {
+    const rid = decodeURIComponent(h.slice(6));
+    if (rid) return navigate('detail', { id: rid, syncHash: false });
+  }
+  if (VIEW_IDS.includes(h) && h !== 'detail') {
+    navigate(h, { syncHash: false });
+  }
+}
+
+window.addEventListener('hashchange', applyHashRoute);
+
+$$('#nav-list .nav-item').forEach((btn) => btn.addEventListener('click', () => navigate(btn.dataset.view)));
+$('#nav-new-task').addEventListener('click', () => navigate('create'));
+$('#tasks-new-btn').addEventListener('click', () => navigate('create'));
+$('#mobile-new-btn').addEventListener('click', () => navigate('create'));
+$('#create-back').addEventListener('click', () => navigate('tasks'));
+$('#goto-curves').addEventListener('click', () => navigate('curves'));
+$('#sidebar-health').addEventListener('click', () => navigate('monitor'));
+$('#dt-back').addEventListener('click', () => {
+  detailId = null;
+  detailRun = null;
+  navigate('tasks');
+});
+
+/* ---------------- System Monitor ---------------- */
 
 let sysLast = null;
 let sysBusy = false;
@@ -112,6 +180,7 @@ const fmtBytes = (n) => {
   }
   return `${i === 0 || x >= 100 ? Math.round(x) : x.toFixed(1)}${units[i]}`;
 };
+
 const fmtDur = (sec) => {
   const s = Math.max(0, Math.round(Number(sec) || 0));
   const d = Math.floor(s / 86400);
@@ -149,7 +218,7 @@ function renderSystem(d) {
   const host = d.host || {};
   const sev = d.severity || 'ok';
 
-  // compact header strip (visible on every tab)
+  // Sidebar health widget
   sysSetText('#sys-conc', `${c.inflight ?? 0}/${c.budget ?? '—'}`);
   sysSetTone('#sys-conc', c.severity || 'ok');
   const rpsLim = c.rpsLimit > 0 ? c.rpsLimit : null;
@@ -158,7 +227,7 @@ function renderSystem(d) {
   const edgeLabel = c.edgeState === 'cooling'
     ? `冷却 ${Math.ceil((c.edgeCoolRemainingMs || 0) / 1000)}s`
     : c.edgeState === 'probing'
-      ? '探针恢复中'
+      ? '探针恢复'
       : null;
   const rpsText = edgeLabel || (rpsLim ? `${rpsAct}/${rpsLim}` : `${rpsAct}/不限`);
   const rpsTone = c.edgeState && c.edgeState !== 'normal' ? 'warn' : 'ok';
@@ -172,21 +241,13 @@ function renderSystem(d) {
   sysSetTone('#sys-mem', mem.severity || 'ok');
   sysSetText('#sys-disk', disk.ok && disk.usedPct != null ? `${disk.usedPct}%` : '—');
   sysSetTone('#sys-disk', disk.severity || 'ok');
-  const tip = (sel, text) => {
-    const n = $(sel);
-    if (n && n.parentElement) n.parentElement.title = text;
-  };
-  tip('#sys-conc', `在飞 ${c.inflight ?? 0} / 预算 ${c.budget ?? '—'}，活跃任务 ${c.runs ?? 0}，保护级别 ${c.level == null ? '—' : `${Math.round(c.level * 100)}%`}`);
-  tip('#sys-rps', `全局实时 ${rpsAct} RPS，有效上限 ${rpsLim ?? '不限'} RPS（设定 ${rpsTgt ?? '不限'} RPS），边缘状态：${edgeLabel || '正常'}，累计熔断 ${c.edgeTrips ?? 0} 次`);
-  tip('#sys-load', load.avg ? `负载 1m ${load.avg[0]} / 5m ${load.avg[1]} / 15m ${load.avg[2]}，每核 ${load.perCore ?? '—'}（${load.cores ?? '—'} 核）` : '当前平台不支持 loadavg');
-  tip('#sys-cpu', `${cpu.model || 'CPU'} · ${cpu.cores ?? '—'} 核 · user ${cpu.userPct ?? 0}% / sys ${cpu.systemPct ?? 0}%`);
-  tip('#sys-mem', `主机已用 ${fmtBytes(mem.usedBytes)} / ${fmtBytes(mem.totalBytes)}，可用 ${fmtBytes(mem.availableBytes)}；进程 RSS ${fmtBytes(proc.rssBytes)}${proc.rssBudgetBytes ? ` / 预算 ${fmtBytes(proc.rssBudgetBytes)}（${proc.rssPct}%）` : ''}`);
-  tip('#sys-disk', disk.ok ? `数据盘已用 ${fmtBytes(disk.usedBytes)} / ${fmtBytes(disk.totalBytes)}，可用 ${fmtBytes(disk.availableBytes)}` : '磁盘容量不可用');
+  sysSetTone('#nav-sys-dot', sev);
+  sysSetTone('#sb-health-dot', sev);
 
-  // detailed card on the run tab
+  // Monitor page
   sysSetText('#sys-state', SYS_SEV_TEXT[sev] || sev);
   sysSetPill('#sys-state', sev);
-  sysSetText('#sys-updated', d.ts ? `更新于 ${fmtTime(d.ts)}` : '');
+  sysSetText('#sys-updated', d.ts ? `更新于 ${fmtTime(d.ts)} · 每 4 秒刷新` : '每 4 秒刷新');
   sysSetText('#sys-k-conc', `${c.inflight ?? 0}/${c.budget ?? '—'}`);
   sysSetTone('#sys-k-conc', c.severity || 'ok');
   sysSetText('#sys-k-rps', rpsText);
@@ -195,6 +256,7 @@ function renderSystem(d) {
   if (rpsInp && document.activeElement !== rpsInp && !rpsInp.dataset.dirty && c.rpsTarget != null) {
     rpsInp.value = String(c.rpsTarget);
   }
+  $$('#rps-quick .chip').forEach((b) => b.classList.toggle('on', Number(b.dataset.rps) === Number(c.rpsTarget)));
   sysSetText('#sys-k-load', load.avg ? Number(load.avg[0]).toFixed(2) : '—');
   sysSetTone('#sys-k-load', load.severity || 'ok');
   sysSetText('#sys-k-cpu', `${cpu.usagePct ?? 0}%`);
@@ -223,6 +285,7 @@ function renderSystem(d) {
       ? { label: 'cgroup 内存', value: `${mem.cgroup.usedPct ?? 0}% · ${fmtBytes(mem.cgroup.usedBytes)}/${fmtBytes(mem.cgroup.limitBytes)}`, pct: mem.cgroup.usedPct, sev: mem.cgroup.severity || 'ok' }
       : null,
   ].filter(Boolean);
+
   const meterBox = $('#sys-meters');
   const sigMeters = meters.map((m) => m.label).join('|');
   if (meterBox._sig !== sigMeters || meterBox.children.length !== meters.length) {
@@ -265,7 +328,6 @@ function renderSystem(d) {
   if (alertBox.textContent !== alertText) alertBox.textContent = alertText;
   alertBox.classList.toggle('hidden', !alerts.length);
   alertBox.classList.toggle('warn', alerts.length > 0 && sev !== 'crit');
-  alertBox.classList.toggle('bad', sev === 'crit');
 
   const diskMeta = disk.ok
     ? [
@@ -294,13 +356,13 @@ function renderSystem(d) {
   const sig = JSON.stringify(rows.map((t) => [t.id, t.state, t.active, t.limit, t.base, t.name]));
   if (tb._sig !== sig) {
     tb._sig = sig;
-    tb.innerHTML = '';
+    const frag = document.createDocumentFragment();
     if (!rows.length) {
       const tr = el('tr');
       const td = el('td', 'hint', '暂无活跃的发送任务');
       td.colSpan = 5;
       tr.append(td);
-      tb.append(tr);
+      frag.append(tr);
     } else {
       for (const t of rows.slice(0, 20)) {
         const tr = el('tr');
@@ -311,9 +373,10 @@ function renderSystem(d) {
           el('td', 'num', t.limit == null ? '—' : String(t.limit)),
           el('td', 'num', t.base == null ? '—' : String(t.base)),
         );
-        tb.append(tr);
+        frag.append(tr);
       }
     }
+    tb.replaceChildren(frag);
   }
 }
 
@@ -324,8 +387,6 @@ async function loadSystem() {
     const data = await api('/api/system');
     renderSystem(data);
   } catch {
-    // the 4 s poll must not toast on every tick while the server restarts;
-    // only blank the monitor when there is no earlier reading to keep showing
     if (!sysLast) {
       for (const id of ['sys-conc', 'sys-rps', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk']) sysSetText(`#${id}`, '—');
       sysSetText('#sys-updated', '监控不可用');
@@ -335,7 +396,39 @@ async function loadSystem() {
   }
 }
 
-/* curve math (mirrors ctvsig/lib/curve.js) */
+$('#sys-refresh').addEventListener('click', loadSystem);
+$('#sys-rps-input').addEventListener('input', (e) => { e.target.dataset.dirty = '1'; });
+$('#sys-rps-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#sys-rps-save').click(); });
+
+async function applyGlobalRps(val) {
+  if (!Number.isFinite(val) || val < 0 || val > 5000) {
+    return toast('全局 RPS 必须在 0–5000 之间（0 表示不限速）', true);
+  }
+  const out = await api('/api/system/rps', { method: 'POST', body: { maxGlobalRps: val } });
+  const inp = $('#sys-rps-input');
+  delete inp.dataset.dirty;
+  inp.value = String(out.maxGlobalRps);
+  toast(out.maxGlobalRps > 0 ? `全局限速已调至 ${out.maxGlobalRps} RPS` : '已关闭全局 RPS 限速');
+  loadSystem();
+}
+
+$('#sys-rps-save').addEventListener('click', () => withBusy($('#sys-rps-save'), async () => {
+  try {
+    await applyGlobalRps(Number($('#sys-rps-input').value));
+  } catch (err) {
+    toast(err.message, true);
+  }
+}));
+$$('#rps-quick .chip').forEach((b) => b.addEventListener('click', async () => {
+  try {
+    await applyGlobalRps(Number(b.dataset.rps));
+  } catch (err) {
+    toast(err.message, true);
+  }
+}));
+
+/* ---------------- Curve Math ---------------- */
+
 function curveAt(nodes, x) {
   const pts = Array.isArray(nodes) ? nodes : [];
   if (!pts.length) return 0;
@@ -355,41 +448,14 @@ function curveAt(nodes, x) {
   }
   return pts[pts.length - 1][1];
 }
+
 function hourlyShares(nodes) {
   const vals = Array.from({ length: 24 }, (_, h) => Math.max(0, curveAt(nodes, h)));
   const total = vals.reduce((a, b) => a + b, 0);
   return vals.map((v) => (total > 0 ? +((v / total) * 100).toFixed(1) : 0));
 }
 
-/* ---------------- tabs & monitor collapse ---------------- */
-
-function setSysExpanded(open, persist = true) {
-  const details = $('#sys-details');
-  const btn = $('#sys-toggle');
-  if (details) details.classList.toggle('hidden', !open);
-  if (btn) btn.textContent = open ? '收起详情' : '展开详情';
-  if (persist) {
-    try { localStorage.setItem('ctvsig_sys_open', open ? '1' : '0'); } catch {}
-  }
-}
-
-setSysExpanded((() => {
-  try { return localStorage.getItem('ctvsig_sys_open') === '1'; } catch { return false; }
-})(), false);
-
-$('#sys-toggle').addEventListener('click', () => {
-  setSysExpanded($('#sys-details').classList.contains('hidden'));
-});
-
-$('#sysbar').addEventListener('click', () => {
-  if (!$('#tab-run').classList.contains('on')) switchTab('run');
-  setSysExpanded(true);
-  $('#sys-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
-});
-
-$$('#tabs button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-
-/* ---------------- boot ---------------- */
+/* ---------------- Boot & Reference Catalogs ---------------- */
 
 async function boot() {
   const [metaData, appsData, presetsData, curvesData, runsData, sysData] = await Promise.all([
@@ -413,11 +479,9 @@ async function boot() {
   lastRunsSig = runsSignature(lastRuns);
   renderRunsTable(lastRuns);
   if (sysData) renderSystem(sysData);
-  if (sseConnected) $('#live').classList.add('on');
+  applyHashRoute();
 }
 
-/** Server-side limits drive the form: the count box accepts exactly what the
- * API will take, so an over-cap number is visible before the request. */
 function applyLimits() {
   const lim = meta.limits || {};
   const set = (sel, k) => {
@@ -435,32 +499,31 @@ function applyLimits() {
   if (c && lim.maxCount) c.title = `单条任务上限 ${lim.maxCount} 条（服务端限制）`;
 }
 
-/** Fill the country datalist behind the geo field and the picker next to it. */
 function fillGeos() {
   const dl = $('#geo-codes');
-  dl.innerHTML = '';
-  dl.append(Object.assign(el('option', '', '全部地区按密度'), { value: 'all' }));
-  for (const g of meta.geos) dl.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
-  // the old single-country selector, kept beside the free-form field: picking
-  // one writes it into the field, exactly like before multi-region existed
+  const dlFrag = document.createDocumentFragment();
+  dlFrag.append(Object.assign(el('option', '', '全部地区按密度'), { value: 'all' }));
+  for (const g of meta.geos) dlFrag.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+  dl.replaceChildren(dlFrag);
+
   const sel = $('#run-geo');
-  sel.innerHTML = '';
-  sel.append(Object.assign(el('option', '', '选择地区…'), { value: '' }));
-  sel.append(Object.assign(el('option', '', '全部地区（按密度）'), { value: 'all' }));
-  for (const g of meta.geos) sel.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+  const selFrag = document.createDocumentFragment();
+  selFrag.append(Object.assign(el('option', '', '选择地区…'), { value: '' }));
+  selFrag.append(Object.assign(el('option', '', '全部地区（按密度）'), { value: 'all' }));
+  for (const g of meta.geos) selFrag.append(Object.assign(el('option', '', `${g.cc} · ${g.lang}`), { value: g.cc }));
+  sel.replaceChildren(selFrag);
   syncGeoPicker();
 }
 
-/** Quick pick → write the field, as the single selector always did. */
 function addGeo(cc) {
   if (!cc) return;
   $('#run-geos').value = cc;
   syncGeoPicker();
+  syncQuickChips();
   loadFill();
   refreshCurvePreview();
 }
 
-/** Keep the quick picker mirroring the field; blank while several are listed. */
 function syncGeoPicker() {
   const list = readGeos();
   const sel = $('#run-geo');
@@ -468,7 +531,6 @@ function syncGeoPicker() {
   else sel.value = '';
 }
 
-/** `US:3,DE:1` → normalized list, weight included. Junk entries are dropped. */
 function readGeos() {
   const out = [];
   const seen = new Set();
@@ -483,8 +545,6 @@ function readGeos() {
   return out;
 }
 
-/** Display form of a task's frozen geo pair; equal weights drop the `:1`.
- * Tasks older than the pair carry only `geoMode` — show that as it was stored. */
 function geoLabel(def) {
   const list = def && def.geoList;
   if (!Array.isArray(list) || !list.length) return (def && def.geoMode) || '—';
@@ -499,37 +559,92 @@ const TZ_CHOICES = ['UTC', 'America/New_York', 'America/Chicago', 'America/Denve
 
 function fillTzOptions() {
   const sel = $('#curve-tz');
-  sel.innerHTML = '';
-  sel.append(Object.assign(el('option', '', '跟随任务地区（不锚定）'), { value: '' }));
+  const frag = document.createDocumentFragment();
+  frag.append(Object.assign(el('option', '', '跟随任务地区（不锚定）'), { value: '' }));
   const zones = new Set(TZ_CHOICES);
   for (const g of meta.geos) for (const tz of g.tz || []) zones.add(tz);
-  for (const tz of [...zones].sort()) sel.append(Object.assign(el('option', '', tz), { value: tz }));
+  for (const tz of [...zones].sort()) frag.append(Object.assign(el('option', '', tz), { value: tz }));
+  sel.replaceChildren(frag);
 }
 
-/* ---------------- app templates: one app, several arms, two pools ---------------- */
+/* ---------------- App Templates (Independent View 4) ---------------- */
 
 const ARM_TEXT = { ctv: 'CTV 曝光（电视）', vta: 'VTA 曝光（手机）', cta: 'CTA 点击（手机）' };
 const ARM_ORDER = ['ctv', 'vta', 'cta'];
+
+function setAppDirty(dirty) {
+  appDirty = Boolean(dirty);
+  $('#app-dirty-pill').classList.toggle('hidden', !appDirty);
+}
+
+function setAppSubtab(sub) {
+  $$('#app-subtabs .seg-btn').forEach((b) => b.classList.toggle('on', b.dataset.sub === sub));
+  for (const key of ['overview', 'arms', 'promos', 'pids']) {
+    $(`#app-panel-${key}`).classList.toggle('hidden', key !== sub);
+  }
+  if (sub === 'arms' && currentApp) {
+    const pick = currentArmEdit && currentArmEdit.appId === currentApp.id && currentApp.arms[currentArmEdit.arm]
+      ? currentArmEdit.arm
+      : ARM_ORDER.find((a) => currentApp.arms && currentApp.arms[a]);
+    if (pick) openArmEditor(currentApp, pick);
+  }
+}
+
+$$('#app-subtabs .seg-btn').forEach((b) => b.addEventListener('click', () => setAppSubtab(b.dataset.sub)));
+
+$$('#arm-switch-tabs .seg-btn').forEach((b) => b.addEventListener('click', () => {
+  if (!currentApp) return;
+  const arm = b.dataset.arm;
+  if (!currentApp.arms || !currentApp.arms[arm]) return toast(`应用当前未启用 ${arm.toUpperCase()} 臂`, true);
+  syncArmEditToDraft();
+  openArmEditor(currentApp, arm);
+}));
 
 function applyAppTemplatesData(rows, { skipRefresh = false } = {}) {
   appTemplates = rows || [];
   $('#app-count').textContent = `${appTemplates.length} 个应用`;
   const sel = $('#app-list');
-  const frag = document.createDocumentFragment();
+  const selFrag = document.createDocumentFragment();
   for (const a of appTemplates) {
     const tags = (a.armList || []).map((x) => x.toUpperCase()).join('/');
-    frag.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'}`), { value: a.id }));
+    selFrag.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'}`), { value: a.id }));
   }
-  sel.replaceChildren(frag);
+  sel.replaceChildren(selFrag);
+
   if (appTemplates.length) {
     const keep = appTemplates.find((a) => a.id === (currentApp && currentApp.id)) || appTemplates[0];
     sel.value = keep.id;
     openApp(keep);
   } else {
     currentApp = null;
-    renderApp({ name: '', app: {}, arms: {}, promotions: [] });
+    renderApp({ name: '', app: {}, arms: {}, promotions: [], pids: [] });
   }
+  renderAppRail();
   if (!skipRefresh) refreshRunOptions();
+}
+
+function renderAppRail() {
+  const rail = $('#app-list-cards');
+  const frag = document.createDocumentFragment();
+  for (const a of appTemplates) {
+    const tags = (a.armList || []).map((x) => x.toUpperCase()).join(' / ') || '无启用臂';
+    const item = el('button', `app-card-item${currentApp && currentApp.id === a.id ? ' on' : ''}`);
+    item.type = 'button';
+    item.append(
+      el('strong', '', a.name || a.id),
+      el('span', '', `${tags} · ${(a.promotions || []).length} 剧 / ${(a.pids || []).length} PID`),
+    );
+    item.addEventListener('click', () => {
+      $('#app-list').value = a.id;
+      openApp(a);
+      renderAppRail();
+    });
+    frag.append(item);
+  }
+  if (!appTemplates.length) {
+    frag.append(el('p', 'hint', '还没有应用模板，点击右上角「新建应用」创建。'));
+  }
+  rail.replaceChildren(frag);
 }
 
 async function loadAppTemplates(opts = {}) {
@@ -537,10 +652,13 @@ async function loadAppTemplates(opts = {}) {
   applyAppTemplatesData(data.rows, opts);
 }
 
-/** Work on a deep copy so an unsaved edit never leaks into the run form. */
 function openApp(a) {
   currentApp = JSON.parse(JSON.stringify(a));
+  currentArmEdit = null;
+  setAppDirty(false);
   renderApp(currentApp);
+  const firstArm = ARM_ORDER.find((arm) => currentApp.arms && currentApp.arms[arm]);
+  if (firstArm) openArmEditor(currentApp, firstArm);
 }
 
 function renderApp(a) {
@@ -548,25 +666,39 @@ function renderApp(a) {
   $('#a-package').value = (a.app && a.app.package) || '';
   $('#a-platform').value = (a.app && a.app.platform) || 'android';
   if (!Array.isArray(a.pids)) a.pids = [];
-  // armProfiles come from the server list; a fresh/unsaved app re-derives what
-  // it can locally so the flags line is never blank
-  if (!Array.isArray(a.armProfiles) || !a.armProfiles.length) a.armProfiles = ARM_ORDER.filter((x) => a.arms && a.arms[x]).map((x) => localProfile(a, x));
+  if (!Array.isArray(a.armProfiles) || !a.armProfiles.length) {
+    a.armProfiles = ARM_ORDER.filter((x) => a.arms && a.arms[x]).map((x) => localProfile(a, x));
+  }
   const host = $('#app-arms');
-  host.innerHTML = '';
-  for (const arm of ARM_ORDER) host.append(armCard(a, arm));
+  const armFrag = document.createDocumentFragment();
+  for (const arm of ARM_ORDER) armFrag.append(armCard(a, arm));
+  host.replaceChildren(armFrag);
+
   const pool = $('#app-pool');
-  pool.innerHTML = '';
-  (a.promotions || []).forEach((p, i) => pool.append(poolRow(a, p, i)));
-  if (!(a.promotions || []).length) pool.append(el('p', 'hint', '还没有剧集。点「+ 剧集」添加；CTV/VTA/CTA 三臂共用这里的 c 与 deep link。'));
+  const poolFrag = document.createDocumentFragment();
+  (a.promotions || []).forEach((p, i) => poolFrag.append(poolRow(a, p, i)));
+  if (!(a.promotions || []).length) {
+    poolFrag.append(el('p', 'hint', '还没有剧集。点「+ 剧集」添加；CTV/VTA/CTA 三臂共用这里的 c 与 deep link。'));
+  }
+  pool.replaceChildren(poolFrag);
   $('#app-pool-total').textContent = poolTotalText(a.promotions);
+
   const pids = $('#app-pids');
-  pids.innerHTML = '';
-  (a.pids || []).forEach((p, i) => pids.append(pidRow(a, p, i)));
-  if (!(a.pids || []).length) pids.append(el('p', 'hint', '还没有 PID。点「+ PID」添加；每条臂的 pid 参数都从这里按任务比例抽取。'));
+  const pidFrag = document.createDocumentFragment();
+  (a.pids || []).forEach((p, i) => pidFrag.append(pidRow(a, p, i)));
+  if (!(a.pids || []).length) {
+    pidFrag.append(el('p', 'hint', '还没有 PID。点「+ PID」添加；每条臂的 pid 参数都从这里按任务比例抽取。'));
+  }
+  pids.replaceChildren(pidFrag);
   $('#app-pid-total').textContent = poolTotalText(a.pids);
+
+  $$('#arm-switch-tabs .seg-btn').forEach((b) => {
+    const enabled = Boolean(a.arms && a.arms[b.dataset.arm]);
+    b.disabled = !enabled;
+    b.classList.toggle('on', Boolean(currentArmEdit && currentArmEdit.arm === b.dataset.arm));
+  });
 }
 
-/** "合计 100.00%" plus a warning when a pool is not a full distribution. */
 function poolTotalText(rows) {
   if (!Array.isArray(rows) || !rows.length) return '';
   const sum = rows.reduce((s, r) => s + Math.max(0, Number(r.weight) || 0), 0);
@@ -574,8 +706,6 @@ function poolTotalText(rows) {
   return Math.abs(sum - 100) < 0.005 ? text : `${text}（保存时按比例归一到 100%）`;
 }
 
-/** Local mirror of `appTemplate.armProfile`, for an app that has not been
- * saved yet (the server's normalization has not run). */
 function localProfile(a, arm) {
   const raw = (a.arms || {})[arm] || {};
   const names = new Set((raw.query || []).map(([k]) => String(k).toLowerCase()).concat((raw.headers || []).map(([k]) => String(k).toLowerCase())));
@@ -598,12 +728,14 @@ function armCard(a, arm) {
   const isEditing = Boolean(currentArmEdit && currentArmEdit.appId === a.id && currentArmEdit.arm === arm);
   const card = el('div', `arm-card${raw && raw.enabled === false ? ' disabled' : ''}${isEditing ? ' active-arm' : ''}`);
   const head = el('div', 'row between');
+  head.style.marginBottom = '6px';
   head.append(el('h4', '', ARM_TEXT[arm]));
   const chk = el('input');
   chk.type = 'checkbox';
   chk.checked = Boolean(raw);
   chk.title = '该应用是否启用此信号臂';
   chk.addEventListener('change', () => {
+    setAppDirty(true);
     if (chk.checked && !a.arms[arm]) {
       a.arms[arm] = armScaffold(arm);
       renderApp(a);
@@ -613,7 +745,6 @@ function armCard(a, arm) {
     }
   });
   const lbl = el('label', 'chk');
-  lbl.style.margin = '0';
   lbl.append(chk, el('span', '', '启用'));
   head.append(lbl);
   card.append(head);
@@ -626,6 +757,7 @@ function armCard(a, arm) {
   url.placeholder = 'https://…';
   url.addEventListener('change', () => {
     raw.url = url.value.trim();
+    setAppDirty(true);
   });
   card.append(el('label', '', '接口地址'), url);
   const qn = (raw.query || []).length;
@@ -650,22 +782,19 @@ function armCard(a, arm) {
     card.append(el('div', `arm-meta${profile.verified ? '' : ' warn'}`, bits.join(' · ')));
   }
   const btn = el('button', 'mini', '编辑请求');
+  btn.type = 'button';
+  btn.style.marginTop = '8px';
   btn.addEventListener('click', () => {
     openArmEditor(a, arm);
-    renderApp(a);
-    $('#tpl-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    setAppSubtab('arms');
   });
   card.append(btn);
   return card;
 }
 
-/** A ready-made arm shape, so "enable" does not produce an unrunnable arm.
- * The CTV shape follows the measured Facebook recipe (no click id); the mobile
- * arms keep their click id, which is how a handset impression is traced. */
 function armScaffold(arm) {
   const common = [
     ['af_xp', 'social'],
-    // the channel handle always comes from the app's pid pool
     ['pid', '{{promo_pid}}'],
     ['c', '{{promo_c}}'],
     ['deep_link_value', '{{promo_deep_link}}'],
@@ -682,7 +811,6 @@ function armScaffold(arm) {
     ['af_ip', '{{ip}}'],
     ['af_ua', '{{ua}}'],
   ];
-  // a click id belongs to the handset arms; the measured TV impression has none
   const q = [...common, ...device, ...tail];
   if (arm !== 'ctv') q.push(['clickid', '{{clickid}}']);
   return {
@@ -705,7 +833,7 @@ function poolRow(a, p, i) {
   name.value = p.name || '';
   name.placeholder = '剧名';
   name.title = '剧名（只用于面板显示与统计）';
-  name.addEventListener('change', () => (p.name = name.value));
+  name.addEventListener('change', () => { p.name = name.value; setAppDirty(true); });
   const number = el('input');
   number.value = p.number || '';
   number.placeholder = '剧集号';
@@ -716,13 +844,14 @@ function poolRow(a, p, i) {
     if (!p.c) p.c = `linkpro-fb{zshi_${p.number}}`;
     if (!p.deep_link_value) p.deep_link_value = `home_${p.number}_0_0_`;
     if (!p.url) p.url = `https://www.flickreels.net/app-landing_page/${p.number}`;
+    setAppDirty(true);
     renderApp(a);
   });
   const c = el('input');
   c.value = p.c || '';
   c.placeholder = 'c 参数';
   c.className = 'mono';
-  c.addEventListener('change', () => (p.c = c.value.trim()));
+  c.addEventListener('change', () => { p.c = c.value.trim(); setAppDirty(true); });
   const w = el('input');
   w.type = 'number';
   w.min = '0';
@@ -731,41 +860,36 @@ function poolRow(a, p, i) {
   w.value = String(p.weight == null ? 0 : p.weight);
   w.title = '默认剧集比例（%），任务里可再分配';
   w.addEventListener('change', () => {
-    // pool percentages are linked too: the other rows absorb the difference
     const rows = a.promotions || [];
     const next = MixMath.rebalanceWeights(rows.map((x) => clampPct(x.weight)), i, w.value);
     rows.forEach((x, k) => (x.weight = next[k]));
+    setAppDirty(true);
     renderApp(a);
   });
   const del = el('button', 'del', '×');
+  del.type = 'button';
   del.title = '从剧集池删除';
   del.addEventListener('click', () => {
     a.promotions.splice(i, 1);
-    // the pool stays a 100% distribution: the remaining rows absorb the share
     const rest = a.promotions || [];
     if (rest.length) {
       const next = MixMath.normalizeWeights(rest.map((x) => clampPct(x.weight)));
       rest.forEach((x, k) => (x.weight = next[k]));
     }
+    setAppDirty(true);
     renderApp(a);
   });
   row.append(name, number, c, w, del);
   return row;
 }
 
-/** Clamp a percentage to [0, 100], keeping two decimals. Linked edits use
- * `MixMath.splitPct` so the whole group always totals exactly 100%. */
 const clampPct = MixMath.clampPct;
 
-/** Even percentages over `n` rows summing to exactly 100. */
 function evenPcts(ids) {
   const pcts = MixMath.normalizeWeights(ids.map(() => 1));
   return Object.fromEntries(ids.map((id, i) => [id, pcts[i]]));
 }
-/** A pool's own percentages, normalized to a 100% distribution. Only rows the
- * pool itself sends (weight > 0) join the task: a 0% pool row must not appear
- * pre-checked at 0%, which is the "is it 0% or 14%?" ambiguity. A pool where
- * nothing is enabled falls back to an even split so it is still usable. */
+
 function poolPcts(rows) {
   const list = rows || [];
   if (!list.length) return {};
@@ -778,9 +902,6 @@ function poolPcts(rows) {
   return Object.fromEntries(positive.map((r, i) => [r.id, next[i]]));
 }
 
-/** Apply a linked edit to one row of a `{ id: percent }` group: the other rows
- * absorb the rest in proportion to their current values, so the group sums to
- * 100 and every displayed number is the real share. */
 function linkedEdit(group, id, value) {
   const ids = Object.keys(group);
   const idx = ids.indexOf(id);
@@ -790,17 +911,11 @@ function linkedEdit(group, id, value) {
   return group;
 }
 
-/** Rewrite a focused percentage input whose text is outside 0–100, so the
- * displayed number never disagrees with the group it just rebalanced. In-range
- * typing is left alone, which keeps the caret where the operator put it. */
 function clampInputText(inp) {
   const raw = Number(inp.value);
   if (inp.value !== '' && (raw < 0 || raw > 100)) inp.value = String(clampPct(raw));
 }
 
-/** Keep a mix group a real distribution: if it does not total 100 (an app was
- * re-saved with an arm/pool row added or removed), every member absorbs the
- * difference in proportion to its current value. */
 function renormalizeGroup(group) {
   const ids = Object.keys(group);
   if (!ids.length) return group;
@@ -811,9 +926,18 @@ function renormalizeGroup(group) {
   return group;
 }
 
-/** Push the group's percentages into the inputs already on screen. `skipId`
- * leaves the input the operator is typing in untouched, so its caret never
- * jumps while the other rows rebalance. */
+function renderMixBar(barSel, values) {
+  const bar = $(barSel);
+  if (!bar) return;
+  const frag = document.createDocumentFragment();
+  values.filter((v) => v > 0).forEach((v, i) => {
+    const seg = el('div', `mix-seg seg-c${i % 7}`);
+    seg.style.width = `${v}%`;
+    frag.append(seg);
+  });
+  bar.replaceChildren(frag);
+}
+
 function syncGroupInputs(key, group, totalId, skipId) {
   const map = mixState.inputs[key];
   if (map) {
@@ -822,11 +946,12 @@ function syncGroupInputs(key, group, totalId, skipId) {
       input.value = String(group[id]);
     }
   }
-  if (totalId) setTotal(totalId, Object.values(group).map((v) => clampPct(v)));
+  const vals = Object.values(group).map((v) => clampPct(v));
+  if (totalId) setTotal(totalId, vals);
+  const barId = key === 'arms' ? '#run-mix-arm-bar' : key === 'promos' ? '#run-mix-promo-bar' : '#run-mix-pid-bar';
+  renderMixBar(barId, vals);
 }
 
-/** One pid pool row: the channel handle, its display name, the campaign
- * prefix it requires, and the default percentage. */
 function pidRow(a, p, i) {
   const row = el('div', 'pool-row pid-row');
   row.append(el('span', 'hint', String(i + 1)));
@@ -839,19 +964,20 @@ function pidRow(a, p, i) {
     p.pid = pid.value.trim();
     if (!p.id) p.id = p.pid;
     if (!p.name) p.name = p.pid;
+    setAppDirty(true);
     renderApp(a);
   });
   const name = el('input');
   name.value = p.name || '';
   name.placeholder = '渠道名';
   name.title = '渠道名（只用于面板显示与统计）';
-  name.addEventListener('change', () => (p.name = name.value.trim()));
+  name.addEventListener('change', () => { p.name = name.value.trim(); setAppDirty(true); });
   const prefix = el('input');
   prefix.value = p.cPrefix || '';
   prefix.placeholder = 'c 前缀（可选）';
   prefix.className = 'mono';
-  prefix.title = '该渠道的 campaign 前缀，如 linkpro-tk；填写后剧集的 c 会改写成 该前缀{剧集id}，避免 TikTok 的 pid 带 Facebook 的 c';
-  prefix.addEventListener('change', () => (p.cPrefix = prefix.value.trim()));
+  prefix.title = '该渠道的 campaign 前缀，如 linkpro-tk';
+  prefix.addEventListener('change', () => { p.cPrefix = prefix.value.trim(); setAppDirty(true); });
   const w = el('input');
   w.type = 'number';
   w.min = '0';
@@ -860,13 +986,14 @@ function pidRow(a, p, i) {
   w.value = String(p.weight == null ? 0 : p.weight);
   w.title = '默认 PID 比例（%），任务里可再分配';
   w.addEventListener('change', () => {
-    // linked like the drama pool: the other channels absorb the difference
     const rows = a.pids || [];
     const next = MixMath.rebalanceWeights(rows.map((x) => clampPct(x.weight)), i, w.value);
     rows.forEach((x, k) => (x.weight = next[k]));
+    setAppDirty(true);
     renderApp(a);
   });
   const del = el('button', 'del', '×');
+  del.type = 'button';
   del.title = '从 PID 池删除';
   del.addEventListener('click', () => {
     a.pids.splice(i, 1);
@@ -875,19 +1002,18 @@ function pidRow(a, p, i) {
       const next = MixMath.normalizeWeights(rest.map((x) => clampPct(x.weight)));
       rest.forEach((x, k) => (x.weight = next[k]));
     }
+    setAppDirty(true);
     renderApp(a);
   });
   row.append(pid, name, prefix, w, del);
   return row;
 }
 
-/** The full per-arm editor: the same binder the single-template page used, but
- * scoped to one arm of the app (query/headers/body/expect). */
 function openArmEditor(a, arm) {
   const raw = a.arms[arm];
   if (!raw) return;
   currentArmEdit = { appId: a.id, arm };
-  $('#arm-edit-target').textContent = `正在编辑应用「${a.name}」的 ${arm.toUpperCase()} 臂`;
+  $('#arm-edit-target').textContent = `正在编辑「${a.name}」的 ${arm.toUpperCase()} 臂`;
   $('#t-name').value = `${a.name} · ${ARM_TEXT[arm]}`;
   $('#t-arm').value = arm;
   $('#t-os').value = osText(raw.os || {});
@@ -906,24 +1032,21 @@ function openArmEditor(a, arm) {
   (raw.query || []).forEach((p) => tplRows.add('query', ...p));
   (raw.headers || []).forEach((p) => tplRows.add('headers', ...p));
   Object.entries(raw.successJson || {}).forEach(([k, v]) => tplRows.add('json', k, v));
+  $$('#arm-switch-tabs .seg-btn').forEach((b) => b.classList.toggle('on', b.dataset.arm === arm));
+  renderApp(a);
   const msg = $('#tpl-msg');
-  msg.textContent = `正在编辑应用「${a.name}」的 ${arm.toUpperCase()} 臂；「写回草稿」后，应用整体仍需在上方点「保存应用模板」。`;
+  msg.textContent = `修改会即时同步到应用草稿；完成后点右上角「保存应用模板」持久化。`;
   msg.className = 'msg';
 }
 
-/** Write the binder back into the arm of the *draft* app. Persisting is a
- * separate step ("保存应用模板"), so an arm edit and a pool edit saved in one
- * go never fight over which copy the server holds. */
-function saveArmEdit() {
-  const meta = currentArmEdit;
-  if (!currentApp || currentApp.id !== meta.appId) throw new Error('应用已被切换或重建，请重新打开该臂');
-  const raw = currentApp.arms[meta.arm];
-  if (!raw) throw new Error('该臂已不存在');
+function syncArmEditToDraft() {
+  const metaArm = currentArmEdit;
+  if (!metaArm || !currentApp || currentApp.id !== metaArm.appId) return false;
+  const raw = currentApp.arms && currentApp.arms[metaArm.arm];
+  if (!raw) return false;
   const payload = {
     url: $('#t-url').value.trim(),
     method: $('#t-method').value,
-    // any hand edit invalidates the "verified recipe" marker: the shape the
-    // SignalHub review measured is no longer what this arm sends
     verified: false,
     successStatus: $('#t-status').value,
     successBody: $('#t-sbody').value,
@@ -932,7 +1055,6 @@ function saveArmEdit() {
     notes: $('#t-notes').value,
     successJsonMode: $('#t-json-all').checked ? 'all' : 'any',
     query: tplRows.map.query.map((r) => {
-      // the pid is pooled: an arm's pid slot always binds the task's pid draw
       if (String(r.k.value).toLowerCase() === 'pid') return [r.k.value, '{{promo_pid}}'];
       return [r.k.value, r.v.value];
     }),
@@ -944,26 +1066,37 @@ function saveArmEdit() {
   const forbid = readList($('#t-forbid').value);
   if (bound.length || forbid.length) payload.expect = { ...(bound.length ? { bound } : {}), ...(forbid.length ? { forbid } : {}) };
   else if (raw.expect) payload.expect = null;
-  currentApp.arms[meta.arm] = { ...raw, ...payload };
-  if (payload.expect == null) delete currentApp.arms[meta.arm].expect;
-  // the arm shape changed, so the locally derived profile must follow it
+  currentApp.arms[metaArm.arm] = { ...raw, ...payload };
+  if (payload.expect == null) delete currentApp.arms[metaArm.arm].expect;
   currentApp.armProfiles = ARM_ORDER.filter((x) => currentApp.arms && currentApp.arms[x]).map((x) => localProfile(currentApp, x));
-  renderApp(currentApp);
-  const msg = $('#tpl-msg');
-  msg.textContent = `已把 ${meta.arm.toUpperCase()} 臂写入草稿；点上方「保存应用模板」才会落盘。`;
-  msg.className = 'msg';
+  return true;
 }
 
-let currentArmEdit = null;
+function saveArmEdit() {
+  const metaArm = currentArmEdit;
+  if (!currentApp || !metaArm || currentApp.id !== metaArm.appId) throw new Error('应用已被切换或重建，请重新打开该臂');
+  if (!syncArmEditToDraft()) throw new Error('该臂已不存在');
+  setAppDirty(true);
+  renderApp(currentApp);
+  const msg = $('#tpl-msg');
+  msg.textContent = `已把 ${metaArm.arm.toUpperCase()} 臂写入草稿；点右上角「保存应用模板」落盘。`;
+  msg.className = 'msg good';
+}
 
-/* ---- app template editor bindings ---- */
 $('#app-list').addEventListener('change', (e) => {
   const a = appTemplates.find((x) => x.id === e.target.value);
-  if (a) openApp(a);
+  if (a) {
+    openApp(a);
+    renderAppRail();
+  }
 });
 $('#app-new').addEventListener('click', () => {
   currentApp = { id: `app_${Date.now().toString(36)}`, name: '新应用', app: { name: '', package: '', platform: 'android' }, arms: {}, pids: [], promotions: [] };
+  currentArmEdit = null;
+  setAppDirty(true);
   renderApp(currentApp);
+  renderAppRail();
+  setAppSubtab('overview');
 });
 $('#app-del').addEventListener('click', async () => {
   if (!currentApp || !appTemplates.some((a) => a.id === currentApp.id)) return;
@@ -972,6 +1105,12 @@ $('#app-del').addEventListener('click', async () => {
   toast('已删除应用模板');
   await loadAppTemplates();
 });
+
+['#a-name', '#a-package', '#a-platform'].forEach((s) => $(s).addEventListener('input', () => setAppDirty(true)));
+$('#tpl-form').addEventListener('change', () => {
+  if (syncArmEditToDraft()) setAppDirty(true);
+});
+
 $('#app-pool-add').addEventListener('click', () => {
   if (!currentApp) return;
   const n = (currentApp.promotions || []).length + 1;
@@ -985,17 +1124,16 @@ $('#app-pool-add').addEventListener('click', () => {
     weight: 0,
     channels: {},
   });
-  // a new row joins at an even share: it carries the pool's average weight and
-  // the whole pool is normalized again, so the total stays 100% and the fresh
-  // drama actually gets sent (a 0% row would never fire)
   currentApp.promotions.forEach((p) => (p.weight = clampPct(p.weight)));
   const rows = currentApp.promotions;
   const old = rows.slice(0, -1);
   rows[rows.length - 1].weight = old.length ? old.reduce((s, p) => s + p.weight, 0) / old.length : 100;
   const next = MixMath.normalizeWeights(rows.map((p) => p.weight));
   rows.forEach((p, i) => (p.weight = next[i]));
+  setAppDirty(true);
   renderApp(currentApp);
 });
+
 $('#app-pid-add').addEventListener('click', () => {
   if (!currentApp) return;
   if (!Array.isArray(currentApp.pids)) currentApp.pids = [];
@@ -1007,10 +1145,10 @@ $('#app-pid-add').addEventListener('click', () => {
   rows[rows.length - 1].weight = old.length ? old.reduce((s, p) => s + p.weight, 0) / old.length : 100;
   const next = MixMath.normalizeWeights(rows.map((p) => p.weight));
   rows.forEach((p, i) => (p.weight = next[i]));
+  setAppDirty(true);
   renderApp(currentApp);
 });
-/** Even split for a pool: every row 100/n (the remainder goes to the largest
- * fractional parts, so the total is exactly 100%). */
+
 function evenPool(rows) {
   if (!Array.isArray(rows) || !rows.length) return;
   const next = MixMath.normalizeWeights(rows.map(() => 1));
@@ -1019,18 +1157,20 @@ function evenPool(rows) {
 $('#app-pool-even').addEventListener('click', () => {
   if (!currentApp) return;
   evenPool(currentApp.promotions);
+  setAppDirty(true);
   renderApp(currentApp);
 });
 $('#app-pid-even').addEventListener('click', () => {
   if (!currentApp) return;
   evenPool(currentApp.pids);
+  setAppDirty(true);
   renderApp(currentApp);
 });
+
 $('#app-save').addEventListener('click', () => withBusy($('#app-save'), async () => {
   const msg = $('#app-msg');
   if (!currentApp) return;
-  // read the identity fields from the form into the draft first, so a name
-  // typed and saved in one go is the name that is stored
+  if (currentArmEdit && currentArmEdit.appId === currentApp.id) syncArmEditToDraft();
   currentApp.name = $('#a-name').value.trim() || currentApp.name;
   currentApp.app = {
     name: $('#a-name').value.trim(),
@@ -1063,20 +1203,25 @@ $('#app-save').addEventListener('click', () => withBusy($('#app-save'), async ()
   try {
     const out = await api('/api/app-templates', { method: 'POST', body });
     fillCache.clear();
-    msg.textContent = '已保存';
+    setAppDirty(false);
+    msg.textContent = '已保存应用模板';
     msg.className = 'msg good';
+    toast('已保存应用模板');
     await loadAppTemplates({ skipRefresh: true });
     currentApp = JSON.parse(JSON.stringify(out.row));
     renderApp(currentApp);
+    renderAppRail();
     refreshRunOptions();
   } catch (err) {
     msg.textContent = err.message;
     msg.className = 'msg bad';
   }
 }));
+
 $('#app-preview').addEventListener('click', () => withBusy($('#app-preview'), async () => {
   const pre = $('#app-preview-out');
   if (!currentApp) return;
+  setAppSubtab('overview');
   pre.classList.remove('hidden');
   pre.textContent = '渲染中…';
   try {
@@ -1091,8 +1236,6 @@ $('#app-preview').addEventListener('click', () => withBusy($('#app-preview'), as
   }
 }));
 
-/** Real one-shot send per arm: an unverified arm must be probed before a task
- * relies on it, and a combined probe would hide which arm answered. */
 $$('.app-probe').forEach((btn) => btn.addEventListener('click', () => withBusy(btn, async () => {
   const pre = $('#app-preview-out');
   const msg = $('#app-msg');
@@ -1129,13 +1272,12 @@ async function loadFill({ immediate = false } = {}) {
   const box = $('#run-fill');
   const id = $('#run-template').value;
   if (!id || !id.startsWith('app:')) {
-    box.innerHTML = '';
+    box.replaceChildren();
     return;
   }
   const app = selectedApp();
   const first = readGeos()[0];
-  const cc = first && first.cc !== 'ALL' ? first.cc : null; // `all` previews on a random country
-  // Collapsed by default: avoid burning a POST /app-preview on initial page load
+  const cc = first && first.cc !== 'ALL' ? first.cc : null;
   if (!fillOpen) {
     renderAppFillShell(box, app, cc);
     return;
@@ -1155,7 +1297,7 @@ async function loadFill({ immediate = false } = {}) {
       if (seq === fillSeq) box.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
       return;
     }
-    if (seq !== fillSeq) return; // a newer selection already ran
+    if (seq !== fillSeq) return;
     renderAppFill(box, data, cc);
   };
   if (immediate) {
@@ -1181,7 +1323,6 @@ function renderAppFillShell(box, app, cc) {
   box.replaceChildren(head);
 }
 
-/** App fill: one section per enabled arm, each a real rendered URL. */
 function renderAppFill(box, data, cc) {
   const head = el('div', 'fill-head');
   head.append(el('b', '', `应用「${data.app?.name || ''}」· ${(data.arms || []).length} 个信号臂样本`));
@@ -1201,7 +1342,7 @@ function renderAppFill(box, data, cc) {
     if (a.error) {
       sec.append(el('p', 'hint', a.error));
     } else {
-      sec.append(el('div', 'fill-row is-sub', `${a.method} ${a.url}`));
+      sec.append(el('div', 'fill-row', `${a.method} ${a.url}`));
       const hs = Object.entries(a.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
       if (hs) sec.append(el('pre', 'preview', hs));
     }
@@ -1212,7 +1353,6 @@ function renderAppFill(box, data, cc) {
 
 const readList = (text) => String(text || '').split(',').map((s) => s.trim()).filter(Boolean);
 
-/** `os` is a shell → weight map; the field is `roku:9,tizen:1` text. */
 function osText(os) {
   return Object.entries(os || {}).map(([shell, w]) => `${shell}:${w}`).join(',');
 }
@@ -1244,21 +1384,20 @@ const tplRows = {
     const v = el('input');
     v.placeholder = '值 / {{字段}}';
     v.value = value;
-    // a pid row always comes from the pool; showing the literal pid it used to
-    // carry would invite an edit the save path would silently revert
     if (kind === 'query' && String(key).toLowerCase() === 'pid') {
       v.value = '{{promo_pid}}';
       v.title = 'PID 由渠道 PID 池按任务比例抽取；此处固定为 {{promo_pid}}';
       v.readOnly = true;
     }
     const del = el('button', '', '×');
+    del.type = 'button';
     del.addEventListener('click', () => {
       wrap.remove();
       this.map[kind] = this.map[kind].filter((r) => r.el !== wrap);
+      if (syncArmEditToDraft()) setAppDirty(true);
     });
     wrap.append(k, v, del);
-    const host = $(`#t-${kind}`);
-    host.append(wrap);
+    $(`#t-${kind}`).append(wrap);
     const row = { el: wrap, k, v };
     this.map[kind].push(row);
     [k, v].forEach((i) => i.addEventListener('focus', () => (lastFocus = i)));
@@ -1268,15 +1407,15 @@ const tplRows = {
 
 $$('[data-add]').forEach((b) => b.addEventListener('click', () => tplRows.add(b.dataset.add)));
 
-$('#tpl-save').addEventListener('click', async () => {
+$('#tpl-save').addEventListener('click', () => {
   const msg = $('#tpl-msg');
   if (!currentArmEdit) {
-    msg.textContent = '先在应用卡片的某个臂上点「编辑请求」';
+    msg.textContent = '先在「概览与试发」或上方选择信号臂';
     msg.className = 'msg bad';
     return;
   }
   try {
-    await saveArmEdit();
+    saveArmEdit();
   } catch (err) {
     msg.textContent = err.message;
     msg.className = 'msg bad';
@@ -1284,11 +1423,9 @@ $('#tpl-save').addEventListener('click', async () => {
 });
 
 $('#tpl-preview-btn').addEventListener('click', () => withBusy($('#tpl-preview-btn'), async () => {
-  if (!currentArmEdit || !currentApp) return toast('先在应用卡片的某个臂上点「编辑请求」', true);
+  if (!currentArmEdit || !currentApp) return toast('先选择一个信号臂', true);
   const pre = $('#tpl-preview');
   pre.textContent = '渲染中…';
-  // preview the *draft* arm, not the stored copy: what the operator is typing
-  // is what the URL must show, otherwise the button lies about unsaved edits
   const draft = JSON.parse(JSON.stringify(currentApp));
   const raw = (draft.arms || {})[currentArmEdit.arm];
   if (!raw) return (pre.textContent = '该臂已不存在');
@@ -1316,7 +1453,7 @@ $('#tpl-preview-btn').addEventListener('click', () => withBusy($('#tpl-preview-b
 }));
 
 $('#tpl-probe').addEventListener('click', () => withBusy($('#tpl-probe'), async () => {
-  if (!currentArmEdit || !currentApp) return toast('先在应用卡片的某个臂上点「编辑请求」', true);
+  if (!currentArmEdit || !currentApp) return toast('先选择一个信号臂', true);
   const pre = $('#tpl-probe-out');
   pre.textContent = '发送中…';
   try {
@@ -1336,10 +1473,9 @@ $('#tpl-probe').addEventListener('click', () => withBusy($('#tpl-probe'), async 
   }
 }));
 
-/* ---------------- field drawer ---------------- */
+/* ---------------- Field Drawer ---------------- */
 
 const drawer = {
-  fields: [],
   renderFields(filter) {
     const host = $('#field-list');
     if (!meta.fields) {
@@ -1367,47 +1503,64 @@ function insert(text) {
   i.value = i.value.slice(0, s) + text + i.value.slice(s);
   i.selectionStart = i.selectionEnd = s + text.length;
   i.focus();
+  if (syncArmEditToDraft()) setAppDirty(true);
 }
 
 $('#field-search').addEventListener('input', (e) => drawer.renderFields(e.target.value));
 
-/* ================= curves (SignalHub-style editor) ================= */
+/* ---------------- Curve Studio (Independent View 5) ---------------- */
 
-let curveNodes = []; // current editing buffer: [[h,w,b],...]
-let currentCurve = null; // the saved curve being edited, null = unsaved
+let curveNodes = [];
+let currentCurve = null;
+
+$$('#curve-lib-tabs .seg-btn').forEach((b) => b.addEventListener('click', () => {
+  const lib = b.dataset.lib;
+  $$('#curve-lib-tabs .seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.lib === lib));
+  $('#curve-lib-custom').classList.toggle('hidden', lib !== 'custom');
+  $('#curve-lib-presets').classList.toggle('hidden', lib !== 'presets');
+}));
 
 function applyCurvesData(rows, { skipRefresh = false } = {}) {
   curves = rows || [];
-  $('#curve-count').textContent = `${curves.length} 条`;
-  const body = $('#curve-tbl tbody');
+  $('#curve-count').textContent = String(curves.length);
+  const host = $('#curve-lib-list');
   const frag = document.createDocumentFragment();
+  if (!curves.length) {
+    frag.append(el('p', 'hint', '还没有保存的自定义曲线；在右侧绘制后点「保存曲线」。'));
+  }
   for (const c of curves) {
-    const tr = el('tr');
-    const nameTd = el('td');
-    nameTd.append(el('span', '', c.name), ' ');
+    const card = el('div', `curve-lib-item${currentCurve && currentCurve.id === c.id ? ' on' : ''}`);
+    const top = el('div', 'curve-lib-top');
+    top.append(el('strong', '', c.name));
     const spark = el('canvas', 'spark');
-    spark.width = 110;
-    spark.height = 26;
+    spark.width = 96;
+    spark.height = 24;
     drawSpark(spark, c.nodes);
-    nameTd.append(spark);
-    nameTd.style.cursor = 'pointer';
-    nameTd.addEventListener('click', () => editCurve(c));
-    const edit = el('button', 'mini', '编辑');
-    edit.addEventListener('click', () => editCurve(c));
+    top.append(spark);
+    const metaLine = el('div', 'meta', `${c.tz || '跟随地区'} · ${shapeText(c.nodes)}`);
+    const act = el('div', 'row tight');
+    act.style.marginTop = '6px';
     const use = el('button', 'mini', '用于任务');
-    use.addEventListener('click', () => useCurveForTask(c));
+    use.type = 'button';
+    use.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      useCurveForTask(c);
+    });
     const del = el('button', 'mini danger', '删');
-    del.addEventListener('click', async () => {
+    del.type = 'button';
+    del.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
       await api(`/api/curves/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
       toast('已删除曲线');
+      if (currentCurve && currentCurve.id === c.id) newCurve();
       loadCurves();
     });
-    const td = el('td', 'actions-cell');
-    td.append(edit, ' ', use, ' ', del);
-    tr.append(nameTd, el('td', '', c.tz || '跟随地区'), el('td', '', shapeText(c.nodes)), el('td', '', fmtDate(c.updatedAt)), td);
-    frag.append(tr);
+    act.append(use, del);
+    card.append(top, metaLine, act);
+    card.addEventListener('click', () => editCurve(c));
+    frag.append(card);
   }
-  body.replaceChildren(frag);
+  host.replaceChildren(frag);
   if (!skipRefresh) refreshRunOptions();
 }
 
@@ -1430,16 +1583,15 @@ function drawSpark(canvas, nodes) {
   const vals = Array.from({ length: 24 }, (_, x) => Math.max(0, curveAt(nodes, x)));
   const max = Math.max(...vals, 0.0001);
   const bw = w / 24;
-  // a compact curve sparkline (no bars) — matches the main charts
   ctx.beginPath();
   vals.forEach((v, i) => {
     const x = (i + 0.5) * bw;
-    const y = h - 1 - (v / max) * (h - 2);
+    const y = h - 2 - (v / max) * (h - 4);
     if (i) ctx.lineTo(x, y);
     else ctx.moveTo(x, y);
   });
-  ctx.strokeStyle = '#4ea1ff';
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = '#2563eb';
+  ctx.lineWidth = 1.6;
   ctx.lineJoin = 'round';
   ctx.stroke();
 }
@@ -1451,18 +1603,19 @@ function editCurve(c) {
   $('#curve-tz').value = c.tz || '';
   $('#curve-msg').textContent = '';
   curveSelected = 0;
+  applyCurvesData(curves, { skipRefresh: true });
   drawEditor();
 }
 
 function newCurve() {
   currentCurve = null;
-  // a plain flat day — the user reworks it in the editor
   curveNodes = [[0, 0.5, 0.5], [24, 0.5, 0.5]];
   $('#curve-name').value = '';
   $('#curve-tz').value = '';
   $('#curve-msg').textContent = '新曲线：拖动节点绘制后保存';
   $('#curve-msg').className = 'msg';
   curveSelected = 0;
+  applyCurvesData(curves, { skipRefresh: true });
   drawEditor();
 }
 
@@ -1471,24 +1624,20 @@ function useCurveForTask(c) {
   const opt = [...sel.options].find((o) => o.value === c.id);
   if (!opt) return toast('曲线列表未刷新', true);
   sel.value = c.id;
-  switchTab('run');
-  refreshCurvePreview();
+  navigate('create');
+  refreshCurvePreview(true);
   toast(`已选择曲线「${c.name}」`);
 }
 
-/* edit geometry: canvas maps 0..24 h horizontally and 0..1 vertically. The
- * padding comes from CHART so the editor's drag handles land exactly on the
- * same pixels as the shared renderer's curve. */
-const EDIT = { h: 230 };
+const EDIT = { h: 270 };
 let curveSelected = 0;
 let dragIndex = null;
 let editorRaf = 0;
 let handleEls = [];
 
-/** Metrics only — never touches canvas size (resizing clears the bitmap). */
 function editorMetrics() {
   const canvas = $('#curve-canvas');
-  const w = canvas.clientWidth || 600;
+  const w = canvas.clientWidth || 640;
   const pad = CHART.pad;
   const plotW = w - pad.l - pad.r;
   const plotH = EDIT.h - pad.t - pad.b;
@@ -1515,8 +1664,8 @@ function drawEditorCanvas() {
     const py = y(Math.max(0, Math.min(1, n[1])));
     ctx.beginPath();
     ctx.arc(px, py, i === curveSelected ? 6 : 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = i === curveSelected ? '#4f9cff' : '#e2e8f0';
-    ctx.strokeStyle = '#4f9cff';
+    ctx.fillStyle = i === curveSelected ? '#2563eb' : '#ffffff';
+    ctx.strokeStyle = '#2563eb';
     ctx.lineWidth = 2;
     ctx.fill();
     ctx.stroke();
@@ -1709,6 +1858,7 @@ $('#curve-save').addEventListener('click', () => withBusy($('#curve-save'), asyn
     currentCurve = out.row;
     msg.textContent = '已保存';
     msg.className = 'msg good';
+    toast('已保存曲线');
     await loadCurves();
   } catch (err) {
     msg.textContent = err.message;
@@ -1726,44 +1876,42 @@ $('#curve-del').addEventListener('click', async () => {
   loadCurves();
 });
 
-$('#curve-use').addEventListener('click', async () => {
+$('#curve-use').addEventListener('click', () => {
   if (!currentCurve) return toast('先保存曲线再用于任务', true);
   useCurveForTask(currentCurve);
 });
 
 $('#curve-refresh').addEventListener('click', () => loadCurves());
 
-/* ---------------- built-in strategy curves ---------------- */
-
 function applyPresetsData(data, { skipRefresh = false } = {}) {
   presets = (data && data.rows) || [];
   $('#preset-src').textContent = `数据源：${(data && data.source) || ''}`;
-  const body = $('#preset-tbl tbody');
+  const host = $('#preset-lib-list');
   const frag = document.createDocumentFragment();
   for (const p of presets) {
-    const nameTd = el('td');
-    nameTd.append(el('span', '', p.name), ' ');
+    const card = el('div', 'curve-lib-item');
+    const top = el('div', 'curve-lib-top');
+    top.append(el('strong', '', p.name));
     const spark = el('canvas', 'spark');
-    spark.width = 110;
-    spark.height = 26;
+    spark.width = 96;
+    spark.height = 24;
     drawSpark(spark, p.curve);
-    nameTd.append(spark);
+    top.append(spark);
+    const metaLine = el('div', 'meta', `${p.tz} · ${p.desc}`);
+    const act = el('div', 'row tight');
+    act.style.marginTop = '6px';
     const use = el('button', 'mini', '用于任务');
-    use.addEventListener('click', () => usePresetForTask(p));
-    const td = el('td', 'actions-cell');
-    td.append(use);
-    const tr = el('tr');
-    tr.append(nameTd, el('td', '', `${p.tz} · ${p.desc}`), td);
-    frag.append(tr);
+    use.type = 'button';
+    use.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      usePresetForTask(p);
+    });
+    act.append(use);
+    card.append(top, metaLine, act);
+    frag.append(card);
   }
-  body.replaceChildren(frag);
-  // keep the run select in step with the fetched catalog
+  host.replaceChildren(frag);
   if (!skipRefresh && $('#run-curve')) refreshRunOptions();
-}
-
-async function loadPresets(opts = {}) {
-  const data = await api('/api/presets');
-  applyPresetsData(data, opts);
 }
 
 function usePresetForTask(p) {
@@ -1771,19 +1919,17 @@ function usePresetForTask(p) {
   const opt = [...sel.options].find((o) => o.value === p.id);
   if (!opt) return toast('内置曲线列表未刷新', true);
   sel.value = p.id;
-  switchTab('run');
-  refreshCurvePreview();
+  navigate('create');
+  refreshCurvePreview(true);
   toast(`已选择内置曲线「${p.name}」`);
 }
 
-/* ================= run (tasks) ================= */
+/* ---------------- Task Create & Mix Controls (Independent View 2) ---------------- */
 
 function refreshRunOptions() {
-  // signal source: app templates only. The single-arm library is gone; every
-  // task names one app, and its arms share the app's drama and pid pools.
   const runSel = $('#run-template');
   const keepRun = runSel.value;
-  runSel.innerHTML = '';
+  const runFrag = document.createDocumentFragment();
   if (appTemplates.length) {
     const g = el('optgroup');
     g.label = '应用模板（CTV/VTA/CTA + 剧集池 + PID 池）';
@@ -1792,48 +1938,46 @@ function refreshRunOptions() {
       const pool = `${(a.promotions || []).length} 剧 / ${(a.pids || []).length} PID`;
       g.append(Object.assign(el('option', '', `${a.name} · ${tags || '无臂'} · ${pool}`), { value: `app:${a.id}` }));
     }
-    runSel.append(g);
+    runFrag.append(g);
   } else {
-    runSel.append(Object.assign(el('option', '', '（还没有应用模板，先去「模板」页新建）'), { value: '' }));
+    runFrag.append(Object.assign(el('option', '', '（还没有应用模板，先去「应用模板」新建）'), { value: '' }));
   }
+  runSel.replaceChildren(runFrag);
   if (keepRun && [...runSel.options].some((o) => o.value === keepRun)) runSel.value = keepRun;
   renderMixPanel();
 
   const sel = $('#run-curve');
   const keep = sel.value;
-  sel.innerHTML = '';
-  sel.append(Object.assign(el('option', '', '内置 · 按当地作息曲线'), { value: 'local' }));
+  const cFrag = document.createDocumentFragment();
+  cFrag.append(Object.assign(el('option', '', '内置 · 按当地作息曲线'), { value: 'local' }));
   if (presets.length) {
     const group = el('optgroup');
     group.label = '内置策略 · SignalHub 调研';
     for (const p of presets) group.append(Object.assign(el('option', '', p.name), { value: p.id }));
-    sel.append(group);
+    cFrag.append(group);
   }
-  for (const c of curves) sel.append(Object.assign(el('option', '', `自定义 · ${c.name}`), { value: c.id }));
+  for (const c of curves) cFrag.append(Object.assign(el('option', '', `自定义 · ${c.name}`), { value: c.id }));
+  sel.replaceChildren(cFrag);
   if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
-  refreshCurvePreview();
+  refreshCurvePreview(true);
   loadFill();
 }
 
-/** The selected source: an app id (`app:<id>`), or null when no app exists. */
 function selectedApp() {
   const v = $('#run-template').value;
   return v.startsWith('app:') ? appTemplates.find((a) => a.id === v.slice(4)) : null;
 }
 
 const mixState = {
-  arms: {}, // arm → percent
-  promos: {}, // promo id → percent (absent = not sent)
-  pids: {}, // pid row id → percent (absent = not sent)
-  known: new Set(), // pool ids already rendered for this app
+  arms: {},
+  promos: {},
+  pids: {},
+  known: new Set(),
   knownPids: new Set(),
   appId: null,
-  // rendered inputs per group, so a linked edit updates the other rows in
-  // place instead of rebuilding the panel (which would drop keyboard focus)
   inputs: { arms: new Map(), promos: new Map(), pids: new Map() },
 };
 
-/** A total line under a mix section. */
 function setTotal(id, values) {
   const host = $(id);
   if (!host) return;
@@ -1842,7 +1986,6 @@ function setTotal(id, values) {
   host.classList.toggle('warn-hint', values.length > 0 && Math.abs(sum - 100) > 0.005);
 }
 
-/** Rebuild the arm + drama + pid mix controls for the selected app. */
 function renderMixPanel() {
   const app = selectedApp();
   const box = $('#run-mix');
@@ -1860,20 +2003,18 @@ function renderMixPanel() {
     mixState.known = new Set();
     mixState.knownPids = new Set();
   }
-  // arms
   const armsHost = $('#run-mix-arms');
-  armsHost.innerHTML = '';
+  const armFrag = document.createDocumentFragment();
   mixState.inputs.arms.clear();
-  // Same reconciliation for arms: an app re-saved with another arm enabled must
-  // join this task's mix at a real share (the number its input shows), not stay
-  // at 0 and silently fire no slots while the panel looks even.
+
   const armIds = app.armList || [];
   const curArms = Object.values(mixState.arms).filter((v) => v > 0);
   const armAvg = curArms.length ? curArms.reduce((s, v) => s + v, 0) / curArms.length : 100 / Math.max(1, armIds.length);
   for (const arm of armIds) if (mixState.arms[arm] == null) mixState.arms[arm] = armAvg;
   for (const arm of Object.keys(mixState.arms)) if (!armIds.includes(arm)) delete mixState.arms[arm];
   renormalizeGroup(mixState.arms);
-  for (const arm of app.armList || []) {
+
+  for (const arm of armIds) {
     const prof = (app.armProfiles || []).find((p) => p.arm === arm) || null;
     const lab = el('label', '', `${ARM_TEXT[arm] || arm}${prof && !prof.verified ? '（未实测）' : ''}`);
     lab.title = prof
@@ -1884,14 +2025,11 @@ function renderMixPanel() {
     inp.min = '0';
     inp.max = '100';
     inp.step = '0.1';
-    // a single-arm app has exactly one legal share: 100%
-    const solo = (app.armList || []).length <= 1;
+    const solo = armIds.length <= 1;
     if (solo) mixState.arms[arm] = 100;
     inp.value = String(mixState.arms[arm] == null ? 0 : mixState.arms[arm]);
     inp.disabled = solo;
     if (solo) inp.title = '只有一个启用的信号臂时它的比例必然是 100%';
-    // linked: typing one arm's share immediately recalculates the other arms,
-    // so the three always add up to 100 and the number shown is the real share
     inp.addEventListener('input', () => {
       if (solo) return;
       linkedEdit(mixState.arms, arm, inp.value);
@@ -1899,7 +2037,6 @@ function renderMixPanel() {
       syncGroupInputs('arms', mixState.arms, '#run-mix-arm-total', arm);
       updateMixNote(app);
     });
-    // commit normalizes the value the operator typed as well
     inp.addEventListener('change', () => {
       if (solo) {
         mixState.arms[arm] = 100;
@@ -1912,29 +2049,25 @@ function renderMixPanel() {
     });
     mixState.inputs.arms.set(arm, inp);
     lab.append(inp, el('span', 'pct', '%'));
-    armsHost.append(lab);
+    armFrag.append(lab);
   }
-  setTotal('#run-mix-arm-total', (app.armList || []).map((a) => mixState.arms[a] || 0));
+  armsHost.replaceChildren(armFrag);
+  const armVals = armIds.map((a) => mixState.arms[a] || 0);
+  setTotal('#run-mix-arm-total', armVals);
+  renderMixBar('#run-mix-arm-bar', armVals);
   renderMixRows(app, 'promos', '#run-mix-pool', app.promotions, (p) => p.name || p.id, (p) => `${p.id} · ${p.c || ''}`);
   renderMixRows(app, 'pids', '#run-mix-pid', app.pids, (p) => p.name || p.pid || p.id, (p) => `${p.pid || p.id}${p.cPrefix ? ` · c 前缀 ${p.cPrefix}` : ''}`);
   updateMixNote(app);
 }
 
-/** Drama / pid rows: a checkbox decides "sent at all", the percent input is the
- * share. Both pools reconcile the same way: rows added since the last render
- * join at their pool percentage, ids the app dropped are pruned, and an
- * operator's deliberate exclusion survives a re-render. */
 function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
   const host = $(hostSel);
   if (!host) return;
-  host.innerHTML = '';
   const list = rows || [];
   const known = mixState[key === 'promos' ? 'known' : 'knownPids'];
   const poolIds = new Set(list.map((p) => p.id));
   if (poolIds.size) {
     for (const id of Object.keys(mixState[key])) if (!poolIds.has(id) && known.has(id)) delete mixState[key][id];
-    // only rows the pool actually sends join the task, and only once: an
-    // operator's later uncheck must survive the next render
     const defaults = poolPcts(list);
     for (const p of list) {
       if (known.has(p.id) || p.id in mixState[key] || !(p.id in defaults)) continue;
@@ -1946,6 +2079,9 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
   renormalizeGroup(mixState[key]);
   mixState.inputs[key].clear();
   const totalId = key === 'promos' ? '#run-mix-promo-total' : '#run-mix-pid-total';
+  const barId = key === 'promos' ? '#run-mix-promo-bar' : '#run-mix-pid-bar';
+  const frag = document.createDocumentFragment();
+
   for (const p of list) {
     const row = el('div', 'promo-row');
     const chk = el('input');
@@ -1956,13 +2092,8 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
     w.min = '0';
     w.max = '100';
     w.step = '0.1';
-    // an unchecked row sends nothing, so its share reads 0 — showing the
-    // pool's default percent next to an unchecked box invites the "is it 14%
-    // or 0%?" question
     w.value = chk.checked && mixState[key][p.id] != null ? String(mixState[key][p.id]) : '0';
     w.disabled = !chk.checked;
-    // one sent row means its share is 100 by definition; disabling the box
-    // stops the "100? or something else?" ambiguity
     const syncSolo = () => {
       const ids = Object.keys(mixState[key]);
       const lone = ids.length <= 1 && ids.includes(p.id);
@@ -1977,11 +2108,6 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
     };
     chk.addEventListener('change', () => {
       if (chk.checked) {
-        // re-including a row takes its pool share back from the rows still sent;
-        // a row the pool itself leaves at 0% joins at the group's average so a
-        // checked box is never 0% (the old "checked but sends nothing" trap).
-        // Normalize the whole group rather than editing one row, so the new row
-        // gets a real share instead of taking everything from its siblings.
         const cur = Object.values(mixState[key]).filter((v) => v > 0);
         const avg = cur.length ? cur.reduce((s, v) => s + v, 0) / cur.length : 100;
         const own = clampPct(p.weight);
@@ -1991,8 +2117,6 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
         ids.forEach((k, i) => (mixState[key][k] = next[i]));
       } else {
         delete mixState[key][p.id];
-        // an excluded row must not leave the rest totalling 99%: the rows
-        // still sent absorb its share in proportion to their own values
         const rest = Object.keys(mixState[key]);
         if (rest.length) {
           const next = MixMath.normalizeWeights(rest.map((k) => mixState[key][k]));
@@ -2001,7 +2125,6 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
       }
       renderMixPanel();
     });
-    // linked like the arm mix: the other checked rows absorb the difference
     w.addEventListener('input', () => {
       if (!chk.checked || w.disabled) return;
       linkedEdit(mixState[key], p.id, w.value);
@@ -2020,16 +2143,16 @@ function renderMixRows(app, key, hostSel, rows, nameOf, titleOf) {
     const name = el('span', 'pname', nameOf(p));
     name.title = titleOf(p);
     row.append(chk, name, w, el('span', 'pct', '%'));
-    host.append(row);
+    frag.append(row);
     mixState.inputs[key].set(p.id, w);
     syncSolo();
   }
-  setTotal(totalId, Object.values(mixState[key]).map((v) => clampPct(v)));
+  host.replaceChildren(frag);
+  const vals = Object.values(mixState[key]).map((v) => clampPct(v));
+  setTotal(totalId, vals);
+  renderMixBar(barId, vals);
 }
 
-/** Ask the server for the exact quota (the same code a task uses), so the
- * preview cannot drift from what will actually fire. A failed request falls
- * back to the local estimate. */
 let mixSeq = 0;
 let mixTimer = 0;
 function updateMixNote(app) {
@@ -2041,8 +2164,6 @@ function updateMixNote(app) {
   const promos = Object.entries(mixState.promos).filter(([, w]) => w > 0);
   const pids = Object.entries(mixState.pids).filter(([, w]) => w > 0);
   if (!sum) {
-    // invalidate any request still in flight, or its answer would overwrite
-    // this message a moment later
     mixSeq++;
     if (mixTimer) clearTimeout(mixTimer);
     mixTimer = 0;
@@ -2069,9 +2190,6 @@ function updateMixNote(app) {
     promotionMix: promos.length ? Object.fromEntries(promos) : undefined,
     pidMix: pids.length ? Object.fromEntries(pids) : undefined,
   };
-  // typing a percentage fires an input event per keystroke; only the last value
-  // matters, and each request walks the whole pool. `seq` still guards against
-  // a slow answer overwriting a newer note.
   if (mixTimer) clearTimeout(mixTimer);
   mixTimer = setTimeout(() => {
     api(`/api/app-templates/${encodeURIComponent(app.id)}/mix`, { method: 'POST', body })
@@ -2080,19 +2198,17 @@ function updateMixNote(app) {
         const parts = out.arms.filter((a) => a.planned > 0).map((a) => `${a.arm.toUpperCase()} ${a.planned}`);
         const plist = out.promotions.map((p) => `${p.id.replace(/^zshi_/, '')} ${p.planned}`);
         const pidlist = (out.pids || []).map((p) => `${p.name || p.pid} ${p.planned}`);
-        // "no drama picked" is legal only when the pool has rows (its own
-        // percentages apply); an empty pool means the task will be refused
         const dramaText = out.promotions.length
           ? promos.length
             ? `剧集 ${plist.join(' · ')}`
-            : `未勾选剧集，沿用池内 ${out.promotions.length} 部剧的默认比例`
-          : '剧集池为空，任务会被拒绝：先在模板页添加剧集';
+            : `沿用池内 ${out.promotions.length} 部剧默认比例`
+          : '剧集池为空，任务会被拒绝';
         const pidText = (out.pids || []).length
           ? pids.length
             ? `PID ${pidlist.join(' · ')}`
-            : `未勾选 PID，沿用池内 ${out.pids.length} 个渠道的默认比例`
-          : 'PID 池为空：带 pid 的臂会被拒绝，先在模板页添加渠道 PID';
-        note.textContent = `共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}；${pidText}。三组比例联动、各自合计 100%：显示多少就是实际占比（误差 < 1 条），同一槽位重试不换臂/剧集/PID。`;
+            : `沿用池内 ${out.pids.length} 个渠道默认比例`
+          : 'PID 池为空';
+        note.textContent = `精确配额共 ${out.count} 条：${parts.join(' · ') || '未选信号'}；${dramaText}；${pidText}。`;
       })
       .catch(() => {
         if (seq === mixSeq) fallback();
@@ -2107,9 +2223,7 @@ $('#mix-even').addEventListener('click', () => {
   for (const id of Object.keys(even)) mixState.promos[id] = even[id];
   renderMixPanel();
 });
-/** Put every pool row back into a mix group. A row whose pool weight is 0 joins
- * at the group's average so 全选 really sends it; then the whole group is
- * normalized, keeping all members' relative shares. */
+
 function includeAll(key, rows) {
   const list = rows || [];
   const cur = Object.values(mixState[key]).filter((v) => v > 0);
@@ -2123,21 +2237,19 @@ function includeAll(key, rows) {
   const next = MixMath.normalizeWeights(ids.map((k) => mixState[key][k]));
   ids.forEach((k, i) => (mixState[key][k] = next[i]));
 }
+
 $('#mix-all').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
   includeAll('promos', app.promotions);
   renderMixPanel();
 });
-/** Arm shares: an even split in the fewest clicks. */
 $('#mix-arm-even').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
   mixState.arms = evenPcts(app.armList || []);
   renderMixPanel();
 });
-/** Drama shares: every pool row at its own default percentage (the pool
- * editor's number), so a task reproduces the app's default mix. */
 $('#mix-pool-weight').addEventListener('click', () => {
   const app = selectedApp();
   if (!app) return;
@@ -2175,28 +2287,24 @@ async function doRefreshCurvePreview() {
   const note = $('#run-curve-note');
   const days = Number($('#run-days').value) || 0;
   const noisePct = Number($('#run-noise').value) || 0;
-  // the same shape list the task will freeze, so the preview and the task's
-  // own chart are the same picture (curve on its anchor clock + planned counts)
   const picked = sel === 'local' ? null : presets.find((p) => p.id === sel) || curves.find((c) => c.id === sel);
   const shape = picked ? curveShape(picked.nodes || picked.curve) : null;
   const paint = (bins, expect, now, label) => {
     const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 600;
-    const height = 132;
+    const w = canvas.clientWidth || 420;
+    const height = 150;
     canvas.width = w * dpr;
     canvas.height = height * dpr;
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    // put the curve on the count axis: its peak matches the expected peak, so
-    // "设定曲线" and "计划每小时" are the same line in count units
     const scale = shape && expect && expect.length ? Math.max(...expect) / Math.max(...shape, 1e-9) : 0;
     drawCurveChart(ctx, w, height, {
       shape,
       scale,
       now,
       series: [
-        { values: expect, color: '#9fc3e8', dashed: true },
-        { values: bins, color: '#4f9cff', fill: 'rgba(79,156,255,.16)' },
+        { values: expect, color: '#94a3b8', dashed: true },
+        { values: bins, color: '#2563eb', fill: 'rgba(37,99,235,.14)' },
       ],
       mode: 'count',
     });
@@ -2224,12 +2332,10 @@ async function doRefreshCurvePreview() {
     lastPreviewQuery = qs;
     lastPreviewData = data;
     let label;
-    if (sel === 'local') label = `按涉入国家当地作息`;
+    if (sel === 'local') label = '按涉入国家当地作息';
     else if (presets.some((p) => p.id === sel)) label = `内置「${presets.find((p) => p.id === sel).name}」`;
     else label = `自定义「${(curves.find((x) => x.id === sel) || {}).name || sel}」`;
     const perDay = (data.perDay || []).map((d) => d.count);
-    // "now" is only meaningful while a plan is live; the preview's clock is
-    // the same anchor zone the task will use
     const now = data.nowHour != null ? data.nowHour : data.tz ? nowHourIn(data.tz) : null;
     paint(data.bins, data.expect, now,
       `${label} · ${data.tz} · 铺开 ${data.days} 天 · 每天约 ${perDay.join(' / ') || count} 条${noiseNote}。`);
@@ -2238,14 +2344,12 @@ async function doRefreshCurvePreview() {
   }
 }
 
-/** The curve as 49 dense samples over 0..24 (same math as lib/curve.js). */
 function curveShape(nodes) {
   const out = new Array(49);
   for (let i = 0; i <= 48; i++) out[i] = Math.max(0, Math.min(1, curveAt(nodes, (i / 48) * 24)));
   return out;
 }
 
-/** Current local hour fraction in `tz` (0..24), for the "now" marker. */
 function nowHourIn(tz) {
   try {
     const parts = new Intl.DateTimeFormat('en-US', {
@@ -2258,23 +2362,10 @@ function nowHourIn(tz) {
   }
 }
 
-/* ================= charts: one renderer for every curve picture =================
- *
- * The editor, the run-page preview, each live card and the task-detail chart all
- * call `drawCurveChart` with the same data shape:
- *
- *   shape   dense 0..24 samples of the curve the task was set to
- *   series  hourly counts on that same 0..24 clock (plan / actual / fail)
- *   scale   shape × scale = the curve in signals/hour (count mode)
- *   now     where "now" sits on the clock (0..24), or null
- *
- * so a picture can never come from a different binning than the task itself.
- * Both axes are labelled: x = anchor clock 0..24, y = signals/hour (or relative
- * density when a caller only has a shape).
- */
-const CHART = { pad: { l: 42, r: 10, t: 20, b: 22 }, yTicks: 4 };
+/* ---------------- Shared Light-Mode Chart Renderer ---------------- */
 
-/** Nice y-axis max and step (1/2/2.5/5 × 10^n) for count charts. */
+const CHART = { pad: { l: 44, r: 12, t: 20, b: 22 }, yTicks: 4 };
+
 function niceScale(max) {
   const top = Math.max(1, max);
   const pow = 10 ** Math.floor(Math.log10(top));
@@ -2285,7 +2376,6 @@ function niceScale(max) {
   return { max: pow * 10, step: pow * 2.5 };
 }
 
-/** Short number for axis labels: 1234 → "1.2k". */
 function shortNum(v) {
   const n = Number(v) || 0;
   if (Math.abs(n) >= 1e9) return `${+(n / 1e9).toFixed(1)}G`;
@@ -2294,13 +2384,6 @@ function shortNum(v) {
   return String(Math.round(n * 10) / 10);
 }
 
-/**
- * Draw one curve chart, in CSS pixels (caller sets the device transform).
- *
- * `shape` is scaled by `opts.scale` when given, so the curve and the hourly
- * counts share one y-axis. In density mode nothing is scaled and y labels read
- * as percentages of the peak.
- */
 function drawCurveChart(ctx, w, h, opts = {}) {
   const { shape, series = [], now = null, scale = 0, mode = 'count', yMax: fixedMax = 0 } = opts;
   ctx.clearRect(0, 0, w, h);
@@ -2314,57 +2397,45 @@ function drawCurveChart(ctx, w, h, opts = {}) {
 
   const counts = [];
   for (const s of series) for (const v of s.values || []) counts.push(Number(v) || 0);
-  // `density` is for surfaces with no count series (the curve editor) and for a
-  // plan with nothing scheduled yet (0 days): then the curve is the subject and
-  // the y axis reads as percentages. A real plan always gets 信号/小时, even in
-  // local-hours mode where there is no frozen shape.
   const hasCounts = counts.some((v) => v > 0);
   const density = mode === 'density' || (!hasCounts && !(scale > 0));
   const shapeMax = shape && shape.length ? Math.max(...shape) * (density ? 1 : scale) : 0;
-  let yMax;
-  if (density) {
-    yMax = fixedMax > 0 ? fixedMax : Math.max(0.0001, shapeMax);
-  } else {
-    yMax = niceScale(fixedMax > 0 ? fixedMax : Math.max(shapeMax, ...counts, 1)).max;
-  }
+  const yMax = density
+    ? (fixedMax > 0 ? fixedMax : Math.max(0.0001, shapeMax))
+    : niceScale(fixedMax > 0 ? fixedMax : Math.max(shapeMax, ...counts, 1)).max;
   const yOf = (v) => padT + plotH - (Math.max(0, Math.min(yMax, Number(v) || 0)) / yMax) * plotH;
   const yLabel = density ? (v) => `${Math.round((v / yMax) * 100)}%` : (v) => shortNum(v);
 
-  // horizontal grid + y ticks
-  ctx.font = '9px sans-serif';
+  ctx.font = '10px sans-serif';
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'right';
   for (let i = 0; i <= CHART.yTicks; i++) {
     const frac = i / CHART.yTicks;
     const y = padT + plotH - frac * plotH;
-    ctx.strokeStyle = i === 0 ? 'rgba(132,150,168,.42)' : 'rgba(132,150,168,.13)';
+    ctx.strokeStyle = i === 0 ? 'rgba(15,23,42,.2)' : 'rgba(15,23,42,.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padL, y);
     ctx.lineTo(padL + plotW, y);
     ctx.stroke();
-    ctx.fillStyle = '#8496a8';
-    ctx.fillText(yLabel(frac * yMax), padL - 5, y);
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(yLabel(frac * yMax), padL - 6, y);
   }
 
-  // vertical grid + x ticks every 3 hours (edge labels align inward so the
-  // "00:00" and "24:00" glyphs are never clipped by the plot edge)
-  for (let hh = 0; hh <= 24; hh += 3) {
+  const xStep = plotW < 360 ? 6 : 3;
+  for (let hh = 0; hh <= 24; hh += xStep) {
     const x = xOf(hh);
-    ctx.strokeStyle = hh % 6 === 0 ? 'rgba(132,150,168,.17)' : 'rgba(132,150,168,.07)';
+    ctx.strokeStyle = hh % 6 === 0 ? 'rgba(15,23,42,.10)' : 'rgba(15,23,42,.04)';
     ctx.beginPath();
     ctx.moveTo(x, padT);
     ctx.lineTo(x, padT + plotH);
     ctx.stroke();
-    ctx.fillStyle = '#8496a8';
+    ctx.fillStyle = '#64748b';
     ctx.textAlign = hh === 0 ? 'left' : hh === 24 ? 'right' : 'center';
-    ctx.fillText(`${String(hh).padStart(2, '0')}:00`, x, padT + plotH + 10);
+    ctx.fillText(`${String(hh).padStart(2, '0')}:00`, x, padT + plotH + 11);
   }
   ctx.textAlign = 'left';
 
-  // the curve, scaled into count units when a scale is given. In count mode
-  // it sits behind the hourly series as a light dashed reference; in density
-  // mode (the editor) it is the subject and gets the bright stroke + fill.
   if (shape && shape.length > 1) {
     const k = density ? 1 : scale || 1;
     const seg = shape.length - 1;
@@ -2376,18 +2447,16 @@ function drawCurveChart(ctx, w, h, opts = {}) {
       else ctx.moveTo(x, y);
     }
     if (density) {
-      // area under the curve (soft, so the bars/lines on top stay readable)
       ctx.save();
       ctx.lineTo(xOf(24), padT + plotH);
       ctx.lineTo(xOf(0), padT + plotH);
       ctx.closePath();
       const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-      g.addColorStop(0, 'rgba(78,161,255,.20)');
-      g.addColorStop(1, 'rgba(78,161,255,0)');
+      g.addColorStop(0, 'rgba(37,99,235,.18)');
+      g.addColorStop(1, 'rgba(37,99,235,0)');
       ctx.fillStyle = g;
       ctx.fill();
       ctx.restore();
-      // stroke the curve itself (rebuild the path; the fill closed it)
       ctx.beginPath();
       for (let i = 0; i <= seg; i++) {
         const x = xOf((i / seg) * 24);
@@ -2396,16 +2465,14 @@ function drawCurveChart(ctx, w, h, opts = {}) {
         else ctx.moveTo(x, y);
       }
     }
-    ctx.strokeStyle = density ? '#4ea1ff' : 'rgba(122,152,184,.75)';
-    ctx.lineWidth = density ? 2.2 : 1.2;
+    ctx.strokeStyle = density ? '#2563eb' : 'rgba(100,116,139,.65)';
+    ctx.lineWidth = density ? 2.4 : 1.3;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    if (!density) ctx.setLineDash([]);
     ctx.stroke();
     ctx.setLineDash([]);
   }
 
-  // hourly series: one point per clock hour, placed at that hour's middle
   for (const s of series) {
     const vals = s.values || [];
     if (!vals.some((v) => Number(v) > 0)) continue;
@@ -2417,7 +2484,7 @@ function drawCurveChart(ctx, w, h, opts = {}) {
       ctx.closePath();
       const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
       g.addColorStop(0, s.fill);
-      g.addColorStop(1, 'rgba(0,0,0,0)');
+      g.addColorStop(1, 'rgba(37,99,235,0)');
       ctx.fillStyle = g;
       ctx.fill();
     }
@@ -2429,7 +2496,7 @@ function drawCurveChart(ctx, w, h, opts = {}) {
       else ctx.moveTo(x, y);
     }
     ctx.strokeStyle = s.color;
-    ctx.lineWidth = s.width || 1.8;
+    ctx.lineWidth = s.width || 2;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
     if (s.dashed) ctx.setLineDash([4, 3]);
@@ -2437,11 +2504,10 @@ function drawCurveChart(ctx, w, h, opts = {}) {
     if (s.dashed) ctx.setLineDash([]);
   }
 
-  // "now" marker: dashed vertical line + a small clock label
   if (now != null && Number.isFinite(Number(now))) {
     const hh = ((Number(now) % 24) + 24) % 24;
     const x = Math.max(padL + 1, Math.min(padL + plotW - 1, xOf(hh)));
-    ctx.strokeStyle = 'rgba(240,225,90,.85)';
+    ctx.strokeStyle = 'rgba(239,68,68,.78)';
     ctx.lineWidth = 1.4;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
@@ -2450,44 +2516,39 @@ function drawCurveChart(ctx, w, h, opts = {}) {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.beginPath();
-    ctx.arc(x, padT, 2.4, 0, Math.PI * 2);
-    ctx.fillStyle = '#f0e15a';
+    ctx.arc(x, padT, 2.6, 0, Math.PI * 2);
+    ctx.fillStyle = '#ef4444';
     ctx.fill();
     const label = `现在 ${String(Math.floor(hh)).padStart(2, '0')}:${String(Math.round((hh % 1) * 60)).padStart(2, '0')}`;
-    ctx.font = '9px sans-serif';
-    const tw = ctx.measureText(label).width + 8;
+    ctx.font = '10px sans-serif';
+    const tw = ctx.measureText(label).width + 10;
     const tx = Math.max(padL, Math.min(x - tw / 2, padL + plotW - tw));
-    ctx.fillStyle = 'rgba(240,225,90,.16)';
-    ctx.fillRect(tx, padT + 3, tw, 13);
-    ctx.fillStyle = '#f0e15a';
+    ctx.fillStyle = 'rgba(239,68,68,.12)';
+    ctx.fillRect(tx, padT + 3, tw, 14);
+    ctx.fillStyle = '#dc2626';
     ctx.textAlign = 'center';
-    ctx.fillText(label, tx + tw / 2, padT + 9.5);
+    ctx.fillText(label, tx + tw / 2, padT + 10);
   }
 
-  // axis caption (the clock ticks 00:00–24:00 already label the x axis); drawn
-  // above the top tick's row so it cannot collide with the peak y label
-  ctx.fillStyle = '#6f8296';
-  ctx.font = '9px sans-serif';
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10px sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(density ? '相对密度' : '信号/小时', 2, 5);
-  ctx.textAlign = 'left';
+  ctx.fillText(density ? '相对密度' : '信号/小时', 2, 7);
 }
 
-/* live tasks: several may run at once, each with its own hour canvas and
- * signal stream */
-const liveRuns = new Map(); // id -> { run, stream: [], nextAt }
+/* ---------------- Live Tasks & Tasks Overview (Independent View 1) ---------------- */
+
+const liveRuns = new Map();
 let renderQueued = false;
 const queueRender = () => {
   if (renderQueued) return;
   renderQueued = true;
-  // a plain timeout, not rAF: the panel may sit in a background window while a
-  // long task runs, and rAF is throttled to nothing there
   setTimeout(() => {
     renderQueued = false;
     try {
       renderLive();
     } catch {
-      /* a render slip must not kill the SSE feed */
+      /* keep SSE alive */
     }
   }, 150);
 };
@@ -2499,10 +2560,18 @@ function upsertLive(run) {
   queueRender();
 }
 
+function updateLiveBadge(count) {
+  const b = $('#nav-live-badge');
+  if (b) {
+    b.textContent = String(count);
+    b.classList.toggle('hidden', count <= 0);
+  }
+}
+
 function renderLive() {
   const host = $('#live-tasks');
   const ids = [...liveRuns.keys()].filter((id) => isLive(liveRuns.get(id).run.state));
-  $('#live-count').textContent = String(ids.length);
+  $('#live-count').textContent = `${ids.length} 进行中`;
   updateLiveBadge(ids.length);
   $('#live-empty').classList.toggle('hidden', ids.length > 0);
   for (const child of [...host.children]) {
@@ -2523,19 +2592,18 @@ function buildLiveCard(id) {
   const card = el('div', 'live-card');
   card.dataset.id = id;
   const head = el('div', 'row between');
-  const title = el('b', '', '');
+  const title = el('b', 'card-title', '');
   head.append(title);
   const actions = el('div', 'row tight');
   const stop = el('button', 'mini', '停止');
+  stop.type = 'button';
   stop.addEventListener('click', async () => {
     await api(`/api/runs/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} });
     toast('已请求停止');
   });
-  const detail = el('button', 'mini', '详情');
-  detail.addEventListener('click', () => {
-    switchTab('stats');
-    openDetail(id);
-  });
+  const detail = el('button', 'mini primary', '详情');
+  detail.type = 'button';
+  detail.addEventListener('click', () => openDetail(id));
   actions.append(stop, detail);
   head.append(actions);
   const kpis = el('div', 'kpis small');
@@ -2546,16 +2614,14 @@ function buildLiveCard(id) {
     kpis.append(d);
     return { b, label: d.lastChild };
   };
-  // the three headline numbers the operator watches: planned, delivered, failed
   const cells = [
-    ['预计发送', '', '#9fc3e8'],
-    ['已发送', '#37c98a', '#37c98a'],
-    ['发送失败', '#f0a33a', '#f0a33a'],
-  ].map(([label, cls, color]) => {
+    ['预计发送', ''],
+    ['已发送', 's-ok'],
+    ['发送失败', 's-fail'],
+  ].map(([label, cls]) => {
     const c = mk();
     c.label.textContent = label;
-    if (color) c.b.style.color = color;
-    void cls;
+    if (cls) c.b.className = cls;
     return c;
   });
   const bar = el('div', 'bar');
@@ -2570,7 +2636,7 @@ function buildLiveCard(id) {
   const armLine = el('div', 'meta arm-line');
   const stream = el('ul', 'stream');
   card.append(head, kpis, armLine, bar, legend, canvas, nextLine, nextHint, stream);
-  card._ui = { title, cells, barInner, canvas, nextLine, nextHint, armLine, stream, meta: null };
+  card._ui = { title, cells, barInner, canvas, nextLine, nextHint, armLine, stream };
   return card;
 }
 
@@ -2585,8 +2651,6 @@ function updateLiveCard(card, entry) {
   const done = (s.done || 0) + (s.skipped || 0);
   const total = s.total || 0;
   const failed = (s.failed || 0) + (s.error || 0);
-  // cheap numeric guard: writing textContent / width on every 400 ms progress
-  // tick forces style+layout work even when nothing changed
   if (ui._sig !== `${total}|${s.sent}|${failed}|${done}`) {
     ui._sig = `${total}|${s.sent}|${failed}|${done}`;
     ui.cells[0].b.textContent = total;
@@ -2594,83 +2658,68 @@ function updateLiveCard(card, entry) {
     ui.cells[2].b.textContent = failed;
     ui.barInner.style.width = `${(done / Math.max(1, total) * 100).toFixed(1)}%`;
   }
-  {
-    // one chart source for every surface: the frozen curve shape (or the
-    // local-hours plan when the curve mode is local), the planned counts, what
-    // landed, what failed, and where "now" sits on the anchor clock
-    const timing = run.timing || {};
-    const shape = run.curveShape || null;
-    const sig = [
-      (run.expectBins || []).join(','),
-      (run.planBins || []).join(','),
-      (run.actualBins || []).join(','),
-      (run.failBins || []).join(','),
-      timing.nowHour == null ? '' : timing.nowHour,
-      shape ? shape.length : 0,
-    ].join('|');
-    if (ui._chartSig !== sig) {
-      ui._chartSig = sig;
-      const dpr = window.devicePixelRatio || 1;
-      const w = ui.canvas.clientWidth || 600;
-      const height = 132;
-      ui.canvas.width = w * dpr;
-      ui.canvas.height = height * dpr;
-      const ctx = ui.canvas.getContext('2d');
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const expect = run.expectBins || [];
-      const scale = shape && expect.length ? Math.max(...expect) / Math.max(...shape, 1e-9) : 0;
-      drawCurveChart(ctx, w, height, {
-        shape,
-        scale,
-        now: timing.nowHour,
-        series: [
-          { values: expect, color: '#9fc3e8', dashed: true },
-          { values: run.actualBins || [], color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
-          { values: run.failBins || [], color: '#f0a33a' },
-        ],
-        mode: 'count',
-      });
-    }
+  const timing = run.timing || {};
+  const shape = run.curveShape || null;
+  const sig = [
+    (run.expectBins || []).join(','),
+    (run.planBins || []).join(','),
+    (run.actualBins || []).join(','),
+    (run.failBins || []).join(','),
+    timing.nowHour == null ? '' : timing.nowHour,
+    shape ? shape.length : 0,
+  ].join('|');
+  if (ui._chartSig !== sig) {
+    ui._chartSig = sig;
+    const dpr = window.devicePixelRatio || 1;
+    const w = ui.canvas.clientWidth || 500;
+    const height = 132;
+    ui.canvas.width = w * dpr;
+    ui.canvas.height = height * dpr;
+    const ctx = ui.canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const expect = run.expectBins || [];
+    const scale = shape && expect.length ? Math.max(...expect) / Math.max(...shape, 1e-9) : 0;
+    drawCurveChart(ctx, w, height, {
+      shape,
+      scale,
+      now: timing.nowHour,
+      series: [
+        { values: expect, color: '#94a3b8', dashed: true },
+        { values: run.actualBins || [], color: '#2563eb', fill: 'rgba(37,99,235,.14)' },
+        { values: run.failBins || [], color: '#d97706' },
+      ],
+      mode: 'count',
+    });
   }
   const next = entry.nextAt || run.nextAt;
   const nextText = next
     ? `下一条信号 ${hhmm(next)}（按当地曲线等待）`
     : (isLive(run.state) ? '等待排程…' : '');
   if (ui.nextLine.textContent !== nextText) ui.nextLine.textContent = nextText;
-  // catch-up status: a late slot is never skipped, it is sent as soon as a
-  // worker frees — say so, with the backlog it is working through
-  const timing = run.timing || {};
   const lateSec = Math.round((Number(timing.lateMaxMs) || 0) / 1000);
   let hint = '';
   if (isLive(run.state)) {
     if (timing.backlog > 0) {
-      hint = `追赶中：还有 ${timing.backlog} 条已到点、正在按并发逐条发出${timing.late ? `（已延迟发出 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`;
+      hint = `追赶中：还有 ${timing.backlog} 条已到点待发${timing.late ? `（已延迟 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`;
     } else if (timing.late > 0) {
-      hint = `已延迟发出 ${timing.late} 条到点信号（最长延迟 ${lateSec} 秒），发送量不减少`;
+      hint = `已延迟发出 ${timing.late} 条到点信号（最长延迟 ${lateSec} 秒）`;
     }
   }
-  // failures that exhausted retries leave a real gap in delivered volume — say
-  // so here instead of letting 已发 quietly stop short of 预计. Attempt-level
-  // failures are not the gap: landed make-ups close it again.
   const dl = run.delivery || {};
   const shortfall = Number(dl.shortfall) || 0;
   if (shortfall > 0) {
     const gap = `失败 ${shortfall} 条（不重试、不补发）`;
     hint = hint ? `${hint}；${gap}` : gap;
   }
-  if (ui.nextHint) {
-    if (ui.nextHint.textContent !== hint) ui.nextHint.textContent = hint;
-    ui.nextHint.classList.toggle('hidden', !hint);
-  }
-  // per-arm counts on an app task (skip the DOM when no arm data arrived)
-  if (ui.armLine) {
-    const live = Array.isArray(run.arms) ? run.arms : [];
-    const armText = live.length > 1
-      ? live.filter((a) => a.planned > 0).map((a) => `${a.arm.toUpperCase()} ${a.sent}/${a.planned}${a.failed || a.error ? `（失败 ${a.failed + a.error}）` : ''}`).join(' · ')
-      : '';
-    if (ui.armLine.textContent !== armText) ui.armLine.textContent = armText;
-  }
-  // stream: newest first. Prepend only fresh head items and trim tail without rebuilding.
+  if (ui.nextHint.textContent !== hint) ui.nextHint.textContent = hint;
+  ui.nextHint.classList.toggle('hidden', !hint);
+
+  const live = Array.isArray(run.arms) ? run.arms : [];
+  const armText = live.length > 1
+    ? live.filter((a) => a.planned > 0).map((a) => `${a.arm.toUpperCase()} ${a.sent}/${a.planned}${a.failed || a.error ? `（失败 ${a.failed + a.error}）` : ''}`).join(' · ')
+    : '';
+  if (ui.armLine.textContent !== armText) ui.armLine.textContent = armText;
+
   const want = entry.stream;
   if (ui.stream._n !== want.length || ui.stream._first !== want[0]) {
     const idx = ui.stream._first ? want.indexOf(ui.stream._first) : -1;
@@ -2689,7 +2738,6 @@ function updateLiveCard(card, entry) {
   }
 }
 
-/** One row in a live task's signal stream. */
 function streamRow(item) {
   const li = el('li');
   const cls = item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'fail' : 'err';
@@ -2702,12 +2750,10 @@ function streamRow(item) {
   return li;
 }
 
-/** Action buttons for a task row / detail panel: stop, resume (从停止处继续),
- * rerun (按原参数重来). Resume is only for a stopped task whose remaining
- * slots are still in this session; rerun works for any non-live task. */
 function runMiniButtons(r) {
   const id = encodeURIComponent(r.id);
   const stop = el('button', 'mini', '停止');
+  stop.type = 'button';
   stop.disabled = !isLive(r.state);
   stop.title = '停止任务：未发出的槽位保留，可稍后「继续」';
   stop.addEventListener('click', async () => {
@@ -2719,10 +2765,9 @@ function runMiniButtons(r) {
     }
   });
   const resume = el('button', 'mini', '继续');
+  resume.type = 'button';
   resume.disabled = !r.resumable;
-  resume.title = r.resumable
-    ? '从停止处继续发送剩余信号（已完成的不会重发）'
-    : '该任务无法原地继续（服务重启过或已无剩余槽位）；可用「重来」重新发起';
+  resume.title = r.resumable ? '从停止处继续发送剩余信号' : '无法原地继续；可用「重来」重新发起';
   resume.addEventListener('click', async () => {
     try {
       const out = await api(`/api/runs/${id}/resume`, { method: 'POST', body: {} });
@@ -2734,8 +2779,9 @@ function runMiniButtons(r) {
     }
   });
   const rerun = el('button', 'mini', '重来');
+  rerun.type = 'button';
   rerun.disabled = isLive(r.state);
-  rerun.title = '按原参数（模板、地区、数量、曲线、记录模式）发起一条新任务';
+  rerun.title = '按原参数重新发起一条新任务';
   rerun.addEventListener('click', async () => {
     try {
       const out = await api(`/api/runs/${id}/rerun`, { method: 'POST', body: {} });
@@ -2751,7 +2797,6 @@ function runMiniButtons(r) {
 
 let lastRuns = [];
 let lastRunsSig = '';
-let lastStatsSig = '';
 
 const runsSignature = (rows) => JSON.stringify((rows || []).map((r) => [r.id, r.state, r.stats.done, r.stats.sent, r.stats.failed, r.stats.error, r.resumable, r.stats.total]));
 
@@ -2782,10 +2827,9 @@ async function loadRuns() {
   }
   lastRunsSig = sig;
   renderRunsTable(lastRuns);
-  if ($('#tab-stats').classList.contains('on')) renderStatsTable(lastRuns);
+  if (detailId) syncDetailButtons(lastRuns);
 }
 
-/** Refresh live-card state from a fresh snapshot without touching the table. */
 function syncLiveFromRows(rows) {
   const known = new Set(rows.map((r) => r.id));
   for (const id of [...liveRuns.keys()]) if (!known.has(id)) liveRuns.delete(id);
@@ -2797,10 +2841,9 @@ function syncLiveFromRows(rows) {
   queueRender();
 }
 
-/** Render the "全部任务" table from a run snapshot. */
 function renderRunsTable(rows) {
   const body = $('#runs-tbl tbody');
-  const filtered = filterRunsList(rows, $('#runs-search')?.value, $('#runs-state-filter')?.value);
+  const filtered = filterRunsList(rows, $('#runs-search').value, runsStateFilter);
   $('#runs-count').textContent = `${filtered.length}${filtered.length !== rows.length ? `/${rows.length}` : ''} 条`;
   const shown = filtered.slice(0, runsLimitShown);
   const frag = document.createDocumentFragment();
@@ -2825,19 +2868,15 @@ function renderRunsTable(rows) {
     miniBar.append(barFill);
     progTd.append(progTxt, miniBar);
 
-    const sfTd = el('td');
-    const okSpan = el('span', 's-ok', String(r.stats.sent));
-    const failSpan = el('span', 's-fail', String(r.stats.failed + r.stats.error));
-    sfTd.append(okSpan, ' / ', failSpan);
+    const sfTd = el('td', 'num');
+    sfTd.append(el('span', 's-ok', String(r.stats.sent)), ' / ', el('span', 's-fail', String(r.stats.failed + r.stats.error)));
 
     const stTd = el('td');
     stTd.append(stateBadge(r.state));
 
     const detail = el('button', 'mini', '详情');
-    detail.addEventListener('click', () => {
-      switchTab('stats');
-      openDetail(r.id);
-    });
+    detail.type = 'button';
+    detail.addEventListener('click', () => openDetail(r.id));
     const td = el('td', 'actions-cell');
     td.append(detail, ' ', ...runMiniButtons(r));
     tr.append(
@@ -2854,13 +2893,23 @@ function renderRunsTable(rows) {
   }
   body.replaceChildren(frag);
   const moreBtn = $('#runs-more');
-  if (moreBtn) {
-    const left = filtered.length - shown.length;
-    moreBtn.classList.toggle('hidden', left <= 0);
-    if (left > 0) moreBtn.textContent = `显示更多（还有 ${left} 条）`;
-  }
+  const left = filtered.length - shown.length;
+  moreBtn.classList.toggle('hidden', left <= 0);
+  if (left > 0) moreBtn.textContent = `显示更多（还有 ${left} 条）`;
   syncLiveFromRows(rows);
 }
+
+$('#runs-refresh').addEventListener('click', loadRuns);
+$$('#runs-state-pills .seg-btn').forEach((b) => b.addEventListener('click', () => {
+  runsStateFilter = b.dataset.state || '';
+  $$('#runs-state-pills .seg-btn').forEach((x) => x.classList.toggle('on', x === b));
+  renderRunsTable(lastRuns);
+}));
+$('#runs-search').addEventListener('input', () => renderRunsTable(lastRuns));
+$('#runs-more').addEventListener('click', () => {
+  runsLimitShown += 40;
+  renderRunsTable(lastRuns);
+});
 
 $('#run-start').addEventListener('click', () => withBusy($('#run-start'), async () => {
   const curveSel = $('#run-curve').value;
@@ -2876,7 +2925,7 @@ $('#run-start').addEventListener('click', () => withBusy($('#run-start'), async 
   }
   try {
     const app = selectedApp();
-    if (!app) return toast('先选一个应用模板（没有就去「模板」页新建）', true);
+    if (!app) return toast('先选一个应用模板（没有就去「应用模板」新建）', true);
     const promoWeights = Object.fromEntries(Object.entries(mixState.promos).filter(([, w]) => w > 0));
     const pidWeights = Object.fromEntries(Object.entries(mixState.pids).filter(([, w]) => w > 0));
     const body = {
@@ -2897,7 +2946,8 @@ $('#run-start').addEventListener('click', () => withBusy($('#run-start'), async 
     upsertLive(out.run);
     $('#run-current').textContent = `已创建任务 ${out.run.id} · ${out.run.templateName} · 共 ${out.run.stats.total} 条`;
     toast('任务已开始');
-    loadRuns();
+    await loadRuns();
+    navigate('tasks');
   } catch (err) {
     toast(err.message, true);
   }
@@ -2945,142 +2995,49 @@ $$('#count-quick .chip').forEach((b) => b.addEventListener('click', () => {
 }));
 syncQuickChips();
 
-$('#runs-search').addEventListener('input', () => renderRunsTable(lastRuns));
-$('#runs-state-filter').addEventListener('change', () => renderRunsTable(lastRuns));
-$('#runs-more').addEventListener('click', () => {
-  runsLimitShown += 40;
-  renderRunsTable(lastRuns);
-});
+/* ---------------- Task Detail (Independent View 3) & Log Drawer ---------------- */
 
-/* ================= stats: per-task ================= */
-
-async function loadStatsTable() {
-  const data = await api('/api/runs?brief=1&limit=200');
-  lastRuns = data.rows || [];
-  renderStatsTable(lastRuns, true);
+function setDetailSubtab(sub) {
+  $$('#dt-subtabs .seg-btn').forEach((b) => b.classList.toggle('on', b.dataset.sub === sub));
+  for (const key of ['overview', 'logs', 'meta']) {
+    $(`#dt-panel-${key}`).classList.toggle('hidden', key !== sub);
+  }
+  if (sub === 'overview' && detailRun) {
+    requestAnimationFrame(() => drawTaskCurve($('#dt-curve'), detailRun, 170));
+  }
 }
 
-/** Render the stats table from a run snapshot (reuses the run page's fetch).
- * A signature guard keeps the 4 s poll from rebuilding identical rows. */
-function renderStatsTable(rows, force = false) {
-  const searchVal = $('#st-search')?.value || '';
-  const stateVal = $('#st-state-filter')?.value || '';
-  const sig = `${runsSignature(rows)}|${searchVal}|${stateVal}|${detailId || ''}`;
-  if (!force && sig === lastStatsSig) {
-    syncDetailButtons(rows);
-    return;
-  }
-  lastStatsSig = sig;
-  const body = $('#st-task-tbl tbody');
-  const filtered = filterRunsList(rows, searchVal, stateVal);
-  $('#st-count').textContent = `${filtered.length}${filtered.length !== rows.length ? `/${rows.length}` : ''} 条`;
-  $('#st-empty').classList.toggle('hidden', rows.length > 0);
-  const frag = document.createDocumentFragment();
-  if (rows.length > 0 && !filtered.length) {
-    const tr = el('tr');
-    const td = el('td', 'hint', '没有匹配的任务');
-    td.colSpan = 10;
-    tr.append(td);
-    frag.append(tr);
-  }
-  for (const r of filtered) {
-    const done = r.stats.done + r.stats.skipped;
-    const tr = el('tr');
-    if (detailId && r.id === detailId) tr.classList.add('is-selected');
-    const name = r.name || r.templateName || r.templateId;
-    const src = el('td');
-    src.append(el('div', '', r.templateName || r.templateId));
-    if (Array.isArray(r.arms) && r.arms.length > 1) {
-      src.append(el('div', 'meta', r.arms.map((a) => `${String(a.arm).toUpperCase()} ${a.planned}`).join(' · ')));
-    }
-    const stTd = el('td');
-    stTd.append(stateBadge(r.state));
-    tr.append(
-      el('td', '', fmtTime(r.startedAt)),
-      el('td', '', name),
-      src,
-      el('td', '', `${done}/${r.stats.total}`),
-      el('td', 'num s-ok', String(r.stats.sent)),
-      el('td', 'num s-fail', String(r.stats.failed)),
-      el('td', 'num s-err', String(r.stats.error)),
-      el('td', 'num', pct(r.stats.sent, done)),
-      stTd,
-    );
-    const btn = el('button', 'mini', '详情');
-    btn.addEventListener('click', () => openDetail(r.id));
-    const td = el('td', 'actions-cell');
-    td.append(btn, ' ', ...runMiniButtons(r));
-    tr.append(td);
-    tr.dataset.run = r.id;
-    frag.append(tr);
-  }
-  body.replaceChildren(frag);
-  if (detailId) syncDetailButtons(rows);
+$$('#dt-subtabs .seg-btn').forEach((b) => b.addEventListener('click', () => setDetailSubtab(b.dataset.sub)));
+
+function openLogDrawer(row) {
+  const text = [
+    `时间 ${row.ts}  状态 ${STATUS_TEXT[row.status] || row.status}${row.persisted === false ? `（${row.note || '未落盘'}）` : ''}`,
+    `身份 ${row.identity}  地区 ${row.geo}  IP ${row.ip} (${row.ipSource})`,
+    row.arm || row.promotion ? `信号 ${row.arm ? String(row.arm).toUpperCase() : '—'}  剧集 ${row.promotion || '—'}${row.promotionName ? `（${row.promotionName}）` : ''}${row.pid ? `  PID ${row.pid}` : ''}` : '',
+    `模板 ${row.templateName} (${row.template})  HTTP ${row.httpStatus}  ${row.ms}ms${row.localHour != null ? `  当地 ${String(row.localHour).padStart(2, '0')}:00（${row.tz || '?'}）` : ''}`,
+    row.platform || row.cacheState ? `平台 ${row.platform || '—'}  缓存 ${row.cacheState || '—'}` : '',
+    row.upstreamHeaders ? `上游头 ${Object.entries(row.upstreamHeaders).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : '',
+    row.problems && row.problems.length ? `问题 ${row.problems.join('; ')}` : '',
+    row.request ? `\n${row.request.method} ${row.request.url}\n${Object.entries(row.request.headers).map(([k, v]) => `${k}: ${v}`).join('\n')}` : '',
+    `\n返回:\n${row.body}`,
+  ].filter(Boolean).join('\n');
+  $('#dt-log-detail').textContent = text;
+  $('#dt-log-drawer-sub').textContent = `${row.geo || '—'} · ${row.arm ? String(row.arm).toUpperCase() : '—'} · HTTP ${row.httpStatus ?? '—'}`;
+  $('#log-drawer-backdrop').classList.remove('hidden');
+  $('#log-drawer').classList.remove('hidden');
 }
 
-$('#st-search').addEventListener('input', () => renderStatsTable(lastRuns, true));
-$('#st-state-filter').addEventListener('change', () => renderStatsTable(lastRuns, true));
-
-/** Keep the detail pane's action buttons in step with the task's state. */
-function syncDetailButtons(rows) {
-  const me = rows.find((r) => r.id === detailId);
-  if (!me) return;
-  $('#dt-stop').disabled = !isLive(me.state);
-  const rs = $('#dt-resume');
-  if (rs) {
-    rs.disabled = !me.resumable;
-    rs.title = me.resumable ? '从停止处继续发送剩余信号' : '没有可继续的剩余槽位';
-  }
-  const rr = $('#dt-rerun');
-  if (rr) rr.disabled = isLive(me.state);
-}
-
-$('#st-refresh').addEventListener('click', loadStatsTable);
-$('#sys-refresh').addEventListener('click', loadSystem);
-$('#sys-rps-input').addEventListener('input', (e) => { e.target.dataset.dirty = '1'; });
-$('#sys-rps-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#sys-rps-save').click(); });
-$('#sys-rps-save').addEventListener('click', () => withBusy($('#sys-rps-save'), async () => {
-  const inp = $('#sys-rps-input');
-  const val = Number(inp.value);
-  if (!Number.isFinite(val) || val < 0 || val > 5000) {
-    return toast('全局 RPS 必须在 0–5000 之间（0 表示不限速）', true);
-  }
-  try {
-    const out = await api('/api/system/rps', { method: 'POST', body: { maxGlobalRps: val } });
-    delete inp.dataset.dirty;
-    inp.value = String(out.maxGlobalRps);
-    toast(out.maxGlobalRps > 0 ? `全局限速已调至 ${out.maxGlobalRps} RPS` : '已关闭全局 RPS 限速');
-    loadSystem();
-  } catch (err) {
-    toast(err.message, true);
-  }
-}));
-
-async function openDetail(id) {
-  detailId = id;
-  detailOffset = 0;
-  $('#task-detail').classList.remove('hidden');
-  $('#dt-status').value = '';
-  $('#dt-log-detail').classList.add('hidden');
-  $('#dt-log-inspector').classList.add('hidden');
-  if (lastRuns.length) renderStatsTable(lastRuns, true);
-  $('#task-detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  await refreshDetail(true);
-}
-
-$('#dt-close').addEventListener('click', () => {
-  detailId = null;
-  detailRun = null;
-  $('#task-detail').classList.add('hidden');
-  if (lastRuns.length) renderStatsTable(lastRuns, true);
-});
-
-$('#dt-log-close').addEventListener('click', () => {
-  $('#dt-log-inspector').classList.add('hidden');
-  $('#dt-log-detail').classList.add('hidden');
+function closeLogDrawer() {
+  $('#log-drawer-backdrop').classList.add('hidden');
+  $('#log-drawer').classList.add('hidden');
   $$('#dt-log-tbl tbody tr.is-selected').forEach((tr) => tr.classList.remove('is-selected'));
-});
+}
 
+$('#log-drawer-backdrop').addEventListener('click', closeLogDrawer);
+$('#dt-log-close').addEventListener('click', closeLogDrawer);
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && !$('#log-drawer').classList.contains('hidden')) closeLogDrawer();
+});
 $('#dt-log-copy').addEventListener('click', async () => {
   const text = $('#dt-log-detail').textContent || '';
   if (!text) return;
@@ -3091,6 +3048,25 @@ $('#dt-log-copy').addEventListener('click', async () => {
     toast('复制失败，请手动选择', true);
   }
 });
+
+function syncDetailButtons(rows) {
+  const me = rows.find((r) => r.id === detailId);
+  if (!me) return;
+  $('#dt-stop').disabled = !isLive(me.state);
+  $('#dt-resume').disabled = !me.resumable;
+  $('#dt-resume').title = me.resumable ? '从停止处继续发送剩余信号' : '没有可继续的剩余槽位';
+  $('#dt-rerun').disabled = isLive(me.state);
+}
+
+async function openDetail(id, { skipNav = false } = {}) {
+  detailId = id;
+  detailRun = null;
+  $('#dt-status').value = '';
+  closeLogDrawer();
+  if (!skipNav) navigate('detail', { id, syncHash: true });
+  setDetailSubtab('overview');
+  await refreshDetail(true);
+}
 
 $('#dt-refresh').addEventListener('click', () => refreshDetail(false));
 $('#dt-status').addEventListener('change', () => refreshDetail(true));
@@ -3122,7 +3098,7 @@ $('#dt-rerun').addEventListener('click', async () => {
     const out = await api(`/api/runs/${encodeURIComponent(detailId)}/rerun`, { method: 'POST', body: {} });
     upsertLive(out.run);
     toast(`已重来：${out.run.id}`);
-    refreshDetail(true);
+    openDetail(out.run.id);
     loadRuns();
   } catch (err) {
     toast(err.message, true);
@@ -3144,9 +3120,9 @@ $('#dt-del').addEventListener('click', async () => {
     await api(`/api/runs/${encodeURIComponent(detailId)}`, { method: 'DELETE' });
     toast('已删除任务');
     detailId = null;
-    $('#task-detail').classList.add('hidden');
-    loadStatsTable();
-    loadRuns();
+    detailRun = null;
+    await loadRuns();
+    navigate('tasks');
   } catch (err) {
     toast(err.message, true);
   }
@@ -3156,26 +3132,25 @@ async function refreshDetail(reset, more = false) {
   if (!detailId) return;
   const reqId = detailId;
   const seq = ++detailSeq;
-  if (reset) {
-    detailOffset = 0;
-    $('#dt-log-detail').classList.add('hidden');
-    $('#dt-log-inspector').classList.add('hidden');
-  }
+  if (reset) closeLogDrawer();
   const tbody = $('#dt-log-tbl tbody');
   const shownBefore = more ? tbody.children.length : 0;
   const status = $('#dt-status').value;
   const limit = more ? 100 : Math.max(100, tbody.children.length || 100);
   const data = await api(`/api/runs/${encodeURIComponent(reqId)}?status=${status}&offset=${shownBefore}&limit=${limit}`);
   if (seq !== detailSeq || detailId !== reqId) return;
+
   const run = data.run;
   const sum = data.summary;
-  $('#dt-title').textContent = `任务详情 · ${run.name || run.templateName || run.id}`;
-  // action buttons mirror this task's state: stop while live; resume only when
-  // the remaining slots are still in this session; rerun when not live
+  detailRun = run;
+
+  $('#dt-title').textContent = run.name || run.templateName || run.id;
+  $('#dt-state-badge').replaceChildren(stateBadge(run.state));
   $('#dt-stop').disabled = !isLive(run.state);
   $('#dt-resume').disabled = !run.resumable;
-  $('#dt-resume').title = run.resumable ? '从停止处继续发送剩余信号（已完成的不重发）' : '没有可继续的剩余槽位';
+  $('#dt-resume').title = run.resumable ? '从停止处继续发送剩余信号' : '没有可继续的剩余槽位';
   $('#dt-rerun').disabled = isLive(run.state);
+
   const s = run.stats || {};
   $('#dt-total').textContent = s.total ?? 0;
   $('#dt-ok').textContent = sum.ok;
@@ -3183,8 +3158,9 @@ async function refreshDetail(reset, more = false) {
   $('#dt-err').textContent = sum.err;
   $('#dt-rate').textContent = sum.total ? `${sum.rate}%` : '—';
   $('#dt-lat').textContent = `${sum.latency.avg}ms`;
-  const done = (run.stats?.done || 0) + (run.stats?.skipped || 0);
-  $('#dt-progress').textContent = `${done}/${run.stats?.total ?? '—'}`;
+  const done = (s.done || 0) + (s.skipped || 0);
+  $('#dt-progress').textContent = `${done}/${s.total ?? '—'}`;
+
   const curveName = run.curve?.mode === 'custom'
     ? `自定义「${run.curve.name}」${run.curve.tz ? ` @${run.curve.tz}` : ''}`
     : run.curve?.mode === 'preset'
@@ -3193,39 +3169,35 @@ async function refreshDetail(reset, more = false) {
   const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
   const days = run.def?.days ?? 0;
   const cap = data.taskRows > 0 ? `${data.taskRows} 行` : '不限';
-  $('#dt-meta').textContent = [
-    `任务 ${run.id}`,
-    run.app ? `应用 ${run.app.name || run.app.id}` : null,
-    `模板 ${run.templateName || run.templateId}`,
-    `地区 ${geoLabel(run.def)}`,
-    `曲线 ${curveName}`,
-    noisePct > 0 ? `噪声 ±${noisePct}%` : '',
-    days > 0 ? `铺开 ${run.days || days} 天（${run.tz || 'UTC'}）` : '尽快发',
-    `明细落盘 ${data.persisted}/${cap}${data.diskOk ? '' : '（磁盘余量不足，已暂停落盘）'}`,
-    data.systemLoad
-      ? `全局并发 ${data.systemLoad.inflight}/${data.systemLoad.budget}${data.systemLoad.level < 1 ? `（内存保护 ${Math.round(data.systemLoad.level * 100)}%）` : ''}`
-      : '',
-    `开始 ${fmtDate(run.startedAt)}`,
-    run.endedAt ? `结束 ${fmtDate(run.endedAt)}` : '',
-    `明细范围 ${data.ledger.scope === 'session' ? '本会话（运行中）' : data.ledger.scope === 'merged' ? '本会话+重启前磁盘' : '磁盘全量'}`,
-  ].filter(Boolean).join(' · ');
-  const rangeNote = days > 0 && run.rangeStart && run.rangeEnd
-    ? `计划区间 ${fmtDate(run.rangeStart)} → ${fmtDate(run.rangeEnd)}`
-    : '';
+  const metaPairs = [
+    ['任务 ID', run.id],
+    ['应用', run.app ? (run.app.name || run.app.id) : (run.templateName || run.templateId)],
+    ['目标地区', geoLabel(run.def)],
+    ['曲线', curveName],
+    ['铺开 / 噪声', `${days > 0 ? `${run.days || days} 天（${run.tz || 'UTC'}）` : '尽快发'}${noisePct > 0 ? ` · 噪声 ±${noisePct}%` : ''}`],
+    ['明细落盘', `${data.persisted}/${cap}${data.diskOk ? '' : '（磁盘不足暂停）'}`],
+    ['全局并发', data.systemLoad ? `${data.systemLoad.inflight}/${data.systemLoad.budget}${data.systemLoad.level < 1 ? `（保护 ${Math.round(data.systemLoad.level * 100)}%）` : ''}` : '—'],
+    ['时间区间', `${fmtDate(run.startedAt)}${run.endedAt ? ` → ${fmtDate(run.endedAt)}` : ''}`],
+  ];
+  const mFrag = document.createDocumentFragment();
+  for (const [k, v] of metaPairs) {
+    const item = el('div', 'meta-item');
+    item.append(el('span', '', k), el('b', '', v));
+    mFrag.append(item);
+  }
+  $('#dt-meta-grid').replaceChildren(mFrag);
+  $('#dt-meta').textContent = metaPairs.map(([k, v]) => `${k} ${v}`).join(' · ');
+
+  const rangeNote = days > 0 && run.rangeStart && run.rangeEnd ? `计划区间 ${fmtDate(run.rangeStart)} → ${fmtDate(run.rangeEnd)}` : '';
   const timing = run.timing || {};
   const lateSec = Math.round((Number(timing.lateMaxMs) || 0) / 1000);
-  // Delivery accounting: `stats.failed` counts *attempts* (a retry that later
-  // succeeds still adds one), so it overstates the gap. `delivery.shortfall`
-  // is planned volume minus delivered volume, with landed make-ups subtracted.
   const dl = run.delivery || {};
   const shortfall = Number(dl.shortfall) || 0;
-  const gapNote = shortfall > 0
-    ? `失败 ${shortfall} 条（不重试、不补发）`
-    : '';
+  const gapNote = shortfall > 0 ? `失败 ${shortfall} 条（不重试、不补发）` : '';
   const catchUp = timing.backlog > 0
     ? `追赶中：${timing.backlog} 条已到点待发${timing.late ? `（已延迟 ${timing.late} 条，最长 ${lateSec} 秒）` : ''}`
     : timing.late > 0
-      ? `到点信号全部发出（${timing.late} 条延迟发出，最长 ${lateSec} 秒，未跳过）`
+      ? `到点信号全部发出（${timing.late} 条延迟发出，最长 ${lateSec} 秒）`
       : '';
   $('#dt-plan-meta').textContent = [
     rangeNote,
@@ -3234,8 +3206,10 @@ async function refreshDetail(reset, more = false) {
     gapNote,
   ].filter(Boolean).join(' · ');
   $('#dt-plan-meta').classList.toggle('warn', Boolean(gapNote));
-  drawTaskCurve($('#dt-curve'), run, 150);
-  detailRun = run;
+
+  if (!$('#dt-panel-overview').classList.contains('hidden')) {
+    drawTaskCurve($('#dt-curve'), run, 170);
+  }
   fillGeoTable('#dt-geo', sum.byGeo);
   fillArmTable(run, sum.byArm || {});
   fillPromoTable(run, sum.byPromotion || {});
@@ -3262,39 +3236,25 @@ async function refreshDetail(reset, more = false) {
     tr.addEventListener('click', () => {
       $$('#dt-log-tbl tbody tr.is-selected').forEach((row) => row.classList.remove('is-selected'));
       tr.classList.add('is-selected');
-      const insp = $('#dt-log-inspector');
-      const box = $('#dt-log-detail');
-      insp.classList.remove('hidden');
-      box.classList.remove('hidden');
-      box.textContent = [
-        `时间 ${r.ts}  状态 ${STATUS_TEXT[r.status] || r.status}${r.persisted === false ? `（${r.note || '未落盘'}）` : ''}`,
-        `身份 ${r.identity}  地区 ${r.geo}  IP ${r.ip} (${r.ipSource})`,
-        r.arm || r.promotion ? `信号 ${r.arm ? String(r.arm).toUpperCase() : '—'}  剧集 ${r.promotion || '—'}${r.promotionName ? `（${r.promotionName}）` : ''}${r.pid ? `  PID ${r.pid}` : ''}` : '',
-        `模板 ${r.templateName} (${r.template})  HTTP ${r.httpStatus}  ${r.ms}ms${r.localHour != null ? `  当地 ${String(r.localHour).padStart(2, '0')}:00（${r.tz || '?'}）` : ''}`,
-        r.platform || r.cacheState ? `平台 ${r.platform || '—'}  缓存 ${r.cacheState || '—'}` : '',
-        r.upstreamHeaders ? `上游头 ${Object.entries(r.upstreamHeaders).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : '',
-        r.problems.length ? `问题 ${r.problems.join('; ')}` : '',
-        r.request ? `\n${r.request.method} ${r.request.url}\n${Object.entries(r.request.headers).map(([k, v]) => `${k}: ${v}`).join('\n')}` : '',
-        `\n返回:\n${r.body}`,
-      ].filter(Boolean).join('\n');
-      insp.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      openLogDrawer(r);
     });
     frag.append(tr);
   }
   if (!more) tbody.replaceChildren(frag);
   else tbody.append(frag);
+
   const shown = tbody.children.length;
   $('#dt-log-count').textContent = `${shown}/${data.ledger.total}`;
   $('#dt-scope').textContent = data.lost
     ? `明细不完整：${data.lost} 行未落盘，已随会话明细修剪丢失（统计计数不受影响）`
     : data.sampled
       ? data.ledger.scope === 'merged'
-        ? '运行中：明细含重启前磁盘记录与本会话新行（统计不受影响）'
+        ? '运行中：明细含重启前磁盘记录与本会话新行'
         : data.capped
-          ? '运行中：明细仅保留本会话最近 2000 行（统计不受影响），落盘行结束后可见'
-          : '运行中：明细来自本会话（未落盘行也可见）'
+          ? '运行中：明细仅保留本会话最近 2000 行'
+          : '运行中：明细来自本会话'
       : data.ledger.truncated
-        ? '明细已截断：仅保留最近部分行（统计计数不受影响）'
+        ? '明细已截断：仅保留最近部分行'
         : '磁盘全量';
   $('#dt-more').disabled = shown >= data.ledger.total;
 }
@@ -3312,8 +3272,6 @@ function fillGeoTable(sel, by) {
   body.replaceChildren(frag);
 }
 
-/** Per-arm table: planned quota from the task snapshot next to what the ledger
- * counted per arm, so a mix can be checked at a glance. */
 function fillArmTable(run, by) {
   const body = $('#dt-arm tbody');
   if (!body) return;
@@ -3349,8 +3307,6 @@ function fillArmTable(run, by) {
   body.replaceChildren(frag);
 }
 
-/** Per-drama table: planned (from the task's snapshot) next to what the ledger
- * actually counted, so a mix can be checked without grepping the ledger. */
 function fillPromoTable(run, by) {
   const body = $('#dt-promo tbody');
   if (!body) return;
@@ -3380,8 +3336,6 @@ function fillPromoTable(run, by) {
   body.replaceChildren(frag);
 }
 
-/** Per-pid table: planned (from the task's snapshot) next to what the ledger
- * counted, so a pid mix can be checked at a glance. */
 function fillPidTable(run, by) {
   const body = $('#dt-pid tbody');
   if (!body) return;
@@ -3420,10 +3374,7 @@ function fillPidTable(run, by) {
   body.replaceChildren(frag);
 }
 
-/** The task-detail chart: the same picture the live card draws, from the same
- * snapshot fields (curve shape + counts + now), for a finished or stopped task
- * as well. */
-function drawTaskCurve(canvas, run, height = 132) {
+function drawTaskCurve(canvas, run, height = 170) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 600;
   canvas.width = w * dpr;
@@ -3436,9 +3387,9 @@ function drawTaskCurve(canvas, run, height = 132) {
   const actual = run.actualBins && run.actualBins.length ? run.actualBins : Array(24).fill(0);
   const fail = run.failBins && run.failBins.length ? run.failBins : Array(24).fill(0);
   if (run.instant || (!plan.some((v) => v > 0) && !actual.some((v) => v > 0))) {
-    ctx.fillStyle = '#8496a8';
-    ctx.font = '11px sans-serif';
-    ctx.fillText(run.instant ? '尽快发模式（未按曲线铺开）' : '等待开始…', 8, height / 2);
+    ctx.fillStyle = '#64748b';
+    ctx.font = '12px sans-serif';
+    ctx.fillText(run.instant ? '尽快发模式（未按曲线铺开）' : '等待开始…', 14, height / 2);
     return;
   }
   const shape = run.curveShape || null;
@@ -3447,29 +3398,31 @@ function drawTaskCurve(canvas, run, height = 132) {
   drawCurveChart(ctx, w, height, {
     shape,
     scale,
-    // a live task shows where "now" is; an ended one keeps its last position
     now: timing.nowHour != null ? timing.nowHour : null,
     series: [
-      { values: expect, color: '#9fc3e8', dashed: true },
-      { values: actual, color: '#4ea1ff', fill: 'rgba(78,161,255,.16)' },
-      { values: fail, color: '#f0a33a' },
+      { values: expect, color: '#94a3b8', dashed: true },
+      { values: actual, color: '#2563eb', fill: 'rgba(37,99,235,.14)' },
+      { values: fail, color: '#d97706' },
     ],
     mode: 'count',
   });
 }
 
-/* ---------------- SSE ---------------- */
+/* ---------------- SSE & Background Polling ---------------- */
+
+function setLiveStatus(on) {
+  sseConnected = Boolean(on);
+  $('#live').classList.toggle('on', sseConnected);
+  const mob = $('#live-mobile');
+  if (mob) mob.classList.toggle('on', sseConnected);
+}
 
 const es = new EventSource(appUrl('/api/events'));
-es.onopen = () => {
-  sseConnected = true;
-  $('#live').classList.add('on');
-};
+es.onopen = () => setLiveStatus(true);
+es.onerror = () => setLiveStatus(false);
 es.onmessage = (ev) => {
   const e = JSON.parse(ev.data);
   if (e.type === 'start') {
-    // a task started elsewhere (another tab, or the API): pull its record so
-    // it shows up as a live card here too
     if (e.snapshot) upsertLive(e.snapshot);
     else if (e.run && !liveRuns.has(e.run)) {
       api('/api/runs?brief=1&limit=50').then((d) => {
@@ -3518,57 +3471,41 @@ es.onmessage = (ev) => {
     }
     queueRender();
     loadRuns();
-    if ($('#tab-stats').classList.contains('on')) {
-      loadStatsTable();
-      if (detailId === e.run && !$('#task-detail').classList.contains('hidden')) refreshDetail(true);
-    }
+    if (currentView === 'detail' && detailId === e.run) refreshDetail(true);
   }
-};
-es.onerror = () => {
-  sseConnected = false;
-  $('#live').classList.remove('on');
 };
 
 boot().catch((err) => toast(`启动失败：${err.message}`, true));
 
-// A resized window (or an orientation change) changes every canvas's CSS width,
-// and the bitmap would otherwise keep stretching. Repaint whichever surface is
-// visible, debounced so a drag-resize does not redraw per pixel.
+function redrawVisibleCanvases() {
+  if (currentView === 'curves') drawEditor();
+  if (currentView === 'create') refreshCurvePreview(true);
+  if (currentView === 'tasks') {
+    for (const card of $$('#live-tasks .live-card')) {
+      if (card._ui) card._ui._chartSig = '';
+    }
+    renderLive();
+  }
+  if (currentView === 'detail' && detailRun && !$('#dt-panel-overview').classList.contains('hidden')) {
+    drawTaskCurve($('#dt-curve'), detailRun, 170);
+  }
+}
+
 let resizeTimer = 0;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    if ($('#tab-curve').classList.contains('on')) drawEditor();
-    if ($('#tab-run').classList.contains('on')) {
-      for (const card of $$('#live-tasks .live-card')) {
-        if (card._ui) card._ui._chartSig = '';
-      }
-      renderLive();
-      refreshCurvePreview(true);
-    }
-    if ($('#tab-stats').classList.contains('on') && detailRun && !$('#task-detail').classList.contains('hidden')) {
-      drawTaskCurve($('#dt-curve'), detailRun, 150);
-    }
-  }, 180);
+  resizeTimer = setTimeout(redrawVisibleCanvases, 160);
 });
 
-// 后台轮询：只在对应页签可见时拉取，避免隐藏页签白跑网络与重绘；SSE 已连上
-// 且无活跃任务时降低 /api/runs 兜底频率，详情仅对进行中任务自动刷新。
 let pollTick = 0;
 setInterval(() => {
   if (document.hidden) return;
   pollTick++;
-  const onRun = $('#tab-run').classList.contains('on');
-  const onStats = $('#tab-stats').classList.contains('on');
   loadSystem();
   const hasLive = [...liveRuns.values()].some((en) => isLive(en.run?.state));
-  if (onRun && (hasLive || !sseConnected || pollTick % 3 === 0)) loadRuns();
-  if (onStats) {
-    if (hasLive || !sseConnected || pollTick % 3 === 0) loadStatsTable();
-    else if (lastRuns.length) renderStatsTable(lastRuns);
-    if (detailId && !$('#task-detail').classList.contains('hidden') && detailRun && isLive(detailRun.state)) {
-      const firstPage = ($('#dt-log-tbl tbody').children.length || 0) <= 100;
-      if (firstPage && pollTick % 2 === 0) refreshDetail(false);
-    }
+  if (currentView === 'tasks' && (hasLive || !sseConnected || pollTick % 3 === 0)) loadRuns();
+  if (currentView === 'detail' && detailId && detailRun && isLive(detailRun.state)) {
+    const firstPage = ($('#dt-log-tbl tbody').children.length || 0) <= 100;
+    if (firstPage && pollTick % 2 === 0) refreshDetail(false);
   }
 }, 4000);
