@@ -143,12 +143,20 @@ check('系统监控：侧栏摘要与独立监控页接线完整', () => {
   assert.ok(js.includes('每 4 秒') || html.includes('每 4 秒'), '监控刷新周期未说明');
 });
 
-check('独立六视图与侧边栏导航完整', () => {
+check('独立五视图与侧边栏导航完整', () => {
   for (const id of ['app-shell', 'sidebar', 'sidebar-toggle', 'nav-list', 'log-drawer',
-    'view-tasks', 'view-create', 'view-detail', 'view-apps', 'view-curves', 'view-monitor']) {
+    'view-tasks', 'view-create', 'view-detail', 'view-apps', 'view-monitor', 'run-curve-desc']) {
     assert.ok(htmlIds.has(id), `index.html 缺独立视图/壳层元素 ${id}`);
   }
   assert.ok(js.includes('function navigate(') && js.includes('applyHashRoute'), 'app.js 缺独立视图路由');
+});
+
+check('曲线工作室及自定义曲线入口已移除', () => {
+  for (const id of ['view-curves', 'curve-canvas', 'goto-curves', 'curve-save', 'curve-tz']) {
+    assert.ok(!htmlIds.has(id), `index.html 仍残留曲线工作室元素 ${id}`);
+  }
+  assert.ok(!html.includes('曲线工作室'), 'index.html 仍残留曲线工作室文案');
+  assert.ok(!/api\(['"`]\/api\/curves/.test(js), 'app.js 仍请求 /api/curves');
 });
 
 check('旧单臂模板界面已移除', () => {

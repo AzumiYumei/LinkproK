@@ -56,10 +56,6 @@
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>
         <span class="nav-label">应用模板</span>
       </button>
-      <button class="nav-item" data-view="curves" type="button" title="曲线工作室">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 15c3 0 4-9 7-9s4 7 7 5" stroke-linecap="round"/></svg>
-        <span class="nav-label">曲线工作室</span>
-      </button>
       <button class="nav-item" data-view="monitor" type="button" title="系统监控">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 11h3l2-5 3 8 2-4h4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="nav-label">系统监控</span>
@@ -245,9 +241,10 @@
           <div class="card">
             <div class="card-head">
               <h2>发射曲线与样本</h2>
-              <button type="button" class="mini" id="goto-curves">去曲线工作室编辑</button>
+              <span class="pill">通用预设 · 自动适配时区</span>
             </div>
             <label>发射曲线<select id="run-curve"></select></label>
+            <p class="hint" id="run-curve-desc" style="margin-top:4px"></p>
             <div id="run-fill" class="fill-box"></div>
           </div>
         </div>
@@ -311,7 +308,7 @@
       <div id="dt-panel-overview">
         <div class="card">
           <div class="card-head">
-            <h2>24 小时发送分布（锚定时区当地时刻）</h2>
+            <h2>24 小时发送分布（主时区当地时刻）</h2>
             <div class="chart-legend" style="margin:0">
               <i class="ln curve"></i>设定曲线 <i class="ln sent"></i>计划每小时 <i class="ln act"></i>已发 <i class="ln fail"></i>失败 <i class="ln now"></i>现在
             </div>
@@ -554,70 +551,7 @@
       </div>
     </section>
 
-    <!-- ============ 5. 曲线工作室 ============ -->
-    <section id="view-curves" class="view">
-      <div class="page-head">
-        <div>
-          <h1>曲线工作室</h1>
-          <p class="page-sub">独立绘制与预览 24 小时当地时钟密度曲线，或直接选用内置策略。</p>
-        </div>
-        <div class="page-actions">
-          <button id="curve-new" type="button">新建空白</button>
-          <button id="curve-del" class="danger" type="button">删除曲线</button>
-          <button id="curve-use" type="button">用此曲线建任务</button>
-          <button id="curve-save" class="primary" type="button">保存曲线</button>
-        </div>
-      </div>
-
-      <div class="curves-layout">
-        <div class="card">
-          <div class="card-head">
-            <div class="seg-tabs" id="curve-lib-tabs">
-              <button type="button" class="seg-btn on" data-lib="custom">我的曲线 <span class="pill" id="curve-count" style="margin-left:4px">0</span></button>
-              <button type="button" class="seg-btn" data-lib="presets">内置策略</button>
-            </div>
-            <button id="curve-refresh" class="mini" type="button">刷新</button>
-          </div>
-          <div id="curve-lib-custom">
-            <div id="curve-lib-list" class="curve-lib-list"></div>
-          </div>
-          <div id="curve-lib-presets" class="hidden">
-            <p class="hint" id="preset-src"></p>
-            <div id="preset-lib-list" class="curve-lib-list"></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2 id="curve-axis-hint">曲线画布（横轴当地 0–24 点 · 纵轴相对密度 0–100%）</h2>
-          </div>
-          <div class="row">
-            <label>曲线名<input id="curve-name" placeholder="如 晚间双峰"></label>
-            <label>锚定时区<select id="curve-tz"></select></label>
-          </div>
-          <div class="curve-editor">
-            <canvas id="curve-canvas" height="270"></canvas>
-            <div class="curve-points" id="curve-points"></div>
-            <div id="curve-tooltip" class="curve-tooltip hidden"></div>
-          </div>
-          <p class="hint" id="curve-hint">拖动节点调整；双击空白处添加节点；右键中间节点删除（首尾保留）。</p>
-          <div class="row curve-fields">
-            <label>节点<select id="curve-node"></select></label>
-            <label>相对权重<input id="curve-weight" type="number" min="0" max="1" step="0.05"></label>
-            <label>下一段弧度<input id="curve-bend" type="range" min="0" max="1" step="0.01"></label>
-          </div>
-          <div class="row">
-            <button class="mini danger" id="curve-delnode" type="button">删除选中节点</button>
-            <span class="hint inline-hint">幅度 0.5 为自然 S 型过渡，越大越陡。</span>
-          </div>
-          <p class="msg" id="curve-msg"></p>
-          <h3>各时段发送比例（按锚定时区）</h3>
-          <div class="quota-grid" id="curve-shares"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============ 6. 系统监控 ============ -->
+    <!-- ============ 5. 系统监控 ============ -->
     <section id="view-monitor" class="view">
       <div class="page-head">
         <div>

@@ -94,20 +94,18 @@ const api = (base, p, method = 'GET', body) =>
     return api(base, '/api/app-templates', 'POST', row);
   };
 
-  // 1 curve library: save + edit in place (node model with timezone)
-  const curve = await api(base, '/api/curves', 'POST', {
+  // 1 curve studio removed: GET /api/curves returns [] (for deploy verify compat),
+  // POST/DELETE /api/curves are rejected with 400
+  const curvesList = await api(base, '/api/curves');
+  ok('曲线接口返回空列表兼容', curvesList.code === 200 && Array.isArray(curvesList.data.rows) && curvesList.data.rows.length === 0, JSON.stringify(curvesList.data).slice(0, 120));
+  const curveSave = await api(base, '/api/curves', 'POST', {
     name: 'e2e 晚间',
     tz: 'America/New_York',
-    nodes: [[0, 0.05, 0.5], [6, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
+    nodes: [[0, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
   });
-  ok('保存曲线', curve.code === 200 && curve.data.row?.id && curve.data.row.tz === 'America/New_York' && curve.data.row.nodes.length === 5, JSON.stringify(curve.data).slice(0, 200));
-  const cid = curve.data.row?.id;
-  const curvesList = await api(base, '/api/curves');
-  ok('曲线库读回', curvesList.data.rows.length === 1 && curvesList.data.rows[0].name === 'e2e 晚间', JSON.stringify(curvesList.data).slice(0, 120));
-  const curveEdit = await api(base, '/api/curves', 'POST', {
-    id: cid, name: 'e2e 改名', tz: null, nodes: [[0, 0.2, 0.5], [12, 0.6, 0.5], [24, 0.2, 0.5]],
-  });
-  ok('曲线同 id 覆盖', curveEdit.data.row?.id === cid && curvesList.data.rows.length === 1 && curveEdit.data.row.tz === null, JSON.stringify(curveEdit.data).slice(0, 160));
+  ok('新增自定义曲线已禁用', curveSave.code === 400, JSON.stringify(curveSave.data).slice(0, 120));
+  const curveDel = await api(base, '/api/curves/cur_missing', 'DELETE');
+  ok('删除自定义曲线已禁用', curveDel.code === 400, JSON.stringify(curveDel.data).slice(0, 120));
 
   // 0a. the boot migration upgraded the v2 seed and derived a pid pool from the
   // legacy arm's literal pid, rebinding the arm slot to the pool
@@ -173,12 +171,9 @@ const api = (base, p, method = 'GET', body) =>
   const fastId = fast.data.run?.id;
   const slow = await api(base, '/api/runs', 'POST', {
     name: '铺开任务', appTemplateId: tid, geoMode: 'DE', count: 40, concurrency: 6, days: 2,
-    curve: {
-      mode: 'custom', name: 'e2e 晚间', tz: 'Europe/Berlin',
-      nodes: [[0, 0.05, 0.5], [6, 0.05, 0.5], [14, 0.4, 0.5], [20, 1, 0.5], [24, 0.05, 0.5]],
-    },
+    curve: { mode: 'preset', id: 'us-tv-v1' },
   });
-  ok('启动任务 B（自定义曲线铺开）', slow.code === 200 && slow.data.run?.stats.total === 40, JSON.stringify(slow.data).slice(0, 200));
+  ok('启动任务 B（通用预设按 DE 铺开）', slow.code === 200 && slow.data.run?.stats.total === 40, JSON.stringify(slow.data).slice(0, 200));
   const slowId = slow.data.run?.id;
   const live = await api(base, '/api/runs');
   const liveIds = live.data.rows.filter((r) => ['running', 'pending', 'stopping'].includes(r.state)).map((r) => r.id);
@@ -342,22 +337,34 @@ const api = (base, p, method = 'GET', body) =>
   ok('未知地区被拒', (await api(base, '/api/runs', 'POST', { appTemplateId: tid, geoList: ['ZZ'], count: 2 })).code === 400);
   ok('坏预览地区被拒', (await api(base, '/api/schedule?geos=ZZ&count=2')).code === 400);
 
-  // 10a. built-in strategy catalog: SignalHub's researched presets
+  // 10a. built-in strategy catalog: universal timezone-agnostic presets
   const presetsRes = await api(base, '/api/presets');
   const presetRows = presetsRes.data.rows || [];
-  ok('内置策略目录', presetsRes.code === 200 && presetRows.length === 7 && presetRows.every((p) => p.id && p.name && p.curve?.length === 25) && typeof presetsRes.data.source === 'string', JSON.stringify(presetsRes.data).slice(0, 200));
+  ok('内置通用策略目录', presetsRes.code === 200 && presetRows.length === 7 && presetRows.every((p) => p.id && p.name && p.tz === null && !/美国|英国/.test(p.name) && p.curve?.length === 25) && typeof presetsRes.data.source === 'string', JSON.stringify(presetsRes.data).slice(0, 200));
   const realPreset = presetRows.find((p) => p.id === 'us-tv-v1');
-  ok('内置目录含美国电视曲线且峰值在 20 点', Boolean(realPreset) && realPreset.curve[20][1] === Math.max(...realPreset.curve.map((n) => n[1])), JSON.stringify(realPreset?.curve?.slice(18, 22)));
+  ok('内置目录含通用电视曲线且峰值在 20 点', Boolean(realPreset) && realPreset.curve[20][1] === Math.max(...realPreset.curve.map((n) => n[1])), JSON.stringify(realPreset?.curve?.slice(18, 22)));
 
-  // 10b. preset preview goes through the same planner
+  // 10b. preset preview adapts automatically to each target region timezone
   const presetSched = await api(base, '/api/schedule?geo=US&count=480&days=2&preset=us-tv-v1&noise=0');
   ok('内置曲线预览按当地时钟落点', presetSched.code === 200 && presetSched.data.preset === 'us-tv-v1'
+    && presetSched.data.tz === 'America/New_York'
     && presetSched.data.perDay.reduce((a, d) => a + d.count, 0) === 480, JSON.stringify(presetSched.data).slice(0, 260));
   const eve = presetSched.data.bins[18] + presetSched.data.bins[19] + presetSched.data.bins[20] + presetSched.data.bins[21];
   const nite = presetSched.data.bins[2] + presetSched.data.bins[3] + presetSched.data.bins[4];
   ok('内置曲线预览晚间远高于凌晨', eve > nite * 15, `eve=${eve} nite=${nite}`);
 
-  // 10c. a task created on a preset freezes the resolved nodes into its snapshot
+  const jpSched = await api(base, '/api/schedule?geo=JP&count=480&days=2&preset=us-tv-v1&noise=0');
+  const jpEve = jpSched.data.bins[18] + jpSched.data.bins[19] + jpSched.data.bins[20] + jpSched.data.bins[21];
+  const jpNite = jpSched.data.bins[2] + jpSched.data.bins[3] + jpSched.data.bins[4];
+  ok('同一曲线用于 JP 自动适配东京时区', jpSched.code === 200 && jpSched.data.tz === 'Asia/Tokyo' && jpEve > jpNite * 15, `tz=${jpSched.data.tz} eve=${jpEve} nite=${jpNite}`);
+
+  const deSched = await api(base, '/api/schedule?geo=DE&count=480&days=2&preset=uk-exposure-v1&noise=0');
+  ok('晚间通用曲线用于 DE 自动适配柏林时区', deSched.code === 200 && deSched.data.tz === 'Europe/Berlin', `tz=${deSched.data.tz}`);
+
+  const customSched = await api(base, '/api/schedule?geo=US&curve=cur_x');
+  ok('调度预览拒绝自定义曲线参数', customSched.code === 400, JSON.stringify(customSched.data));
+
+  // 10c. a task created on a preset freezes the resolved nodes with tz=null
   const presetRun = await api(base, '/api/runs', 'POST', {
     name: '内置曲线任务', appTemplateId: tid, geoMode: 'US', count: 24, concurrency: 24, days: 1,
     curve: { mode: 'preset', id: 'us-tv-v1' }, noise: 0.3,
@@ -365,8 +372,15 @@ const api = (base, p, method = 'GET', body) =>
   const pr = presetRun.data.run;
   ok('内置曲线任务可创建且快照冻结', presetRun.code === 200 && pr?.curve?.mode === 'preset' && pr.curve.id === 'us-tv-v1' && Array.isArray(pr.curve.nodes) && pr.curve.nodes.length === 25, JSON.stringify(pr?.curve).slice(0, 200));
   ok('任务记录噪声参数', pr?.def?.noise === 0.3, JSON.stringify(pr?.def?.noise));
-  ok('任务快照含时区与天数', pr?.curve?.tz === 'America/New_York' && pr?.def?.days === 1, JSON.stringify({ tz: pr?.curve?.tz, days: pr?.def?.days }));
+  ok('任务快照通用且主时区按地区解析', pr?.curve?.tz === null && pr?.tz === 'America/New_York' && pr?.def?.days === 1, JSON.stringify({ curveTz: pr?.curve?.tz, tz: pr?.tz, days: pr?.def?.days }));
   await api(base, `/api/runs/${pr.id}/stop`, 'POST', {});
+
+  const jpRun = await api(base, '/api/runs', 'POST', {
+    name: 'JP 通用曲线任务', appTemplateId: tid, geoMode: 'JP', count: 12, concurrency: 12, days: 1,
+    curve: { mode: 'preset', id: 'us-tv-v1' },
+  });
+  ok('JP 预设任务主时区为东京', jpRun.code === 200 && jpRun.data.run?.tz === 'Asia/Tokyo' && jpRun.data.run?.curve?.tz === null, JSON.stringify({ tz: jpRun.data.run?.tz, curveTz: jpRun.data.run?.curve?.tz }));
+  await api(base, `/api/runs/${jpRun.data.run?.id}/stop`, 'POST', {});
 
   // 10d. unknown preset is rejected, not silently downgraded
   const badPreset = await api(base, '/api/runs', 'POST', {
@@ -374,31 +388,22 @@ const api = (base, p, method = 'GET', body) =>
   });
   ok('未知内置曲线被拒绝', badPreset.code === 400, JSON.stringify(badPreset.data));
 
-  // 10e. noise on the same custom curve: the plan stays valid and conserved,
-  // and the per-task persist cap keeps a runaway task off the disk
+  // 10e. noise on a universal preset: plan stays valid and per-task persist cap applies
   const noisyA = await api(base, '/api/runs', 'POST', {
     name: '噪声任务', appTemplateId: tid, geoMode: 'US', count: 30, concurrency: 30, days: 0,
-    curve: { mode: 'custom', name: '噪声曲线', nodes: [[0, 0.2, 0.5], [8, 1, 0.5], [20, 1, 0.5], [24, 0.2, 0.5]] }, noise: 1,
+    curve: { mode: 'preset', id: 'us-general-v1' }, noise: 1,
   });
   ok('噪声任务可创建', noisyA.code === 200 && noisyA.data.run?.def?.noise === 1, JSON.stringify(noisyA.data).slice(0, 160));
   await waitState(noisyA.data.run.id, ['finished', 'stopped']);
   const noisyDetail = await api(base, `/api/runs/${noisyA.data.run.id}`);
   ok('噪声任务记录落盘上限', noisyDetail.data.taskRows === 1000, JSON.stringify({ taskRows: noisyDetail.data.taskRows }));
 
-  // 10f. custom curve with zero density over the whole span is rejected
-  const zeroRun = await api(base, '/api/runs', 'POST', {
-    name: '零密度', appTemplateId: tid, geoMode: 'US', count: 10, days: 1,
-    curve: { mode: 'custom', name: '零曲线', nodes: [[0, 0, 0.5], [24, 0, 0.5]] },
+  // 10f. custom curve mode on /api/runs is rejected
+  const customRun = await api(base, '/api/runs', 'POST', {
+    name: '禁止自定义', appTemplateId: tid, geoMode: 'US', count: 10, days: 1,
+    curve: { mode: 'custom', name: '自定义', nodes: [[0, 1, 0.5], [24, 1, 0.5]] },
   });
-  ok('全零曲线任务被拒绝', zeroRun.code === 400, JSON.stringify(zeroRun.data));
-
-  // 10g. a flat custom curve anchored to UTC still plans over the civil day
-  const flatRun = await api(base, '/api/runs', 'POST', {
-    name: '平台曲线', appTemplateId: tid, geoMode: 'US', count: 10, days: 1,
-    curve: { mode: 'custom', tz: 'UTC', name: '平线', nodes: [[0, 1, 0.5], [24, 1, 0.5]] },
-  });
-  ok('UTC 平线任务可创建', flatRun.code === 200, JSON.stringify(flatRun.data).slice(0, 160));
-  await api(base, `/api/runs/${flatRun.data.run?.id}/stop`, 'POST', {});
+  ok('新增自定义曲线任务被拒绝', customRun.code === 400, JSON.stringify(customRun.data));
 
   // 10h. count cap: over maxCount is turned away with a named limit before any
   // multi-hundred-MB slot table is built

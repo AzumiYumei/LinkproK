@@ -1,5 +1,5 @@
 'use strict';
-/* Panel logic. Plain DOM, 6 independent views, one SSE feed, no framework. */
+/* Panel logic. Plain DOM, 5 independent views, one SSE feed, no framework. */
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -16,7 +16,6 @@ let appTemplates = [];
 let currentApp = null;
 let currentArmEdit = null;
 let appDirty = false;
-let curves = [];
 let presets = [];
 let fillSeq = 0;
 let fillOpen = false;
@@ -78,7 +77,7 @@ const hhmm = (iso) => {
 
 /* ---------------- Shell Navigation & Routing ---------------- */
 
-const VIEW_IDS = ['tasks', 'create', 'detail', 'apps', 'curves', 'monitor'];
+const VIEW_IDS = ['tasks', 'create', 'detail', 'apps', 'monitor'];
 
 function closeMobileSidebar() {
   $('#app-shell').classList.remove('sidebar-open');
@@ -125,9 +124,6 @@ function navigate(view, { id = null, syncHash = true } = {}) {
     renderLive();
   } else if (target === 'create') {
     requestAnimationFrame(() => refreshCurvePreview(true));
-  } else if (target === 'curves') {
-    if (!curveNodes.length) newCurve();
-    requestAnimationFrame(() => drawEditor());
   } else if (target === 'monitor') {
     loadSystem();
   } else if (target === 'detail' && id) {
@@ -154,7 +150,6 @@ $('#nav-new-task').addEventListener('click', () => navigate('create'));
 $('#tasks-new-btn').addEventListener('click', () => navigate('create'));
 $('#mobile-new-btn').addEventListener('click', () => navigate('create'));
 $('#create-back').addEventListener('click', () => navigate('tasks'));
-$('#goto-curves').addEventListener('click', () => navigate('curves'));
 $('#sidebar-health').addEventListener('click', () => navigate('monitor'));
 $('#dt-back').addEventListener('click', () => {
   detailId = null;
@@ -449,20 +444,11 @@ function curveAt(nodes, x) {
   return pts[pts.length - 1][1];
 }
 
-function hourlyShares(nodes) {
-  const vals = Array.from({ length: 24 }, (_, h) => Math.max(0, curveAt(nodes, h)));
-  const total = vals.reduce((a, b) => a + b, 0);
-  return vals.map((v) => (total > 0 ? +((v / total) * 100).toFixed(1) : 0));
-}
-
-/* ---------------- Boot & Reference Catalogs ---------------- */
-
 async function boot() {
-  const [metaData, appsData, presetsData, curvesData, runsData, sysData] = await Promise.all([
+  const [metaData, appsData, presetsData, runsData, sysData] = await Promise.all([
     api('/api/meta'),
     api('/api/app-templates'),
     api('/api/presets'),
-    api('/api/curves'),
     api('/api/runs?brief=1&limit=200'),
     api('/api/system').catch(() => null),
   ]);
@@ -470,10 +456,8 @@ async function boot() {
   fillGeos();
   applyLimits();
   drawer.renderFields('');
-  fillTzOptions();
   applyAppTemplatesData(appsData.rows, { skipRefresh: true });
   applyPresetsData(presetsData, { skipRefresh: true });
-  applyCurvesData(curvesData.rows, { skipRefresh: true });
   refreshRunOptions();
   lastRuns = runsData.rows || [];
   lastRunsSig = runsSignature(lastRuns);
@@ -552,19 +536,6 @@ function geoLabel(def) {
   const ws = Array.isArray(def.geoWeights) ? def.geoWeights : [];
   const shown = list.slice(0, 6).map((cc, i) => (Number(ws[i]) > 0 && Number(ws[i]) !== 1 ? `${cc}:${ws[i]}` : cc));
   return shown.join(',') + (list.length > 6 ? ` +${list.length - 6}` : '');
-}
-
-const TZ_CHOICES = ['UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
-  'Europe/London', 'Europe/Berlin', 'Asia/Kolkata', 'Asia/Tokyo', 'Australia/Sydney', 'Asia/Shanghai'];
-
-function fillTzOptions() {
-  const sel = $('#curve-tz');
-  const frag = document.createDocumentFragment();
-  frag.append(Object.assign(el('option', '', '跟随任务地区（不锚定）'), { value: '' }));
-  const zones = new Set(TZ_CHOICES);
-  for (const g of meta.geos) for (const tz of g.tz || []) zones.add(tz);
-  for (const tz of [...zones].sort()) frag.append(Object.assign(el('option', '', tz), { value: tz }));
-  sel.replaceChildren(frag);
 }
 
 /* ---------------- App Templates (Independent View 4) ---------------- */
@@ -1508,420 +1479,23 @@ function insert(text) {
 
 $('#field-search').addEventListener('input', (e) => drawer.renderFields(e.target.value));
 
-/* ---------------- Curve Studio (Independent View 5) ---------------- */
-
-let curveNodes = [];
-let currentCurve = null;
-
-$$('#curve-lib-tabs .seg-btn').forEach((b) => b.addEventListener('click', () => {
-  const lib = b.dataset.lib;
-  $$('#curve-lib-tabs .seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.lib === lib));
-  $('#curve-lib-custom').classList.toggle('hidden', lib !== 'custom');
-  $('#curve-lib-presets').classList.toggle('hidden', lib !== 'presets');
-}));
-
-function applyCurvesData(rows, { skipRefresh = false } = {}) {
-  curves = rows || [];
-  $('#curve-count').textContent = String(curves.length);
-  const host = $('#curve-lib-list');
-  const frag = document.createDocumentFragment();
-  if (!curves.length) {
-    frag.append(el('p', 'hint', '还没有保存的自定义曲线；在右侧绘制后点「保存曲线」。'));
-  }
-  for (const c of curves) {
-    const card = el('div', `curve-lib-item${currentCurve && currentCurve.id === c.id ? ' on' : ''}`);
-    const top = el('div', 'curve-lib-top');
-    top.append(el('strong', '', c.name));
-    const spark = el('canvas', 'spark');
-    spark.width = 96;
-    spark.height = 24;
-    drawSpark(spark, c.nodes);
-    top.append(spark);
-    const metaLine = el('div', 'meta', `${c.tz || '跟随地区'} · ${shapeText(c.nodes)}`);
-    const act = el('div', 'row tight');
-    act.style.marginTop = '6px';
-    const use = el('button', 'mini', '用于任务');
-    use.type = 'button';
-    use.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      useCurveForTask(c);
-    });
-    const del = el('button', 'mini danger', '删');
-    del.type = 'button';
-    del.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      await api(`/api/curves/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
-      toast('已删除曲线');
-      if (currentCurve && currentCurve.id === c.id) newCurve();
-      loadCurves();
-    });
-    act.append(use, del);
-    card.append(top, metaLine, act);
-    card.addEventListener('click', () => editCurve(c));
-    frag.append(card);
-  }
-  host.replaceChildren(frag);
-  if (!skipRefresh) refreshRunOptions();
-}
-
-async function loadCurves(opts = {}) {
-  const data = await api('/api/curves');
-  applyCurvesData(data.rows, opts);
-}
-
-function shapeText(nodes) {
-  const shares = hourlyShares(nodes);
-  const buckets = [[0, 6, '深夜'], [6, 12, '上午'], [12, 18, '下午'], [18, 24, '晚间']];
-  return buckets.map(([a, b, label]) => `${label} ${shares.slice(a, b).reduce((x, y) => x + y, 0).toFixed(0)}%`).join(' · ');
-}
-
-function drawSpark(canvas, nodes) {
-  const ctx = canvas.getContext('2d');
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
-  const vals = Array.from({ length: 24 }, (_, x) => Math.max(0, curveAt(nodes, x)));
-  const max = Math.max(...vals, 0.0001);
-  const bw = w / 24;
-  ctx.beginPath();
-  vals.forEach((v, i) => {
-    const x = (i + 0.5) * bw;
-    const y = h - 2 - (v / max) * (h - 4);
-    if (i) ctx.lineTo(x, y);
-    else ctx.moveTo(x, y);
-  });
-  ctx.strokeStyle = '#2563eb';
-  ctx.lineWidth = 1.6;
-  ctx.lineJoin = 'round';
-  ctx.stroke();
-}
-
-function editCurve(c) {
-  currentCurve = c;
-  curveNodes = c.nodes.map((n) => [...n]);
-  $('#curve-name').value = c.name;
-  $('#curve-tz').value = c.tz || '';
-  $('#curve-msg').textContent = '';
-  curveSelected = 0;
-  applyCurvesData(curves, { skipRefresh: true });
-  drawEditor();
-}
-
-function newCurve() {
-  currentCurve = null;
-  curveNodes = [[0, 0.5, 0.5], [24, 0.5, 0.5]];
-  $('#curve-name').value = '';
-  $('#curve-tz').value = '';
-  $('#curve-msg').textContent = '新曲线：拖动节点绘制后保存';
-  $('#curve-msg').className = 'msg';
-  curveSelected = 0;
-  applyCurvesData(curves, { skipRefresh: true });
-  drawEditor();
-}
-
-function useCurveForTask(c) {
-  const sel = $('#run-curve');
-  const opt = [...sel.options].find((o) => o.value === c.id);
-  if (!opt) return toast('曲线列表未刷新', true);
-  sel.value = c.id;
-  navigate('create');
-  refreshCurvePreview(true);
-  toast(`已选择曲线「${c.name}」`);
-}
-
-const EDIT = { h: 270 };
-let curveSelected = 0;
-let dragIndex = null;
-let editorRaf = 0;
-let handleEls = [];
-
-function editorMetrics() {
-  const canvas = $('#curve-canvas');
-  const w = canvas.clientWidth || 640;
-  const pad = CHART.pad;
-  const plotW = w - pad.l - pad.r;
-  const plotH = EDIT.h - pad.t - pad.b;
-  return { w, plotW, plotH, x: (hh) => pad.l + (hh / 24) * plotW, y: (v) => pad.t + (1 - v) * plotH };
-}
-
-function drawEditorCanvas() {
-  if (!curveNodes.length) return;
-  const canvas = $('#curve-canvas');
-  const { w, x, y } = editorMetrics();
-  const dpr = window.devicePixelRatio || 1;
-  const needW = Math.round(w * dpr);
-  const needH = Math.round(EDIT.h * dpr);
-  if (canvas.width !== needW || canvas.height !== needH) {
-    canvas.width = needW;
-    canvas.height = needH;
-  }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const shape = curveShape(curveNodes);
-  drawCurveChart(ctx, w, EDIT.h, { shape, mode: 'density', yMax: 1 });
-  curveNodes.forEach((n, i) => {
-    const px = x(n[0]);
-    const py = y(Math.max(0, Math.min(1, n[1])));
-    ctx.beginPath();
-    ctx.arc(px, py, i === curveSelected ? 6 : 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = i === curveSelected ? '#2563eb' : '#ffffff';
-    ctx.strokeStyle = '#2563eb';
-    ctx.lineWidth = 2;
-    ctx.fill();
-    ctx.stroke();
-  });
-}
-
-function scheduleEditorCanvas() {
-  if (editorRaf) return;
-  editorRaf = requestAnimationFrame(() => {
-    editorRaf = 0;
-    drawEditorCanvas();
-  });
-}
-
-function drawEditor() {
-  if (!curveNodes.length) return;
-  drawEditorCanvas();
-  syncEditorFields({ rebuildHandles: true });
-}
-
-function formatHourClock(hh) {
-  const h = Math.floor(hh);
-  const m = Math.round((hh - h) * 60);
-  return `${String(m >= 60 ? h + 1 : h).padStart(2, '0')}:${String(m >= 60 ? 0 : m).padStart(2, '0')}`;
-}
-
-function showCurveTooltip(px, py, node) {
-  const tip = $('#curve-tooltip');
-  if (!tip || !node) return;
-  tip.textContent = `${formatHourClock(node[0])} · 权重 ${node[1].toFixed(2)}`;
-  tip.style.left = `${px}px`;
-  tip.style.top = `${py}px`;
-  tip.classList.remove('hidden');
-}
-
-function hideCurveTooltip() {
-  const tip = $('#curve-tooltip');
-  if (tip) tip.classList.add('hidden');
-}
-
-function syncEditorFields({ rebuildHandles = true } = {}) {
-  const sel = $('#curve-node');
-  const nodeFrag = document.createDocumentFragment();
-  curveNodes.forEach((n, i) => {
-    nodeFrag.append(Object.assign(el('option', '', `${n[0].toFixed(2)} 时`), { value: String(i) }));
-  });
-  sel.replaceChildren(nodeFrag);
-  sel.value = String(Math.min(curveSelected, curveNodes.length - 1));
-  const i = Math.min(Math.max(0, curveSelected), curveNodes.length - 1);
-  const n = curveNodes[i];
-  if (!n) return;
-  $('#curve-weight').value = n[1].toFixed(2);
-  $('#curve-bend').value = String(n[2]);
-  $('#curve-bend').disabled = i === curveNodes.length - 1;
-
-  const { x, y } = editorMetrics();
-  if (rebuildHandles) {
-    const host = $('#curve-points');
-    host.style.height = `${EDIT.h}px`;
-    const hFrag = document.createDocumentFragment();
-    handleEls = [];
-    curveNodes.forEach((nn, idx) => {
-      const btn = el('button', 'curve-point');
-      btn.type = 'button';
-      btn.style.left = `${x(nn[0])}px`;
-      btn.style.top = `${y(Math.max(0, Math.min(1, nn[1])))}px`;
-      btn.title = `${nn[0].toFixed(2)} 时 · 权重 ${nn[1].toFixed(2)}`;
-      if (idx === curveSelected) btn.classList.add('sel');
-      btn.addEventListener('pointerdown', (ev) => {
-        ev.preventDefault();
-        curveSelected = idx;
-        dragIndex = idx;
-        btn.setPointerCapture(ev.pointerId);
-        handleEls.forEach((b, k) => b.classList.toggle('sel', k === idx));
-        const cur = curveNodes[idx];
-        showCurveTooltip(x(cur[0]), y(cur[1]), cur);
-        drawEditorCanvas();
-        $('#curve-node').value = String(idx);
-        $('#curve-weight').value = cur[1].toFixed(2);
-        $('#curve-bend').value = String(cur[2]);
-        $('#curve-bend').disabled = idx === curveNodes.length - 1;
-      });
-      btn.addEventListener('pointermove', (ev) => {
-        if (dragIndex !== idx) return;
-        const g = editorMetrics();
-        const rect = $('#curve-canvas').getBoundingClientRect();
-        const px = ev.clientX - rect.left;
-        const py = ev.clientY - rect.top;
-        const hh = Math.max(0, Math.min(24, ((px - CHART.pad.l) / g.plotW) * 24));
-        const v = Math.max(0, Math.min(1, 1 - (py - CHART.pad.t) / g.plotH));
-        const nn2 = curveNodes[idx];
-        nn2[1] = +v.toFixed(3);
-        if (idx > 0 && idx < curveNodes.length - 1) {
-          nn2[0] = +Math.max(curveNodes[idx - 1][0] + 0.01, Math.min(curveNodes[idx + 1][0] - 0.01, hh)).toFixed(2);
-        }
-        const nx = g.x(nn2[0]);
-        const ny = g.y(nn2[1]);
-        btn.style.left = `${nx}px`;
-        btn.style.top = `${ny}px`;
-        btn.title = `${nn2[0].toFixed(2)} 时 · 权重 ${nn2[1].toFixed(2)}`;
-        $('#curve-weight').value = nn2[1].toFixed(2);
-        showCurveTooltip(nx, ny, nn2);
-        scheduleEditorCanvas();
-      });
-      const stop = () => {
-        if (dragIndex === idx) {
-          dragIndex = null;
-          hideCurveTooltip();
-          syncEditorFields({ rebuildHandles: false });
-        }
-      };
-      btn.addEventListener('pointerup', stop);
-      btn.addEventListener('pointercancel', stop);
-      btn.addEventListener('contextmenu', (ev) => {
-        ev.preventDefault();
-        removeNode(idx);
-      });
-      handleEls.push(btn);
-      hFrag.append(btn);
-    });
-    host.replaceChildren(hFrag);
-  }
-  const shares = hourlyShares(curveNodes);
-  const grid = $('#curve-shares');
-  const sFrag = document.createDocumentFragment();
-  shares.forEach((s, h) => {
-    const cell = el('span');
-    cell.innerHTML = `${h}:00 <b>${s.toFixed(1)}%</b>`;
-    sFrag.append(cell);
-  });
-  grid.replaceChildren(sFrag);
-}
-
-function removeNode(i) {
-  if (i <= 0 || i >= curveNodes.length - 1) return;
-  curveNodes.splice(i, 1);
-  curveSelected = Math.min(curveSelected, curveNodes.length - 1);
-  drawEditor();
-}
-
-(function bindEditor() {
-  const canvas = $('#curve-canvas');
-  canvas.addEventListener('dblclick', (ev) => {
-    if (curveNodes.length >= 100) return;
-    const g = editorMetrics();
-    const rect = canvas.getBoundingClientRect();
-    const px = ev.clientX - rect.left;
-    const py = ev.clientY - rect.top;
-    const hh = ((px - CHART.pad.l) / g.plotW) * 24;
-    const v = Math.max(0, Math.min(1, 1 - (py - CHART.pad.t) / g.plotH));
-    if (hh <= 0.05 || hh >= 23.95) return;
-    if (curveNodes.some((n) => Math.abs(n[0] - hh) < 0.05)) return;
-    curveNodes.push([+hh.toFixed(2), +v.toFixed(3), 0.5]);
-    curveNodes.sort((a, b) => a[0] - b[0]);
-    curveSelected = curveNodes.findIndex((n) => n[0] === +hh.toFixed(2));
-    drawEditor();
-  });
-})();
-
-$('#curve-node').addEventListener('change', (e) => {
-  curveSelected = Number(e.target.value) || 0;
-  drawEditor();
-});
-$('#curve-weight').addEventListener('change', (e) => {
-  const n = curveNodes[curveSelected];
-  if (!n) return;
-  n[1] = +Math.max(0, Math.min(1, Number(e.target.value) || 0)).toFixed(3);
-  drawEditor();
-});
-$('#curve-bend').addEventListener('input', (e) => {
-  const n = curveNodes[curveSelected];
-  if (!n || curveSelected === curveNodes.length - 1) return;
-  n[2] = +Number(e.target.value).toFixed(2);
-  drawEditor();
-});
-$('#curve-delnode').addEventListener('click', () => removeNode(curveSelected));
-
-$('#curve-save').addEventListener('click', () => withBusy($('#curve-save'), async () => {
-  const msg = $('#curve-msg');
-  try {
-    const out = await api('/api/curves', {
-      method: 'POST',
-      body: {
-        id: currentCurve ? currentCurve.id : undefined,
-        name: $('#curve-name').value || '未命名曲线',
-        tz: $('#curve-tz').value || null,
-        nodes: curveNodes,
-      },
-    });
-    currentCurve = out.row;
-    msg.textContent = '已保存';
-    msg.className = 'msg good';
-    toast('已保存曲线');
-    await loadCurves();
-  } catch (err) {
-    msg.textContent = err.message;
-    msg.className = 'msg bad';
-  }
-}));
-
-$('#curve-new').addEventListener('click', newCurve);
-
-$('#curve-del').addEventListener('click', async () => {
-  if (!currentCurve) return;
-  await api(`/api/curves/${encodeURIComponent(currentCurve.id)}`, { method: 'DELETE' });
-  toast('已删除曲线');
-  newCurve();
-  loadCurves();
-});
-
-$('#curve-use').addEventListener('click', () => {
-  if (!currentCurve) return toast('先保存曲线再用于任务', true);
-  useCurveForTask(currentCurve);
-});
-
-$('#curve-refresh').addEventListener('click', () => loadCurves());
+/* ---------------- Preset Curves Catalog ---------------- */
 
 function applyPresetsData(data, { skipRefresh = false } = {}) {
   presets = (data && data.rows) || [];
-  $('#preset-src').textContent = `数据源：${(data && data.source) || ''}`;
-  const host = $('#preset-lib-list');
-  const frag = document.createDocumentFragment();
-  for (const p of presets) {
-    const card = el('div', 'curve-lib-item');
-    const top = el('div', 'curve-lib-top');
-    top.append(el('strong', '', p.name));
-    const spark = el('canvas', 'spark');
-    spark.width = 96;
-    spark.height = 24;
-    drawSpark(spark, p.curve);
-    top.append(spark);
-    const metaLine = el('div', 'meta', `${p.tz} · ${p.desc}`);
-    const act = el('div', 'row tight');
-    act.style.marginTop = '6px';
-    const use = el('button', 'mini', '用于任务');
-    use.type = 'button';
-    use.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      usePresetForTask(p);
-    });
-    act.append(use);
-    card.append(top, metaLine, act);
-    frag.append(card);
-  }
-  host.replaceChildren(frag);
   if (!skipRefresh && $('#run-curve')) refreshRunOptions();
 }
 
-function usePresetForTask(p) {
-  const sel = $('#run-curve');
-  const opt = [...sel.options].find((o) => o.value === p.id);
-  if (!opt) return toast('内置曲线列表未刷新', true);
-  sel.value = p.id;
-  navigate('create');
-  refreshCurvePreview(true);
-  toast(`已选择内置曲线「${p.name}」`);
+function updateCurveDesc() {
+  const box = $('#run-curve-desc');
+  if (!box) return;
+  const id = $('#run-curve').value;
+  if (id === 'local') {
+    box.textContent = '使用各国家内置当地活跃作息权重，自动按目标地区当地时间分配时段。';
+    return;
+  }
+  const p = presets.find((x) => x.id === id);
+  box.textContent = p ? `${p.desc}（通用曲线，自动按目标地区当地时钟调整）` : '';
 }
 
 /* ---------------- Task Create & Mix Controls (Independent View 2) ---------------- */
@@ -1952,13 +1526,13 @@ function refreshRunOptions() {
   cFrag.append(Object.assign(el('option', '', '内置 · 按当地作息曲线'), { value: 'local' }));
   if (presets.length) {
     const group = el('optgroup');
-    group.label = '内置策略 · SignalHub 调研';
+    group.label = '通用预设策略（自动按目标地区时区适配）';
     for (const p of presets) group.append(Object.assign(el('option', '', p.name), { value: p.id }));
     cFrag.append(group);
   }
-  for (const c of curves) cFrag.append(Object.assign(el('option', '', `自定义 · ${c.name}`), { value: c.id }));
   sel.replaceChildren(cFrag);
   if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
+  updateCurveDesc();
   refreshCurvePreview(true);
   loadFill();
 }
@@ -2282,12 +1856,13 @@ function refreshCurvePreview(immediate = false) {
 }
 
 async function doRefreshCurvePreview() {
+  updateCurveDesc();
   const sel = $('#run-curve').value;
   const canvas = $('#run-curve-canvas');
   const note = $('#run-curve-note');
   const days = Number($('#run-days').value) || 0;
   const noisePct = Number($('#run-noise').value) || 0;
-  const picked = sel === 'local' ? null : presets.find((p) => p.id === sel) || curves.find((c) => c.id === sel);
+  const picked = sel === 'local' ? null : presets.find((p) => p.id === sel);
   const shape = picked ? curveShape(picked.nodes || picked.curve) : null;
   const paint = (bins, expect, now, label) => {
     const dpr = window.devicePixelRatio || 1;
@@ -2323,22 +1898,18 @@ async function doRefreshCurvePreview() {
   const geos = readGeos().map((g) => `${g.cc}:${g.weight}`).join(',') || 'all';
   const count = Math.min(Number($('#run-count').value) || 240, 20000);
   const q = new URLSearchParams({ geos, count: String(count), days: String(days), noise: String(Math.min(1, noisePct / 100)) });
-  if (sel !== 'local' && presets.some((p) => p.id === sel)) q.set('preset', sel);
-  else if (sel !== 'local') q.set('curve', sel);
+  if (sel !== 'local' && picked) q.set('preset', sel);
   const qs = q.toString();
   try {
     const data = qs === lastPreviewQuery && lastPreviewData ? lastPreviewData : await api(`/api/schedule?${qs}`);
     if (seq !== previewSeq) return;
     lastPreviewQuery = qs;
     lastPreviewData = data;
-    let label;
-    if (sel === 'local') label = '按涉入国家当地作息';
-    else if (presets.some((p) => p.id === sel)) label = `内置「${presets.find((p) => p.id === sel).name}」`;
-    else label = `自定义「${(curves.find((x) => x.id === sel) || {}).name || sel}」`;
+    const label = picked ? `预设「${picked.name}」` : '内置「按当地作息」';
     const perDay = (data.perDay || []).map((d) => d.count);
     const now = data.nowHour != null ? data.nowHour : data.tz ? nowHourIn(data.tz) : null;
     paint(data.bins, data.expect, now,
-      `${label} · ${data.tz} · 铺开 ${data.days} 天 · 每天约 ${perDay.join(' / ') || count} 条${noiseNote}。`);
+      `${label} · 自动适配各地区时区（主时区 ${data.tz}） · 铺开 ${data.days} 天 · 每天约 ${perDay.join(' / ') || count} 条${noiseNote}。`);
   } catch (err) {
     if (seq === previewSeq) note.textContent = `预览失败：${err.message}`;
   }
@@ -2919,9 +2490,7 @@ $('#run-start').addEventListener('click', () => withBusy($('#run-start'), async 
   } else if (presets.some((p) => p.id === curveSel)) {
     curve = { mode: 'preset', id: curveSel };
   } else {
-    const c = curves.find((x) => x.id === curveSel);
-    if (!c) return toast('所选曲线不存在', true);
-    curve = { mode: 'custom', name: c.name, tz: c.tz, nodes: c.nodes };
+    return toast('所选预设曲线不存在', true);
   }
   try {
     const app = selectedApp();
@@ -3162,9 +2731,9 @@ async function refreshDetail(reset, more = false) {
   $('#dt-progress').textContent = `${done}/${s.total ?? '—'}`;
 
   const curveName = run.curve?.mode === 'custom'
-    ? `自定义「${run.curve.name}」${run.curve.tz ? ` @${run.curve.tz}` : ''}`
+    ? `历史曲线「${run.curve.name}」`
     : run.curve?.mode === 'preset'
-      ? `内置「${run.curve.name}」`
+      ? `预设「${run.curve.name}」（自动适配时区）`
       : '按当地作息';
   const noisePct = Math.round((Number(run.def?.noise) || 0) * 100);
   const days = run.def?.days ?? 0;
@@ -3478,7 +3047,6 @@ es.onmessage = (ev) => {
 boot().catch((err) => toast(`启动失败：${err.message}`, true));
 
 function redrawVisibleCanvases() {
-  if (currentView === 'curves') drawEditor();
   if (currentView === 'create') refreshCurvePreview(true);
   if (currentView === 'tasks') {
     for (const card of $$('#live-tasks .live-card')) {

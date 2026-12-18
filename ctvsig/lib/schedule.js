@@ -443,8 +443,9 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
     return { at, bins, expect, instant: true, startMs: base, endMs: base, tz: null, days: 0, perDay: [] };
   }
 
-  const anchored = cv && (cv.mode === 'preset' || cv.mode === 'custom') && Array.isArray(cv.nodes) && cv.nodes.length >= 2;
-  const tzAnchor = anchorTzFor(countries, weights, anchored ? cv : null);
+  const hasCurve = cv && (cv.mode === 'preset' || cv.mode === 'custom') && Array.isArray(cv.nodes) && cv.nodes.length >= 2;
+  const fixedTz = hasCurve && isValidTz(cv.tz) ? cv.tz : null;
+  const tzAnchor = anchorTzFor(countries, weights, fixedTz ? { tz: fixedTz } : null);
 
   // [start, end): civil days from the creation instant, extended so a late
   // creation still gets a workable span instead of a ten-minute sliver
@@ -457,20 +458,19 @@ function planTask({ countries, weights, count, days, baseMs, curve: cv, noise = 
     end = addCivilDays(tzAnchor, mid0, dayCount);
   }
 
-  // zones with weights; anchored modes read the curve on the anchor clock for
-  // every zone (one civil day, one x-axis — what the editor draws), while local
-  // mode reads each zone's own viewing table at that zone's own clock and lets
-  // each zone end at its own midnight (otherwise zones west of the anchor lose
-  // their last evening and the plan's tail sags away from the curve)
+  // zones with weights; universal curves (no fixed tz) read the curve at each
+  // zone's own local wall clock, while a fixed-tz curve reads its anchor clock
   const groups = buildGroups(countries, weights);
   const zones = [];
-  for (const g of groups) for (const z of g.zones) zones.push({ tz: z.tz, w: g.share * z.w, hours: anchored ? null : z.hours });
+  for (const g of groups) for (const z of g.zones) zones.push({ tz: z.tz, w: g.share * z.w, hours: hasCurve ? null : z.hours });
   const zoneW = zones.map((z) => z.w);
   const zoneQ = maxRemainder(zoneW.map((w) => w * n), n);
 
-  const nodes = anchored ? cv.nodes : null;
-  const densityOf = anchored
-    ? (ms) => Math.max(0, curve.curveAt(nodes, hourFracAt(tzAnchor, ms)))
+  const nodes = hasCurve ? cv.nodes : null;
+  const densityOf = hasCurve
+    ? fixedTz
+      ? (ms) => Math.max(0, curve.curveAt(nodes, hourFracAt(fixedTz, ms)))
+      : (ms, z) => Math.max(0, curve.curveAt(nodes, hourFracAt(z.tz, ms)))
     : (ms, z) => (z.hours[clockOf(z.tz, ms).h] || 0);
 
   // per-zone placement into its own quota segment of the final table

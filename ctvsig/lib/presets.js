@@ -6,8 +6,8 @@
  * (`examples/us-send-strategies.json`), frozen into `lib/hub-presets.js`:
  * three US behaviour models (general/mobile/TV), three US ad-exposure
  * references (CTV, mobile weekday, mobile weekend) and one UK evening
- * reference. Each is a `[hour, weight, bend]` node list over hours 0..24
- * anchored to an IANA timezone; the planner samples it at each household
+ * Each preset is a `[hour, weight, bend]` node list over hours 0..24 with
+ * `tz: null` (universal); the planner samples it at each target household
  * zone's own wall clock, so the shape lands on local prime time everywhere.
  *
  * The upstream tables come from public research — BLS ATUS hourly activity
@@ -22,7 +22,7 @@
  */
 const hub = require('./hub-presets');
 
-const SOURCE = 'SignalHub 调研预设（BLS ATUS、Pew、Ofcom/Openreach、Adduro、Aarki、Odeeo 公开数据）';
+const SOURCE = '通用预设策略（基于公开作息与展示调研，按目标地区当地时间自动适配）';
 
 /** Catalog copy for the panel/API — deep enough that callers can't mutate. */
 function list() {

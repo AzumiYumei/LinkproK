@@ -432,12 +432,6 @@ h4 {
   gap: 18px;
   align-items: start;
 }
-.curves-layout {
-  display: grid;
-  grid-template-columns: 330px minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
-}
 .arm-editor-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.32fr) minmax(270px, 1fr);
@@ -1170,7 +1164,7 @@ td.mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
 .fields button.hdr { border-color: var(--info-bd); color: var(--primary); background: var(--info-bg); }
 .fields button:hover { border-color: var(--primary); background: var(--info-bg); }
 
-/* ---------- Charts & Curve Studio ---------- */
+/* ---------- Charts ---------- */
 canvas {
   display: block;
   width: 100%;
@@ -1178,13 +1172,6 @@ canvas {
   background: var(--surface);
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
-}
-canvas.spark {
-  width: 96px;
-  height: 24px;
-  background: transparent;
-  border: 0;
-  flex-shrink: 0;
 }
 .chart-legend {
   display: flex;
@@ -1208,96 +1195,6 @@ canvas.spark {
 .chart-legend .ln.act { background: var(--primary); }
 .chart-legend .ln.fail { background: var(--warn); }
 .chart-legend .ln.now { background: #ef4444; }
-
-.curve-lib-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 540px;
-  overflow: auto;
-}
-.curve-lib-item {
-  padding: 10px 12px;
-  border-radius: var(--r-md);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  cursor: pointer;
-  transition: border-color 0.15s, background-color 0.15s;
-}
-.curve-lib-item:hover { border-color: var(--border-strong); background: var(--card); }
-.curve-lib-item.on { border-color: var(--primary); background: var(--info-bg); }
-.curve-lib-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-.curve-lib-top strong { font-size: 13px; color: var(--ink); }
-
-.curve-editor { position: relative; margin: 4px 0 8px; }
-#curve-canvas { touch-action: none; }
-.curve-points { position: absolute; inset: 0; pointer-events: none; }
-.curve-point {
-  position: absolute;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  min-height: 0;
-  transform: translate(-50%, -50%);
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-  border-radius: 50%;
-  pointer-events: auto;
-  cursor: grab;
-  touch-action: none;
-}
-.curve-point::before {
-  content: "";
-  display: block;
-  width: 12px;
-  height: 12px;
-  border: 2.5px solid var(--primary);
-  border-radius: 50%;
-  background: #ffffff;
-  margin: 4px;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
-  transition: transform 0.1s, background-color 0.1s;
-}
-.curve-point:hover { background: transparent; }
-.curve-point:hover::before, .curve-point.sel::before {
-  background: var(--primary);
-  transform: scale(1.15);
-}
-.curve-point:active { cursor: grabbing; }
-.curve-tooltip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  transform: translate(-50%, -135%);
-  background: var(--ink);
-  color: #ffffff;
-  padding: 3px 9px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 5;
-  box-shadow: var(--shadow);
-}
-.curve-fields input[type=range] { width: 130px; min-height: 0; padding: 0; accent-color: var(--primary); }
-.quota-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
-  gap: 5px 10px;
-  margin-top: 8px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.quota-grid b { color: var(--ink); font-variant-numeric: tabular-nums; }
 
 /* ---------- System Monitor ---------- */
 .rps-ctl {
@@ -1359,7 +1256,7 @@ canvas.spark {
 
 /* ---------- Responsive ---------- */
 @media (max-width: 1180px) {
-  .create-layout, .apps-layout, .curves-layout, .arm-editor-grid {
+  .create-layout, .apps-layout, .arm-editor-grid {
     grid-template-columns: 1fr;
   }
   .create-summary { position: static; }

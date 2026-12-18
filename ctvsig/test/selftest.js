@@ -447,6 +447,83 @@ check('时区锚定的按天计划（跟曲线、不抢跑）', () => {
   assert.ok(peakMs, '应存在纽约当地 20 点的槽位');
 });
 
+/* --- 10c2. universal presets adapt automatically to each target region timezone --- */
+check('通用预设自动适配各地区当地时区（无锁区）', () => {
+  const hub = require('../lib/hub-presets');
+  const { planStream } = require('../lib/stream');
+  const base = Date.UTC(2026, 11, 3, 5, 30, 0);
+  const tv = hub.get('us-tv-v1');
+  const jpPlan = schedule.planTask({
+    countries: ['JP'],
+    count: 2400,
+    days: 2,
+    baseMs: base,
+    curve: { mode: 'preset', tz: tv.tz, nodes: tv.curve },
+  });
+  assert.strictEqual(jpPlan.tz, 'Asia/Tokyo', 'JP 自动锚定东京时区');
+  const jpEve = jpPlan.bins[18] + jpPlan.bins[19] + jpPlan.bins[20] + jpPlan.bins[21];
+  const jpNight = jpPlan.bins[2] + jpPlan.bins[3] + jpPlan.bins[4];
+  assert.ok(jpEve > jpNight * 15, `JP 晚间应远高于凌晨 ${jpEve} vs ${jpNight}`);
+  assert.ok(jpPlan.at.some((v) => schedule.localHourOf('Asia/Tokyo', v) === 20), 'JP 应命中东京 20 点峰值');
+
+  const eveningPreset = hub.get('uk-exposure-v1');
+  const dePlan = schedule.planTask({
+    countries: ['DE'],
+    count: 2400,
+    days: 2,
+    baseMs: base,
+    curve: { mode: 'preset', tz: eveningPreset.tz, nodes: eveningPreset.curve },
+  });
+  assert.strictEqual(dePlan.tz, 'Europe/Berlin', 'DE 自动锚定柏林时区');
+  const deEve = dePlan.bins[18] + dePlan.bins[19] + dePlan.bins[20] + dePlan.bins[21];
+  const deNight = dePlan.bins[2] + dePlan.bins[3] + dePlan.bins[4];
+  assert.ok(deEve > deNight * 8, `DE 晚间应远高于凌晨 ${deEve} vs ${deNight}`);
+
+  // multi-country: US + JP evaluated on each zone's own local clock
+  const mixPlan = schedule.planTask({
+    countries: ['US', 'JP'],
+    weights: [1, 1],
+    count: 2400,
+    days: 2,
+    baseMs: base,
+    curve: { mode: 'preset', tz: tv.tz, nodes: tv.curve },
+  });
+  const nyPeak = mixPlan.at.filter((v) => {
+    const h = schedule.localHourOf('America/New_York', v);
+    return h >= 19 && h <= 21;
+  }).length;
+  const tokyoPeak = mixPlan.at.filter((v) => {
+    const h = schedule.localHourOf('Asia/Tokyo', v);
+    return h >= 19 && h <= 21;
+  }).length;
+  assert.ok(nyPeak > 200 && tokyoPeak > 200, `美日混投应各自在当地晚间放量：ny=${nyPeak} jp=${tokyoPeak}`);
+
+  // streaming planner honors universal presets per zone too
+  const tpl = template.normalize({ name: 'shell', url: 'http://127.0.0.1/ok', os: { tizen: 50, webos: 50 } });
+  const jpStream = planStream({
+    countries: ['JP'],
+    count: 1200,
+    days: 2,
+    baseMs: base,
+    curve: { mode: 'preset', tz: tv.tz, nodes: tv.curve },
+    tpl,
+  });
+  assert.strictEqual(jpStream.tz, 'Asia/Tokyo');
+  const sTimes = [];
+  for (let s = 0; s < jpStream.n; s += 300) {
+    const blk = jpStream.block(s, 300);
+    for (let j = 0; j < blk.at.length; j++) sTimes.push(blk.at[j]);
+  }
+  let sEve = 0;
+  let sNight = 0;
+  for (const t of sTimes) {
+    const h = schedule.localHourOf('Asia/Tokyo', t);
+    if (h >= 18 && h <= 21) sEve++;
+    else if (h >= 2 && h <= 4) sNight++;
+  }
+  assert.ok(sEve > sNight * 15, `流式规划 JP 晚间应远高于凌晨 ${sEve} vs ${sNight}`);
+});
+
 /* --- 10d. no early burst: a multi-day task does not fire everything at once --- */
 check('不再「一开始就疯狂执行」：首小时占比受限', () => {
   const hub = require('../lib/hub-presets');
@@ -1457,13 +1534,14 @@ check('节点曲线插值（贝塞尔纵向控制）', () => {
   assert.strictEqual(nodes[24][1], nodes[0][1], '曲线应闭环到与 0 点相同的值');
 });
 
-/* --- 10g. built-in catalog: SignalHub's seven presets, frozen shape --- */
-check('内置策略目录为 SignalHub 调研预设', () => {
+/* --- 10g. built-in catalog: seven universal presets, timezone-agnostic --- */
+check('内置策略目录为通用无锁区预设', () => {
   const presets = require('../lib/presets');
   const rows = presets.list();
   assert.strictEqual(rows.length, 7, '应含 7 条预设');
   for (const p of rows) {
-    assert.ok(p.id && p.name && p.desc && p.tz.includes('/'), `${p.id} 字段完整`);
+    assert.ok(p.id && p.name && p.desc && p.tz === null, `${p.id} 应字段完整且 tz 为 null`);
+    assert.ok(!/美国|英国/.test(p.name), `${p.id} 名称不应绑定特定国家：${p.name}`);
     assert.ok(Array.isArray(p.curve) && p.curve.length === 25, `${p.id} 应为 25 个节点`);
     assert.ok(p.curve.some(([, w]) => w > 0), `${p.id} 不能全为零`);
     for (const n of p.curve) {
@@ -1477,7 +1555,7 @@ check('内置策略目录为 SignalHub 调研预设', () => {
   // ATUS TV curve peaks at 20:00 and the overnight trough is far lower
   assert.ok(h(20) >= Math.max(...tv.map((n) => n[1])), '电视曲线峰值应在 20 点');
   assert.ok(h(20) > h(3) * 30, '凌晨低谷应远低于黄金档');
-  assert.strictEqual(byId['uk-exposure-v1'].tz, 'Europe/London', '英国曲线锚定伦敦');
+  assert.strictEqual(byId['uk-exposure-v1'].tz, null, '所有预设均不应锁死时区');
   // catalog copies: mutating the returned row must not poison the source
   rows[0].curve[0][1] = 999;
   assert.notStrictEqual(presets.list()[0].curve[0][1], 999);

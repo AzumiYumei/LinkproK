@@ -44,7 +44,7 @@ for (const p of doc.presets) {
   parts.push('  {');
   parts.push(`    id: '${esc(p.id)}',`);
   parts.push(`    name: '${esc(p.name)}',`);
-  parts.push(`    tz: '${esc(p.timezone || 'America/New_York')}',`);
+  parts.push(`    tz: null,`);
   parts.push(`    source: 'signalhub-us-send-strategies',`);
   parts.push(`    desc: '${esc(p.description)}',`);
   parts.push(row(p));

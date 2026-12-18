@@ -20,7 +20,6 @@ const store = require('./lib/store');
 const { IdentityStore } = require('./lib/identities');
 const { ClaimPool } = require('./lib/claimpool');
 const { Ledger } = require('./lib/ledger');
-const { CurveStore } = require('./lib/curves');
 const curveLib = require('./lib/curve');
 const presets = require('./lib/presets');
 const template = require('./lib/template');
@@ -40,7 +39,6 @@ const ARCHIVE_LIMIT = 500;
 const identities = new IdentityStore();
 const pool = new ClaimPool();
 const ledger = new Ledger();
-const curves = new CurveStore();
 /** Application templates: one app, several arms, one drama pool, one pid pool.
  * Seeded on first boot so the panel opens with FlickReels runnable as-is. The
  * single-arm template library is gone; `data/templates.json` is no longer read
@@ -603,7 +601,7 @@ function parseGeos(raw, rawWeights) {
   return { list, weights: ws };
 }
 
-function startRun(rawDef, { resume = false, planBaseMs = null } = {}) {
+function startRun(rawDef, { resume = false, planBaseMs = null, allowLegacyCustom = false } = {}) {
   const def = rawDef && typeof rawDef === 'object' ? rawDef : {};
   const appId = def.appTemplateId ? String(def.appTemplateId) : '';
   // the single-arm template library is gone: a task must name an app template.
@@ -728,19 +726,17 @@ function startRun(rawDef, { resume = false, planBaseMs = null } = {}) {
     frozenPidMix = taskPids.filter((r) => r.weight > 0).map((r) => ({ id: r.id, weight: r.weight }));
   }
 
-  // curve snapshot: 'local' (built-in local-hours shape), 'preset' (a
-  // built-in SignalHub strategy, resolved by id and frozen), or 'custom'
-  // (the task's own node list). Mode + nodes + tz are frozen into the task,
-  // so editing or deleting the saved curve later never changes this task.
-  // A snapshot that already carries frozen nodes (rerun of a past task) is
-  // honored even if the preset id no longer resolves.
+  // curve snapshot: 'local' (built-in local-hours shape) or 'preset' (one of
+  // the universal presets, resolved by id and frozen with tz=null so every
+  // target region adapts to its own local clock). Archived tasks that carry
+  // frozen nodes (resume/rerun) remain runnable; new custom curves are rejected.
   const rawCurve = def.curve && typeof def.curve === 'object' ? def.curve : {};
   const frozen = Array.isArray(rawCurve.nodes) && rawCurve.nodes.length >= 2 ? rawCurve.nodes : null;
   const preset = rawCurve.mode === 'preset' ? presets.get(rawCurve.id) : null;
   if (rawCurve.mode === 'preset' && !preset && !frozen) return { error: '内置曲线不存在', code: 400 };
   let curve;
   if (preset) {
-    curve = { mode: 'preset', id: preset.id, name: preset.name, tz: preset.tz, nodes: preset.curve };
+    curve = { mode: 'preset', id: preset.id, name: preset.name, tz: null, nodes: preset.curve };
   } else if (rawCurve.mode === 'preset' && frozen) {
     // the preset catalog dropped this id since the task ran; its frozen nodes
     // still reproduce the exact plan a rerun should follow
@@ -754,10 +750,13 @@ function startRun(rawDef, { resume = false, planBaseMs = null } = {}) {
       mode: 'preset',
       id: rawCurve.id,
       name: String(rawCurve.name || rawCurve.id || '内置曲线').slice(0, 60),
-      tz: typeof rawCurve.tz === 'string' && rawCurve.tz && schedule.isValidTz(rawCurve.tz) ? rawCurve.tz : null,
+      tz: null,
       nodes: fnodes,
     };
   } else if (rawCurve.mode === 'custom') {
+    if (!resume && !allowLegacyCustom) {
+      return { error: '已移除自定义曲线，请仅选择内置通用预设曲线', code: 400 };
+    }
     let nodes;
     try {
       nodes = curveLib.normalizeNodes(rawCurve.nodes || rawCurve.points || []);
@@ -765,9 +764,7 @@ function startRun(rawDef, { resume = false, planBaseMs = null } = {}) {
       return { error: err.message, code: 400 };
     }
     if (!nodes.some(([, w]) => w > 0)) return { error: '自定义曲线不能全为零', code: 400 };
-    const tz = typeof rawCurve.tz === 'string' && rawCurve.tz ? rawCurve.tz : null;
-    if (tz && !schedule.isValidTz(tz)) return { error: '曲线时区不是有效的 IANA 名称', code: 400 };
-    curve = { mode: 'custom', name: String(rawCurve.name || '自定义曲线').slice(0, 60), tz, nodes };
+    curve = { mode: 'custom', name: String(rawCurve.name || '历史曲线').slice(0, 60), tz: null, nodes };
   } else {
     curve = { mode: 'local', name: '按当地作息' };
   }
@@ -890,25 +887,17 @@ async function route(req, res, url) {
     return sendCachedJson(req, res, metaCache);
   }
 
-  /* -- curves -- */
+  /* -- curves (Studio removed; GET kept returning [] for deploy verify compatibility) -- */
   if (pathname === '/api/curves' && method === 'GET') {
-    return json(res, 200, { rows: curves.list() }, req);
+    return json(res, 200, { rows: [] }, req);
   }
 
   if (pathname === '/api/curves' && method === 'POST') {
-    const body = await readBody(req);
-    const row = curves.save({
-      id: body.id,
-      name: body.name,
-      tz: typeof body.tz === 'string' && body.tz ? body.tz : undefined,
-      nodes: body.nodes || body.points,
-    });
-    return json(res, 200, { row }, req);
+    return bad(res, 400, '已移除自定义曲线，请仅选择内置通用预设曲线', req);
   }
 
   if (pathname.startsWith('/api/curves/') && method === 'DELETE') {
-    const id = decodeURIComponent(pathname.split('/').pop());
-    return json(res, 200, { ok: curves.remove(id) }, req);
+    return bad(res, 400, '已移除自定义曲线，请仅选择内置通用预设曲线', req);
   }
 
   /* -- built-in strategy curves (BLS ATUS-based) -- */
@@ -1186,7 +1175,7 @@ async function route(req, res, url) {
     if (sub === 'rerun' && method === 'POST') {
       if (LIVE_STATES.has(run.state)) return bad(res, 400, '任务还在进行，先停止再重来');
       const snap = snapshotOf(run);
-      const out = startRun(snap.def);
+      const out = startRun(snap.def, { allowLegacyCustom: true });
       if (out.error) return bad(res, out.code, out.error);
       return json(res, 200, { run: out.run.snapshot(), from: snap.id });
     }
@@ -1213,7 +1202,7 @@ async function route(req, res, url) {
     return bad(res, 404, '未找到接口');
   }
 
-  /* -- scheduling preview (local-hours shape, strategy preset, or saved/custom nodes) -- */
+  /* -- scheduling preview (local-hours shape or universal preset) -- */
   if (pathname === '/api/schedule' && method === 'GET') {
     const { searchParams } = url;
     const geo = parseGeos(searchParams.get('geos') || searchParams.get('geo'));
@@ -1221,14 +1210,16 @@ async function route(req, res, url) {
     const count = Math.min(Math.max(Number(searchParams.get('count')) || 240, 1), 20000);
     const days = Math.max(1, Math.min(CONFIG.maxDays, Math.floor(Number(searchParams.get('days')) || 1)));
     const countries = geo.list;
-    const preset = presets.get(searchParams.get('preset'));
-    const savedId = searchParams.get('curve');
-    const saved = savedId ? curves.get(savedId) : null;
+    if (searchParams.get('curve')) {
+      return bad(res, 400, '已移除自定义曲线，请仅选择内置通用预设曲线', req);
+    }
+    const presetId = searchParams.get('preset');
+    const preset = presetId ? presets.get(presetId) : null;
+    if (presetId && !preset) {
+      return bad(res, 400, '内置曲线不存在', req);
+    }
     const noise = Math.max(0, Math.min(1, Number(searchParams.get('noise')) || 0));
-    const tzQ = searchParams.get('tz');
-    let cv = { mode: 'local' };
-    if (preset) cv = { mode: 'preset', tz: preset.tz, nodes: preset.curve };
-    else if (saved) cv = { mode: 'custom', tz: tzQ || saved.tz, nodes: saved.nodes };
+    const cv = preset ? { mode: 'preset', tz: null, nodes: preset.curve } : { mode: 'local' };
     try {
       const plan = schedule.planTask({ countries, weights: geo.weights, count, days, baseMs: Date.now(), curve: cv, noise });
     return json(res, 200, {
@@ -1236,7 +1227,7 @@ async function route(req, res, url) {
         days: plan.days,
         tz: plan.tz,
         preset: preset ? preset.id : null,
-        curve: saved ? saved.id : null,
+        curve: null,
         noise,
         bins: plan.bins,
         // the same two numbers a task's snapshot carries, so the preview and
@@ -1286,6 +1277,6 @@ function start() {
   });
 }
 
-module.exports = { start, server, identities, ledger, curves, parseGeos };
+module.exports = { start, server, identities, ledger, parseGeos };
 
 if (require.main === module) start();
