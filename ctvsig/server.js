@@ -85,6 +85,13 @@ function concurrencySnapshot(now = Date.now()) {
   return {
     inflight,
     budget: gov.budget,
+    rpsTarget: gov.rpsTarget,
+    rpsLimit: gov.rpsLimit,
+    rpsActual: gov.rpsActual,
+    edgeState: gov.edgeState,
+    edgeCoolRemainingMs: gov.edgeCoolRemainingMs,
+    edgeTrips: gov.edgeTrips,
+    edgeErrRate: gov.edgeErrRate,
     runs: tasks.length,
     tasks,
     level: gov.level,
@@ -280,7 +287,18 @@ function broadcast(event) {
   }
 }
 
-/* ---------- boot: restore task records ---------- */
+/* ---------- boot: restore runtime settings & task records ---------- */
+
+(function loadRuntimeSettings() {
+  const saved = store.readJson(CONFIG.settingsFile, null);
+  if (saved && Number.isFinite(Number(saved.maxGlobalRps)) && Number(saved.maxGlobalRps) >= 0) {
+    try {
+      loadGovernor.setMaxRps(Number(saved.maxGlobalRps));
+    } catch {
+      /* keep env default */
+    }
+  }
+})();
 
 (function loadRuns() {
   const raw = store.readJson(CONFIG.runsFile, []);
@@ -706,6 +724,18 @@ async function route(req, res, url) {
     return json(res, 200, systemSnapshot());
   }
 
+  if (method === 'POST' && pathname === '/api/system/rps') {
+    const body = await readBody(req);
+    const raw = body.maxGlobalRps ?? body.rps;
+    const val = Number(raw);
+    if (!Number.isFinite(val) || val < 0 || val > 5000) {
+      return bad(res, 400, 'maxGlobalRps 必须是 0–5000 之间的数值（0 表示不限速）');
+    }
+    const applied = loadGovernor.setMaxRps(val);
+    store.writeJson(CONFIG.settingsFile, { maxGlobalRps: applied, updatedAt: store.nowIso() });
+    return json(res, 200, { ok: true, maxGlobalRps: applied, concurrency: concurrencySnapshot() });
+  }
+
   /* -- meta -- */
   if (method === 'GET' && pathname === '/api/meta') {
     const geos = sdk.geo.PACKS;
@@ -718,7 +748,7 @@ async function route(req, res, url) {
         tz: [...new Set(geos[cc].cities.map((c) => c[1]))],
         brands: Object.keys(geos[cc].model),
       })),
-      limits: { maxConcurrency: CONFIG.maxConcurrency, maxGlobalInflight: CONFIG.maxGlobalInflight, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
+      limits: { maxConcurrency: CONFIG.maxConcurrency, maxGlobalInflight: CONFIG.maxGlobalInflight, maxGlobalRps: CONFIG.maxGlobalRps, maxDays: CONFIG.maxDays, maxCount: CONFIG.maxCount, maxLiveSlots: CONFIG.maxLiveSlots, taskRows: TASK_ROWS },
     });
   }
 

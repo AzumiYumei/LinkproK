@@ -3,19 +3,46 @@
  * Minimal HTTP(S) client, dependency-free so the tool runs on a bare Node
  * install.
  *
- * Slightly different from a normal client on purpose: every call returns the
- * raw status line, headers and body so a signal's reply can be judged and
- * logged verbatim.
+ * Uses bounded Keep-Alive pools by default so high-rate sending does not burn
+ * CPU and ephemeral sockets on fresh TCP/TLS handshakes for every signal, while
+ * still returning raw headers and body verbatim for template verification.
  */
-const net = require('net');
-const tls = require('tls');
+const http = require('http');
+const https = require('https');
 const { URL } = require('url');
+const { CONFIG } = require('./config');
 
 const DEFAULT_TIMEOUT = 25000;
 
+const agentOpts = {
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 256,
+  maxFreeSockets: 64,
+  scheduling: 'lifo',
+};
+const httpAgent = new http.Agent(agentOpts);
+const httpsAgent = new https.Agent(agentOpts);
+
+function hasHeader(headers, target) {
+  const lower = target.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+function collectRawHeaders(rawHeaders) {
+  const out = {};
+  if (!Array.isArray(rawHeaders)) return out;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    const k = String(rawHeaders[i]).toLowerCase();
+    const v = String(rawHeaders[i + 1]).trim();
+    out[k] = out[k] ? `${out[k]}, ${v}` : v;
+  }
+  return out;
+}
+
 /**
  * Request one URL.
- * @param {object} opts { url, method, headers, body, timeout, follow, maxBytes }
+ * @param {object} opts { url, method, headers, body, timeout, follow, maxBytes, keepAlive }
  * @returns {Promise<{status:number, headers:object, body:string, url:string, ms:number}>}
  */
 async function request(opts) {
@@ -23,99 +50,106 @@ async function request(opts) {
   const url = new URL(opts.url);
   if (!/^https?:$/.test(url.protocol)) throw new Error(`unsupported protocol: ${url.protocol}`);
   const secure = url.protocol === 'https:';
-  const port = Number(url.port) || (secure ? 443 : 80);
   const timeout = opts.timeout || DEFAULT_TIMEOUT;
+  const maxBytes = opts.maxBytes || 1024 * 1024;
+  const usePool = opts.keepAlive !== false && CONFIG.keepAlive !== false;
 
-  let socket;
-  if (secure) {
-    socket = await new Promise((resolve, reject) => {
-      const t = tls.connect({ host: url.hostname, port, servername: url.hostname });
-      const to = setTimeout(() => reject(new Error('tls timeout')), timeout);
-      t.once('secureConnect', () => {
-        clearTimeout(to);
-        resolve(t);
-      });
-      t.once('error', (e) => {
-        clearTimeout(to);
-        reject(new Error(`tls failed: ${e.message}`));
-      });
-    });
-  }
-  if (!socket) socket = net.connect({ host: url.hostname, port });
-
-  const headers = {
-    host: url.host,
-    accept: '*/*',
-    'accept-encoding': 'identity',
-    connection: 'close',
-    ...(opts.headers || {}),
-  };
+  const headers = { ...(opts.headers || {}) };
+  if (!hasHeader(headers, 'accept')) headers.accept = '*/*';
+  if (!hasHeader(headers, 'accept-encoding')) headers['accept-encoding'] = 'identity';
   if (opts.body != null) {
-    headers['content-length'] = Buffer.byteLength(opts.body);
-    if (!headers['content-type']) headers['content-type'] = 'application/x-www-form-urlencoded';
+    if (!hasHeader(headers, 'content-length')) headers['content-length'] = Buffer.byteLength(opts.body);
+    if (!hasHeader(headers, 'content-type')) headers['content-type'] = 'application/x-www-form-urlencoded';
   }
-  const head =
-    `${opts.method || 'GET'} ${url.pathname}${url.search} HTTP/1.1\r\n` +
-    Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\r\n') +
-    '\r\n\r\n';
 
-  const raw = await new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    socket.setTimeout(timeout, () => {
-      socket.destroy();
-      reject(new Error('response timeout'));
+  const mod = secure ? https : http;
+  const agent = usePool ? (secure ? httpsAgent : httpAgent) : false;
+
+  const resData = await new Promise((resolve, reject) => {
+    let settled = false;
+    let truncated = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = mod.request({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: Number(url.port) || (secure ? 443 : 80),
+      path: `${url.pathname}${url.search}`,
+      method: opts.method || 'GET',
+      headers,
+      agent,
+      timeout,
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (chunk) => {
+        if (truncated) return;
+        size += chunk.length;
+        if (size > maxBytes) {
+          const keep = chunk.subarray(0, Math.max(0, chunk.length - (size - maxBytes)));
+          if (keep.length) chunks.push(keep);
+          truncated = true;
+          res.destroy();
+          finish(null, {
+            status: res.statusCode || 0,
+            headers: collectRawHeaders(res.rawHeaders),
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        finish(null, {
+          status: res.statusCode || 0,
+          headers: collectRawHeaders(res.rawHeaders),
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+      res.on('close', () => {
+        if (!settled && truncated) {
+          finish(null, {
+            status: res.statusCode || 0,
+            headers: collectRawHeaders(res.rawHeaders),
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        }
+      });
+      res.on('error', (err) => {
+        if (truncated) return;
+        finish(new Error(err.message));
+      });
     });
-    socket.on('data', (c) => {
-      chunks.push(c);
-      size += c.length;
-      if (size > (opts.maxBytes || 1024 * 1024)) socket.destroy();
+
+    req.on('timeout', () => {
+      req.destroy(new Error('response timeout'));
     });
-    socket.once('error', (e) => reject(new Error(e.message)));
-    socket.once('close', () => resolve(Buffer.concat(chunks)));
-    socket.write(head);
-    if (opts.body != null) socket.write(opts.body);
+    req.on('error', (err) => {
+      if (truncated) return;
+      finish(new Error(err.message));
+    });
+    if (opts.body != null) req.write(opts.body);
+    req.end();
   });
 
-  const sep = raw.indexOf('\r\n\r\n');
-  const headText = sep < 0 ? raw.toString('latin1') : raw.subarray(0, sep).toString('latin1');
-  const bodyBuf = sep < 0 ? Buffer.alloc(0) : raw.subarray(sep + 4);
-  const lines = headText.split('\r\n');
-  const status = Number(lines[0].split(' ')[1]) || 0;
-  const resHeaders = {};
-  for (const line of lines.slice(1)) {
-    const i = line.indexOf(':');
-    if (i < 0) continue;
-    const k = line.slice(0, i).trim().toLowerCase();
-    const v = line.slice(i + 1).trim();
-    resHeaders[k] = resHeaders[k] ? `${resHeaders[k]}, ${v}` : v;
-  }
-  let body = bodyBuf.toString('utf8');
-  if (resHeaders['transfer-encoding'] === 'chunked') body = dechunk(bodyBuf);
-
-  const result = { status, headers: resHeaders, body, url: url.href, ms: Date.now() - started };
-  const location = resHeaders.location;
-  if (opts.follow && location && status >= 300 && status < 400 && (opts.maxRedirects ?? 5) > 0) {
+  const result = {
+    status: resData.status,
+    headers: resData.headers,
+    body: resData.body,
+    url: url.href,
+    ms: Date.now() - started,
+  };
+  const location = resData.headers.location;
+  if (opts.follow && location && resData.status >= 300 && resData.status < 400 && (opts.maxRedirects ?? 5) > 0) {
     if (!/^https?:/i.test(location)) return result;
     return request({ ...opts, url: new URL(location, url).href, maxRedirects: (opts.maxRedirects ?? 5) - 1 });
   }
   return result;
 }
 
-function dechunk(buf) {
-  const out = [];
-  let i = 0;
-  while (i < buf.length) {
-    const eol = buf.indexOf('\r\n', i);
-    if (eol < 0) break;
-    const size = parseInt(buf.subarray(i, eol).toString('latin1'), 16);
-    if (Number.isNaN(size)) break;
-    const start = eol + 2;
-    out.push(buf.subarray(start, start + size));
-    if (size === 0) break;
-    i = start + size + 2;
-  }
-  return Buffer.concat(out).toString('utf8');
-}
-
-module.exports = { request, DEFAULT_TIMEOUT };
+module.exports = { request, DEFAULT_TIMEOUT, httpAgent, httpsAgent };

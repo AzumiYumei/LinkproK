@@ -114,6 +114,18 @@ function renderSystem(d) {
   // compact header strip (visible on every tab)
   sysSetText('#sys-conc', `${c.inflight ?? 0}/${c.budget ?? '—'}`);
   sysSetTone('#sys-conc', c.severity || 'ok');
+  const rpsLim = c.rpsLimit > 0 ? c.rpsLimit : null;
+  const rpsTgt = c.rpsTarget > 0 ? c.rpsTarget : null;
+  const rpsAct = c.rpsActual ?? 0;
+  const edgeLabel = c.edgeState === 'cooling'
+    ? `冷却 ${Math.ceil((c.edgeCoolRemainingMs || 0) / 1000)}s`
+    : c.edgeState === 'probing'
+      ? '探针恢复中'
+      : null;
+  const rpsText = edgeLabel || (rpsLim ? `${rpsAct}/${rpsLim}` : `${rpsAct}/不限`);
+  const rpsTone = c.edgeState && c.edgeState !== 'normal' ? 'warn' : 'ok';
+  sysSetText('#sys-rps', rpsText);
+  sysSetTone('#sys-rps', rpsTone);
   sysSetText('#sys-load', load.avg ? Number(load.avg[0]).toFixed(2) : '—');
   sysSetTone('#sys-load', load.severity || 'ok');
   sysSetText('#sys-cpu', `${cpu.usagePct ?? 0}%`);
@@ -127,6 +139,7 @@ function renderSystem(d) {
     if (n && n.parentElement) n.parentElement.title = text;
   };
   tip('#sys-conc', `在飞 ${c.inflight ?? 0} / 预算 ${c.budget ?? '—'}，活跃任务 ${c.runs ?? 0}，保护级别 ${c.level == null ? '—' : `${Math.round(c.level * 100)}%`}`);
+  tip('#sys-rps', `全局实时 ${rpsAct} RPS，有效上限 ${rpsLim ?? '不限'} RPS（设定 ${rpsTgt ?? '不限'} RPS），边缘状态：${edgeLabel || '正常'}，累计熔断 ${c.edgeTrips ?? 0} 次`);
   tip('#sys-load', load.avg ? `负载 1m ${load.avg[0]} / 5m ${load.avg[1]} / 15m ${load.avg[2]}，每核 ${load.perCore ?? '—'}（${load.cores ?? '—'} 核）` : '当前平台不支持 loadavg');
   tip('#sys-cpu', `${cpu.model || 'CPU'} · ${cpu.cores ?? '—'} 核 · user ${cpu.userPct ?? 0}% / sys ${cpu.systemPct ?? 0}%`);
   tip('#sys-mem', `主机已用 ${fmtBytes(mem.usedBytes)} / ${fmtBytes(mem.totalBytes)}，可用 ${fmtBytes(mem.availableBytes)}；进程 RSS ${fmtBytes(proc.rssBytes)}${proc.rssBudgetBytes ? ` / 预算 ${fmtBytes(proc.rssBudgetBytes)}（${proc.rssPct}%）` : ''}`);
@@ -138,6 +151,12 @@ function renderSystem(d) {
   sysSetText('#sys-updated', d.ts ? `更新于 ${fmtTime(d.ts)}` : '');
   sysSetText('#sys-k-conc', `${c.inflight ?? 0}/${c.budget ?? '—'}`);
   sysSetTone('#sys-k-conc', c.severity || 'ok');
+  sysSetText('#sys-k-rps', rpsText);
+  sysSetTone('#sys-k-rps', rpsTone);
+  const rpsInp = $('#sys-rps-input');
+  if (rpsInp && document.activeElement !== rpsInp && !rpsInp.dataset.dirty && c.rpsTarget != null) {
+    rpsInp.value = String(c.rpsTarget);
+  }
   sysSetText('#sys-k-load', load.avg ? Number(load.avg[0]).toFixed(2) : '—');
   sysSetTone('#sys-k-load', load.severity || 'ok');
   sysSetText('#sys-k-cpu', `${cpu.usagePct ?? 0}%`);
@@ -203,6 +222,7 @@ function renderSystem(d) {
     load.avg ? `负载 ${load.avg.join(' / ')}（每核 ${load.perCore ?? '—'}）` : '负载 —（当前平台不支持 loadavg）',
     `主机运行 ${fmtDur(host.uptimeSec)} · 进程运行 ${fmtDur(host.processUptimeSec)}`,
     `并发保护级别 ${c.level != null ? `${Math.round(c.level * 100)}%` : '—'} · 面板连接 ${c.clients ?? 0}`,
+    `全局限速 ${rpsTgt ? `${rpsTgt} RPS${rpsLim && rpsLim < rpsTgt ? `（自适应恢复 ${rpsLim} RPS）` : ''}` : '不限'} · 边缘 ${edgeLabel || '正常'}`,
   ].filter(Boolean).join(' · ');
   sysSetText('#sys-host-meta', hostMeta);
 
@@ -244,7 +264,7 @@ async function loadSystem() {
     // the 4 s poll must not toast on every tick while the server restarts;
     // only blank the monitor when there is no earlier reading to keep showing
     if (!sysLast) {
-      for (const id of ['sys-conc', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk']) sysSetText(`#${id}`, '—');
+      for (const id of ['sys-conc', 'sys-rps', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk']) sysSetText(`#${id}`, '—');
       sysSetText('#sys-updated', '监控不可用');
     }
   } finally {
@@ -2708,6 +2728,24 @@ function syncDetailButtons(rows) {
 
 $('#st-refresh').addEventListener('click', loadStatsTable);
 $('#sys-refresh').addEventListener('click', loadSystem);
+$('#sys-rps-input').addEventListener('input', (e) => { e.target.dataset.dirty = '1'; });
+$('#sys-rps-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#sys-rps-save').click(); });
+$('#sys-rps-save').addEventListener('click', async () => {
+  const inp = $('#sys-rps-input');
+  const val = Number(inp.value);
+  if (!Number.isFinite(val) || val < 0 || val > 5000) {
+    return toast('全局 RPS 必须在 0–5000 之间（0 表示不限速）', true);
+  }
+  try {
+    const out = await api('/api/system/rps', { method: 'POST', body: { maxGlobalRps: val } });
+    delete inp.dataset.dirty;
+    inp.value = String(out.maxGlobalRps);
+    toast(out.maxGlobalRps > 0 ? `全局限速已调至 ${out.maxGlobalRps} RPS` : '已关闭全局 RPS 限速');
+    loadSystem();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
 
 async function openDetail(id) {
   detailId = id;

@@ -908,6 +908,10 @@ class Run {
       if (identity) localHour = schedule.localHourOf(identity.tz);
     }
 
+    if (this.governor && typeof this.governor.recordOutcome === 'function') {
+      this.governor.recordOutcome(out, Date.now());
+    }
+
     // histograms on the anchor clock — the same axis the curve is drawn on, so
     // the chart's plan/actual/fail lines really sit over the curve the user
     // set (the household's own `localHour` still goes to the ledger row)
@@ -1054,9 +1058,17 @@ class Run {
         // memory shedding; each settled slot is final, so there is no
         // per-outcome concurrency shrink here
         const limit = this.governor.limitFor(this.id, base, active.size, now);
+        let paceWaitMs = 0;
         // the ordered table; the first future slot ends the pass
         while (cursor < n && active.size < limit && at[cursor] <= now) {
           if (st[cursor] === PENDING) {
+            const gate = typeof this.governor.tryAcquire === 'function'
+              ? this.governor.tryAcquire(this.id, Date.now())
+              : { ok: true, waitMs: 0 };
+            if (!gate.ok) {
+              paceWaitMs = gate.waitMs || 15;
+              break;
+            }
             st[cursor] = RUNNING;
             launch(cursor, undefined);
           }
@@ -1077,8 +1089,12 @@ class Run {
             this._event('idle', { nextAt: new Date(next).toISOString(), pending: this._pending });
           }
         }
-        const cap = active.size >= limit ? 250 : active.size ? 800 : gap > 60000 ? 30000 : 15000;
-        await this._wait(Math.min(Math.max(120, gap), cap));
+        if (paceWaitMs > 0) {
+          await this._wait(Math.min(Math.max(5, paceWaitMs), 1000));
+        } else {
+          const cap = active.size >= limit ? 250 : active.size ? 800 : gap > 60000 ? 30000 : 15000;
+          await this._wait(Math.min(Math.max(120, gap), cap));
+        }
       }
     };
 
@@ -1154,11 +1170,19 @@ class Run {
         // memory shedding; each settled slot is final, so edge failures do
         // not throttle the remaining slots
         const limit = this.governor.limitFor(this.id, base, active.size, now);
+        let paceWaitMs = 0;
         // the sorted timeline
         while (cursor < n && active.size < limit) {
           this._ensureWindow(cursor);
           const t = this._win.at[cursor - this._win.start];
           if (t > now) break;
+          const gate = typeof this.governor.tryAcquire === 'function'
+            ? this.governor.tryAcquire(this.id, Date.now())
+            : { ok: true, waitMs: 0 };
+          if (!gate.ok) {
+            paceWaitMs = gate.waitMs || 15;
+            break;
+          }
           const data = this._slotData(cursor);
           cursor++;
           launch(cursor - 1, data);
@@ -1173,7 +1197,9 @@ class Run {
         }
         this.nextAt = next === Infinity ? null : next;
         const gap = next === Infinity ? 400 : next - Date.now();
-        if (active.size >= limit) {
+        if (paceWaitMs > 0) {
+          await this._wait(Math.min(Math.max(5, paceWaitMs), 1000));
+        } else if (active.size >= limit) {
           // at the ceiling: wake as soon as a slot settles (or on a short
           // timer as a safety net), so dispatch tracks the send rate
           await Promise.race([

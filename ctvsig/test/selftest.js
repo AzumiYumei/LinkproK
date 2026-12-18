@@ -2080,6 +2080,83 @@ check('PID 池：与剧集池独立，比例 clamp 后精确落到槽位', () =>
   assert.deepStrictEqual(snap.pids.map((p) => p.planned), [2, 6]);
 });
 
+/* --- 15. global RPS token bucket & edge circuit breaker + AIMD --- */
+check('全局 RPS 令牌桶、动态调速与边缘错误熔断 AIMD 恢复', () => {
+  const { Governor } = require('../lib/governor');
+  const { CONFIG } = require('../lib/config');
+  const prev = {
+    rps: CONFIG.maxGlobalRps,
+    cool: CONFIG.edgeCooldownMs,
+    probe: CONFIG.edgeProbeMs,
+  };
+  try {
+    CONFIG.maxGlobalRps = 100;
+    CONFIG.edgeCooldownMs = 15000;
+    CONFIG.edgeProbeMs = 4000;
+    const g = new Governor();
+    let t = 2_000_000_000_000;
+    // initial bucket holds at most 2 tokens so idle startup never bursts
+    assert.strictEqual(g.tryAcquire('r1', t).ok, true);
+    assert.strictEqual(g.tryAcquire('r1', t).ok, true);
+    const blocked = g.tryAcquire('r1', t);
+    assert.strictEqual(blocked.ok, false);
+    assert.strictEqual(blocked.reason, 'rps-limit');
+    assert.ok(blocked.waitMs >= 5 && blocked.waitMs <= 1000);
+    // 10 ms later at 100 RPS -> 1 token refilled
+    t += 10;
+    assert.strictEqual(g.tryAcquire('r1', t).ok, true);
+    assert.strictEqual(g.tryAcquire('r1', t).ok, false);
+    // dynamic setMaxRps takes effect immediately without restart
+    assert.strictEqual(g.setMaxRps(200, t), 200);
+    assert.strictEqual(CONFIG.maxGlobalRps, 200);
+    t += 5;
+    assert.strictEqual(g.tryAcquire('r1', t).ok, true);
+
+    // trip edge circuit breaker with >=12 samples and >=30% x-cache: error
+    g.setMaxRps(120, t);
+    for (let i = 0; i < 4; i++) g.recordOutcome({ ok: true, status: 'sent', httpStatus: 200, cacheState: 'miss', edge: false }, t);
+    for (let i = 0; i < 8; i++) g.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, t);
+    const snapCool = g.snapshot(t);
+    assert.strictEqual(snapCool.edgeState, 'cooling', '连续 x-cache error 应触发冷却');
+    assert.strictEqual(snapCool.edgeTrips, 1);
+    assert.strictEqual(snapCool.rpsLimit, 72, '首次熔断后 AIMD 降到 60% (72 RPS)');
+    const coolGate = g.tryAcquire('r1', t + 1000);
+    assert.strictEqual(coolGate.ok, false);
+    assert.strictEqual(coolGate.reason, 'edge-cooling');
+
+    // after cooldown -> probing allows 1 probe per edgeProbeMs
+    t += 15000;
+    const p1 = g.tryAcquire('r1', t);
+    assert.strictEqual(p1.ok, true);
+    assert.strictEqual(p1.probe, true);
+    const pBlocked = g.tryAcquire('r1', t + 100);
+    assert.strictEqual(pBlocked.ok, false);
+    assert.strictEqual(pBlocked.reason, 'edge-probing');
+    // failed probe keeps breaker in probing
+    g.recordOutcome({ ok: false, status: 'failed', httpStatus: 200, cacheState: 'error', edge: true }, t + 200);
+    assert.strictEqual(g.snapshot(t + 200).edgeState, 'probing');
+    // two clean probes close the circuit at AIMD speed (72 RPS)
+    t += 4000;
+    assert.strictEqual(g.tryAcquire('r1', t).probe, true);
+    g.recordOutcome({ ok: true, status: 'sent', httpStatus: 200, cacheState: 'miss', edge: false }, t + 50);
+    t += 4000;
+    assert.strictEqual(g.tryAcquire('r1', t).probe, true);
+    g.recordOutcome({ ok: true, status: 'sent', httpStatus: 200, cacheState: 'miss', edge: false }, t + 50);
+    assert.strictEqual(g.snapshot(t + 50).edgeState, 'normal', '连续 2 次正常探测后应解除熔断');
+    assert.strictEqual(g.snapshot(t + 50).rpsLimit, 72, '解除熔断后先以 AIMD 72 RPS 起步');
+    // clean running steps up linearly back to 120 RPS
+    assert.ok(g.snapshot(t + 50 + 20000).rpsLimit > 72, '20s 后应线性恢复速率');
+    assert.strictEqual(g.snapshot(t + 50 + 120000).rpsLimit, 120, '最终恢复至目标 120 RPS');
+    // setting 0 disables global RPS pacing
+    assert.strictEqual(g.setMaxRps(0, t), 0);
+    assert.strictEqual(g.tryAcquire('r1', t).ok, true);
+  } finally {
+    CONFIG.maxGlobalRps = prev.rps;
+    CONFIG.edgeCooldownMs = prev.cool;
+    CONFIG.edgeProbeMs = prev.probe;
+  }
+});
+
 (async () => {
   await Promise.all(pendingChecks);
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));

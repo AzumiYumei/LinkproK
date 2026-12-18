@@ -473,12 +473,16 @@ const api = (base, p, method = 'GET', body) =>
   await waitState(forced.data.run.id, ['finished', 'stopped']);
 
   // 11a3. detail rows are hard-capped at 1000 per task: a task with 1100 failed
-  // slots keeps every counter, persists exactly 1000 rows, and never re-sends
+  // slots keeps every counter, persists exactly 1000 rows, and never re-sends.
+  // Disable edge cooldown here since this fixture permanently returns x-cache: error.
+  const prevCoolForCap = cfg.CONFIG.edgeCooldownMs;
+  cfg.CONFIG.edgeCooldownMs = 0;
   const capRun = await api(base, '/api/runs', 'POST', {
     name: '明细上限', appTemplateId: ctid, geoMode: 'US', count: 1100, concurrency: 60, days: 0, taskRows: 50000,
   });
   ok('明细上限任务可创建', capRun.code === 200 && capRun.data.run?.def?.taskRows === 1000, JSON.stringify(capRun.data.run?.def || capRun.data).slice(0, 240));
   const capFinal = await waitState(capRun.data.run.id, ['finished', 'stopped'], 160);
+  cfg.CONFIG.edgeCooldownMs = prevCoolForCap;
   ok('明细上限任务全部结算且只发一次', capFinal && capFinal.state === 'finished' && capFinal.stats.done === 1100 && capFinal.stats.failed === 1100 && capFinal.stats.sent === 0, JSON.stringify(capFinal?.stats));
   const capId = capRun.data.run.id;
   const capDetail = await api(base, `/api/runs/${capId}?limit=20000`);
@@ -676,6 +680,21 @@ const api = (base, p, method = 'GET', body) =>
   ok('未知臂被拒', pBadArm.code === 400, JSON.stringify(pBadArm.data));
   const pBadPid = await api(base, '/api/app-templates/flickreels/probe', 'POST', { arm: 'ctv', pid: 'nope' });
   ok('未知 PID 试发被拒', pBadPid.code === 400 && /PID/.test(pBadPid.data.error), JSON.stringify(pBadPid.data));
+
+  // 11d. dynamic global RPS adjustment API + settings persistence + breaker recovery
+  const rpsBad = await api(base, '/api/system/rps', 'POST', { maxGlobalRps: -5 });
+  ok('非法全局 RPS 被拒绝', rpsBad.code === 400, JSON.stringify(rpsBad.data));
+  const rpsSet = await api(base, '/api/system/rps', 'POST', { maxGlobalRps: 95 });
+  const sysAfterRps = await api(base, '/api/system');
+  const metaAfterRps = await api(base, '/api/meta');
+  const savedSettings = JSON.parse(fs.readFileSync(cfg.CONFIG.settingsFile, 'utf8'));
+  ok('动态调整全局 RPS 实时生效并落盘',
+    rpsSet.code === 200 && rpsSet.data.maxGlobalRps === 95
+    && sysAfterRps.data.concurrency?.rpsTarget === 95
+    && metaAfterRps.data.limits?.maxGlobalRps === 95
+    && savedSettings.maxGlobalRps === 95,
+    JSON.stringify({ set: rpsSet.data, sys: sysAfterRps.data.concurrency?.rpsTarget, file: savedSettings }));
+  await api(base, '/api/system/rps', 'POST', { maxGlobalRps: 120 });
 
   // 12. restart persistence: task records survive, live tasks come back as
   // interrupted, ledger rows of finished tasks remain readable

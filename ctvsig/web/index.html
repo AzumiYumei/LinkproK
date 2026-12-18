@@ -19,8 +19,9 @@
     <button data-tab="tpl">模板</button>
     <button data-tab="stats">统计</button>
   </nav>
-  <div class="sysbar" id="sysbar" title="系统监控：并发 / 负载 / CPU / 内存 / 磁盘，每 4 秒刷新">
+  <div class="sysbar" id="sysbar" title="系统监控：并发 / 速率 / 负载 / CPU / 内存 / 磁盘，每 4 秒刷新">
     <span class="sys-chip">并发 <b id="sys-conc">—</b></span>
+    <span class="sys-chip">速率 <b id="sys-rps">—</b></span>
     <span class="sys-chip">负载 <b id="sys-load">—</b></span>
     <span class="sys-chip">CPU <b id="sys-cpu">—</b></span>
     <span class="sys-chip">内存 <b id="sys-mem">—</b></span>
@@ -35,12 +36,15 @@
       <div class="row between">
         <h2>系统监控 <span class="pill" id="sys-state">—</span></h2>
         <div class="row" style="margin:0">
+          <label class="rps-ctl" title="全局 RPS 上限（0 = 不限速）；实时生效且不中断运行中任务">限速(RPS) <input id="sys-rps-input" type="number" min="0" max="5000" step="5" value="120"></label>
+          <button id="sys-rps-save" class="mini">应用</button>
           <span class="hint" style="margin:0" id="sys-updated"></span>
           <button id="sys-refresh" class="mini">刷新</button>
         </div>
       </div>
       <div class="kpis small">
         <div><b id="sys-k-conc">—</b><span>当前并发（在飞 / 预算）</span></div>
+        <div><b id="sys-k-rps">—</b><span>全局速率（实时 / 上限）</span></div>
         <div><b id="sys-k-load">—</b><span>服务器负载（1 分钟）</span></div>
         <div><b id="sys-k-cpu">—</b><span>CPU 使用率</span></div>
         <div><b id="sys-k-mem">—</b><span>内存使用率</span></div>

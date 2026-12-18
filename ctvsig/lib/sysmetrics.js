@@ -435,6 +435,18 @@ class SystemMetrics {
           alerts.push({ key: 'concurrency', severity: s, message: `全局在飞并发已达预算 ${concurrency.inflight}/${concurrency.budget}` });
         }
       }
+      if (concurrency.edgeState === 'cooling' || concurrency.edgeState === 'probing') {
+        const s = 'warn';
+        if (RANK[s] > RANK[concSev]) concSev = s;
+        const phase = concurrency.edgeState === 'cooling'
+          ? `静默冷却 ${Math.ceil((concurrency.edgeCoolRemainingMs || 0) / 1000)}s`
+          : '探针探测恢复中';
+        alerts.push({
+          key: 'edge-breaker',
+          severity: s,
+          message: `触发边缘错误熔断（${phase}）${concurrency.rpsLimit ? `，恢复后限速 ${concurrency.rpsLimit} RPS` : ''}`,
+        });
+      }
       concurrency.severity = concSev;
       concurrency.utilizationPct = concurrency.budget > 0 ? pctOf(concurrency.inflight, concurrency.budget) : null;
     }

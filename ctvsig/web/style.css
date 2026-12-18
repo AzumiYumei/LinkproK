@@ -30,6 +30,8 @@ header {
 .sys-chip b { color: var(--txt); font-weight: 600; font-variant-numeric: tabular-nums; margin-left: 2px; }
 .sys-chip b.warn { color: var(--fail); }
 .sys-chip b.bad { color: var(--err); }
+.rps-ctl { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; color: var(--dim); white-space: nowrap; }
+.rps-ctl input { width: 78px; padding: 3px 7px; font-size: 12px; }
 #sys-card .kpis b.warn, .sys-mhead b.warn { color: var(--fail); }
 #sys-card .kpis b.bad, .sys-mhead b.bad { color: var(--err); }
 .sys-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px 14px; margin: 4px 0 10px; }

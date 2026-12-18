@@ -1,23 +1,16 @@
 'use strict';
 /**
  * Global load governor — one process serves every task, so the SUM of the
- * tasks' concurrency settings (not any single task) is what can saturate the
- * box. Every dispatcher tick asks the governor for its ceiling instead of
- * trusting its own `def.concurrency`:
+ * tasks' concurrency settings and egress request rate (not any single task)
+ * is what saturates the host or trips upstream CloudFront/WAF limits.
  *
- *   - one process-wide in-flight budget is shared by the live runs: each gets
- *     a fair floor (budget / live runs) and may borrow whatever the others
- *     are not using, so capacity flows to whoever has due slots — a night-
- *     curve task idles and its share flows to a peaking one automatically;
- *   - a fresh task ramps up (starts at `RAMP_START`, doubles every step)
- *     instead of injecting its full concurrency in one burst;
- *   - when the heap or RSS runs toward the service memory cap, every task's
- *     ceiling is scaled down (60% -> 30% -> 10%) and recovers one level per
- *     probe, so the process sheds load BEFORE the OOM kill, not after it.
- *
- * The governor never blocks a send directly — it only shapes the ceiling each
- * dispatcher already obeys, so retries, make-ups and edge re-announces all
- * share the same budget naturally.
+ * Every dispatcher tick asks the governor for two gates:
+ *   1. `limitFor(id, base, active, now)`: in-flight concurrency ceiling (fair
+ *      floor + borrow across live runs, fresh-task ramp, and memory shedding);
+ *   2. `tryAcquire(id, now)`: smooth global RPS token bucket + edge circuit
+ *      breaker. Prevents catch-up/resume bursts and detects `x-cache: error`
+ *      bursts early, pausing dispatch to drain the upstream window, probing
+ *      for recovery, and applying AIMD rate recovery.
  */
 const { CONFIG } = require('./config');
 
@@ -33,19 +26,20 @@ const RAMP_START = 8;
 /** Ramp doubling cadence. */
 const RAMP_STEP_MS = 2000;
 /** Shed thresholds for the V8 heap: heapUsed past these fractions of the
- * configured heap limit drops one level each (live-data growth -> shed).
- * Kept near the heap limit: V8 normally lets old space sit around 75-80%
- * between major GCs, and shedding on that sawtooth throttled healthy runs
- * (60% -> 100% -> 60% every few seconds) instead of protecting against a real
- * OOM. RSS against the cgroup budget is the primary safety line below. */
+ * configured heap limit drops one level each (live-data growth -> shed). */
 const SHED_HEAP = [0.97, 0.93, 0.88];
-/** Shed thresholds for RSS against `CTVSIG_RSS_BUDGET` (the cgroup cap):
- * normal committed heap churn fills part of the box, so RSS sheds only near
- * the cgroup kill line; the heap thresholds catch live-data growth near the
- * V8 heap limit. */
+/** Shed thresholds for RSS against `CTVSIG_RSS_BUDGET` (the cgroup cap). */
 const SHED_RSS = [0.97, 0.94, 0.9];
 /** Levels: full speed, then 60%, 30%, 10% of the computed allowance. */
 const LEVELS = [1, 0.6, 0.3, 0.1];
+
+/** Sliding window (seconds) for edge-error ratio detection. */
+const EDGE_WINDOW_SEC = 3;
+const EDGE_MIN_SAMPLES = 12;
+const EDGE_MIN_ERRORS = 6;
+const EDGE_TRIP_RATIO = 0.3;
+const EDGE_PROBE_OK_NEEDED = 2;
+const AIMD_STEP_MS = 20000;
 
 class Governor {
   constructor() {
@@ -54,6 +48,244 @@ class Governor {
     this._levelIdx = 0;
     this._recoverAt = 0;
     this._lastDetail = '';
+
+    // smooth global RPS token bucket
+    this._tokens = null;
+    this._tokenAt = 0;
+    this._sendBuckets = []; // [{ sec, count }]
+
+    // edge circuit breaker + AIMD recovery
+    this._edgeState = 'normal'; // 'normal' | 'cooling' | 'probing'
+    this._coolUntil = 0;
+    this._edgeProbeAt = 0;
+    this._probeInFlight = false;
+    this._probeOkStreak = 0;
+    this._trips = 0;
+    this._consecutiveTrips = 0;
+    this._aimdRps = null;
+    this._lastAimdAt = 0;
+    this._outcomeBuckets = []; // [{ sec, total, edgeErr }]
+  }
+
+  _configuredRps() {
+    const v = Number(CONFIG.maxGlobalRps);
+    return Number.isFinite(v) && v > 0 ? Math.min(5000, v) : 0;
+  }
+
+  /** Effective global RPS ceiling (0 = unlimited), applying AIMD step-up while
+   * healthy after a recent edge trip. */
+  _effectiveRps(now = Date.now()) {
+    const target = this._configuredRps();
+    if (!(target > 0)) return 0;
+    if (this._aimdRps != null) {
+      if (this._edgeState === 'normal' && now - this._lastAimdAt >= AIMD_STEP_MS) {
+        const steps = Math.floor((now - this._lastAimdAt) / AIMD_STEP_MS);
+        const stepInc = Math.max(1, Math.round(target * 0.08));
+        this._aimdRps = Math.min(target, this._aimdRps + steps * stepInc);
+        this._lastAimdAt = now;
+        if (this._aimdRps >= target) {
+          this._aimdRps = null;
+          this._consecutiveTrips = 0;
+        }
+      }
+      if (this._aimdRps != null) return Math.min(target, this._aimdRps);
+    }
+    return target;
+  }
+
+  /** Dynamically update the configured global RPS ceiling without restarting
+   * running tasks (0 = disable RPS cap). */
+  setMaxRps(rps, now = Date.now()) {
+    const v = Number(rps);
+    if (!Number.isFinite(v) || v < 0 || v > 5000) {
+      throw new RangeError('全局 RPS 上限必须是 0–5000 的数值');
+    }
+    const clean = Math.round(v * 10) / 10;
+    CONFIG.maxGlobalRps = clean;
+    if (clean === 0) {
+      this._aimdRps = null;
+      this._tokens = null;
+      this._tokenAt = now;
+    } else {
+      const cap = this._bucketCap(clean);
+      if (this._tokens != null) this._tokens = Math.min(this._tokens, cap);
+      if (this._aimdRps != null) {
+        this._aimdRps = Math.min(this._aimdRps, clean);
+        if (this._aimdRps >= clean) this._aimdRps = null;
+      }
+    }
+    return clean;
+  }
+
+  _bucketCap(rps) {
+    return Math.max(1, Math.min(12, Math.ceil(rps * 0.1)));
+  }
+
+  _tallySend(now) {
+    const sec = Math.floor(now / 1000);
+    const tail = this._sendBuckets[this._sendBuckets.length - 1];
+    if (tail && tail.sec === sec) tail.count++;
+    else this._sendBuckets.push({ sec, count: 1 });
+    while (this._sendBuckets.length && this._sendBuckets[0].sec < sec - 5) {
+      this._sendBuckets.shift();
+    }
+  }
+
+  _actualRps(now) {
+    const curSec = Math.floor(now / 1000);
+    // sum the previous 3 complete seconds (plus partial current second when
+    // elapsed) so the reading stays smooth without lagging 10 s behind stops
+    let sum = 0;
+    const minSec = curSec - 3;
+    for (const b of this._sendBuckets) {
+      if (b.sec >= minSec && b.sec < curSec) sum += b.count;
+    }
+    const cur = this._sendBuckets.find((b) => b.sec === curSec);
+    const frac = Math.max(0.25, (now % 1000) / 1000);
+    if (cur) return Math.round((sum + cur.count) / (3 + frac));
+    return Math.round(sum / 3);
+  }
+
+  /**
+   * Request permission to dispatch one slot right now.
+   * Returns `{ ok: true, waitMs: 0, probe?: boolean }` or
+   * `{ ok: false, waitMs: number, reason: 'edge-cooling' | 'edge-probing' | 'rps-limit' }`.
+   */
+  tryAcquire(id, now = Date.now()) {
+    void id;
+    const cooldownMs = Math.max(0, Number(CONFIG.edgeCooldownMs) || 0);
+    if (cooldownMs > 0) {
+      if (this._edgeState === 'cooling') {
+        if (now < this._coolUntil) {
+          return {
+            ok: false,
+            waitMs: Math.max(20, Math.min(1000, this._coolUntil - now)),
+            reason: 'edge-cooling',
+          };
+        }
+        this._edgeState = 'probing';
+        this._edgeProbeAt = 0;
+        this._probeInFlight = false;
+        this._probeOkStreak = 0;
+      }
+      if (this._edgeState === 'probing') {
+        if (this._probeInFlight && now - this._edgeProbeAt > 30000) {
+          this._probeInFlight = false;
+        }
+        const probeMs = Math.max(100, Number(CONFIG.edgeProbeMs) || 4000);
+        if (this._probeInFlight || (this._edgeProbeAt > 0 && now - this._edgeProbeAt < probeMs)) {
+          const waitMs = this._probeInFlight
+            ? 250
+            : Math.max(20, Math.min(1000, (this._edgeProbeAt + probeMs) - now));
+          return { ok: false, waitMs, reason: 'edge-probing' };
+        }
+        this._probeInFlight = true;
+        this._edgeProbeAt = now;
+        this._tallySend(now);
+        return { ok: true, waitMs: 0, probe: true };
+      }
+    }
+
+    const rps = this._effectiveRps(now);
+    if (!(rps > 0)) {
+      this._tallySend(now);
+      return { ok: true, waitMs: 0 };
+    }
+    const cap = this._bucketCap(rps);
+    if (this._tokens == null) {
+      this._tokens = Math.min(cap, 2);
+      this._tokenAt = now;
+    } else if (now > this._tokenAt) {
+      this._tokens = Math.min(cap, this._tokens + ((now - this._tokenAt) * rps) / 1000);
+      this._tokenAt = now;
+    }
+    if (this._tokens >= 1) {
+      this._tokens -= 1;
+      this._tallySend(now);
+      return { ok: true, waitMs: 0 };
+    }
+    const waitMs = Math.max(5, Math.min(1000, Math.ceil(((1 - this._tokens) * 1000) / rps)));
+    return { ok: false, waitMs, reason: 'rps-limit' };
+  }
+
+  /** Report a completed signal exchange so the edge breaker can pause on
+   * `x-cache: error` bursts, probe recovery, and steer AIMD speed. */
+  recordOutcome(out, now = Date.now()) {
+    const cooldownMs = Math.max(0, Number(CONFIG.edgeCooldownMs) || 0);
+    if (!(cooldownMs > 0)) return;
+    const isEdgeErr = Boolean(
+      out && (
+        out.cacheState === 'error'
+        || (out.edge && !out.ok && (out.httpStatus === 0 || out.httpStatus >= 500 || out.httpStatus === 429))
+      ),
+    );
+
+    if (this._edgeState === 'probing') {
+      this._probeInFlight = false;
+      if (isEdgeErr) {
+        this._probeOkStreak = 0;
+        return;
+      }
+      this._probeOkStreak++;
+      if (this._probeOkStreak >= EDGE_PROBE_OK_NEEDED) {
+        this._edgeState = 'normal';
+        this._tokens = 1;
+        this._tokenAt = now;
+        this._lastAimdAt = now;
+        this._outcomeBuckets = [];
+        const target = this._configuredRps();
+        console.warn(
+          `[governor] ${new Date(now).toISOString()} edge circuit closed: probing ok -> resuming${
+            target > 0 && this._aimdRps != null ? ` at ${this._aimdRps} rps` : ''
+          }`,
+        );
+      }
+      return;
+    }
+
+    if (this._edgeState === 'cooling') return;
+
+    const sec = Math.floor(now / 1000);
+    const tail = this._outcomeBuckets[this._outcomeBuckets.length - 1];
+    if (tail && tail.sec === sec) {
+      tail.total++;
+      if (isEdgeErr) tail.edgeErr++;
+    } else {
+      this._outcomeBuckets.push({ sec, total: 1, edgeErr: isEdgeErr ? 1 : 0 });
+    }
+    const minSec = sec - (EDGE_WINDOW_SEC - 1);
+    while (this._outcomeBuckets.length && this._outcomeBuckets[0].sec < minSec) {
+      this._outcomeBuckets.shift();
+    }
+
+    let total = 0;
+    let edgeErr = 0;
+    for (const b of this._outcomeBuckets) {
+      total += b.total;
+      edgeErr += b.edgeErr;
+    }
+    if (total >= EDGE_MIN_SAMPLES && edgeErr >= EDGE_MIN_ERRORS && edgeErr / total >= EDGE_TRIP_RATIO) {
+      this._trips++;
+      this._consecutiveTrips++;
+      const coolMs = Math.min(60000, Math.round(cooldownMs * Math.pow(1.5, Math.min(3, this._consecutiveTrips - 1))));
+      this._edgeState = 'cooling';
+      this._coolUntil = now + coolMs;
+      this._probeInFlight = false;
+      this._probeOkStreak = 0;
+      this._outcomeBuckets = [];
+      const target = this._configuredRps();
+      if (target > 0) {
+        const cur = this._aimdRps != null ? Math.min(target, this._aimdRps) : target;
+        const floor = target >= 10 ? 10 : 1;
+        this._aimdRps = Math.max(floor, Math.floor(cur * 0.6));
+        this._lastAimdAt = now;
+      }
+      console.warn(
+        `[governor] ${new Date(now).toISOString()} edge circuit open (${edgeErr}/${total} in ${EDGE_WINDOW_SEC}s): cooling ${Math.round(coolMs / 1000)}s${
+          this._aimdRps != null ? `, aimd ${this._aimdRps} rps` : ''
+        }`,
+      );
+    }
   }
 
   /**
@@ -161,8 +393,8 @@ class Governor {
     }
   }
 
-  /** Facts for the panel: current shed level and the global budget usage,
-   * including the per-run active/ceiling numbers the monitor lists. */
+  /** Facts for the panel: current shed level, global budget/RPS usage, and
+   * edge circuit-breaker state. */
   snapshot(now = Date.now()) {
     let inflight = 0;
     let runs = 0;
@@ -204,11 +436,30 @@ class Governor {
     } catch {
       /* detail only */
     }
+    const curSec = Math.floor(now / 1000);
+    const minSec = curSec - (EDGE_WINDOW_SEC - 1);
+    let outTot = 0;
+    let outErr = 0;
+    for (const b of this._outcomeBuckets) {
+      if (b.sec >= minSec) {
+        outTot += b.total;
+        outErr += b.edgeErr;
+      }
+    }
+    const rpsTarget = this._configuredRps();
+    const rpsLimit = this._effectiveRps(now);
     return {
       level: LEVELS[this._levelIdx],
       levelPct: Math.round(LEVELS[this._levelIdx] * 100),
       inflight,
       budget: CONFIG.maxGlobalInflight,
+      rpsTarget,
+      rpsLimit,
+      rpsActual: this._actualRps(now),
+      edgeState: this._edgeState,
+      edgeCoolRemainingMs: this._edgeState === 'cooling' ? Math.max(0, this._coolUntil - now) : 0,
+      edgeTrips: this._trips,
+      edgeErrRate: outTot > 0 ? +(outErr / outTot).toFixed(3) : 0,
       runs,
       tasks,
       heapRatio: heapRatio == null ? null : +heapRatio.toFixed(3),

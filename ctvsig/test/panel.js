@@ -126,15 +126,17 @@ check('比例联动：改一行，其余行按现值吸收差额并保持合计 
 });
 
 check('系统监控：顶栏与监控卡片接线完整', () => {
-  for (const id of ['sysbar', 'sys-conc', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk',
-    'sys-card', 'sys-state', 'sys-updated', 'sys-refresh',
-    'sys-k-conc', 'sys-k-load', 'sys-k-cpu', 'sys-k-mem', 'sys-k-disk', 'sys-k-proc',
+  for (const id of ['sysbar', 'sys-conc', 'sys-rps', 'sys-load', 'sys-cpu', 'sys-mem', 'sys-disk',
+    'sys-card', 'sys-state', 'sys-updated', 'sys-refresh', 'sys-rps-input', 'sys-rps-save',
+    'sys-k-conc', 'sys-k-rps', 'sys-k-load', 'sys-k-cpu', 'sys-k-mem', 'sys-k-disk', 'sys-k-proc',
     'sys-meters', 'sys-alerts', 'sys-tasks', 'sys-disk-meta', 'sys-host-meta']) {
     assert.ok(htmlIds.has(id), `缺 ${id}`);
   }
   assert.ok(js.includes("api('/api/system')"), 'app.js 未拉取 /api/system');
+  assert.ok(js.includes("api('/api/system/rps'"), 'app.js 未调用 /api/system/rps');
   assert.ok(server.includes("'/api/system'"), 'server.js 未注册 /api/system');
-  for (const label of ['当前并发', '服务器负载', 'CPU', '内存', '磁盘']) {
+  assert.ok(server.includes("'/api/system/rps'"), 'server.js 未注册 /api/system/rps');
+  for (const label of ['当前并发', '全局速率', '服务器负载', 'CPU', '内存', '磁盘']) {
     assert.ok(html.includes(label) || js.includes(label), `缺监控指标文案 ${label}`);
   }
   assert.ok(js.includes('renderSystem') && js.includes('loadSystem'), 'app.js 未渲染系统监控');

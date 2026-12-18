@@ -23,7 +23,9 @@ const CONFIG = {
   appTemplatesFile: path.join(DATA, 'app-templates.json'),
   ledgerFile: path.join(DATA, 'ledger.jsonl'),
   runsFile: path.join(DATA, 'runs.json'),
+  settingsFile: path.join(DATA, 'settings.json'),
   timeout: Number(process.env.CTVSIG_TIMEOUT) || 25000,
+  keepAlive: process.env.CTVSIG_KEEP_ALIVE !== '0',
   defaultConcurrency: 24,
   /** Per-task concurrency ceiling (the panel input and the runner both clamp
    * to it). Set high enough for 500+ concurrent sends; the load governor still
@@ -45,6 +47,17 @@ const CONFIG = {
    * live tasks (fair floor + borrow of idle capacity) and ramps fresh tasks
    * up instead of injecting their full concurrency at once. */
   maxGlobalInflight: num('CTVSIG_MAX_GLOBAL_INFLIGHT', 1000),
+  /** Process-wide steady request-rate ceiling (requests/sec; 0 = unlimited).
+   * Measured inflection on the cloud egress against CloudFront is ~135-140 RPS;
+   * 120 RPS keeps a ~12-15% margin while preventing catch-up bursts and can be
+   * adjusted dynamically at runtime without restarting active tasks. */
+  maxGlobalRps: num('CTVSIG_MAX_GLOBAL_RPS', 120),
+  /** Initial quiet period (ms) when `x-cache: error` bursts trip the edge
+   * circuit breaker (0 = disabled). */
+  edgeCooldownMs: num('CTVSIG_EDGE_COOLDOWN_MS', 15000),
+  /** Interval (ms) between single-slot probes while the edge circuit is
+   * recovering after cooldown. */
+  edgeProbeMs: num('CTVSIG_EDGE_PROBE_MS', 4000),
   /** RSS bytes the load governor treats as the red line (0 = off): past the
    * shed thresholds the governor scales every task's ceiling down (60% ->
    * 30% -> 10%) and recovers one level per probe, so the process sheds load
